@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 progress event",
+  "description": "progress event (doc/03 §12). current >= 0 and total > 0 are enforced here; the cross-field rule current <= total is semantic and enforced by the Rust parser.",
+  "type": "object",
+  "required": ["type", "current", "total"],
+  "properties": {
+    "type": { "const": "progress" },
+    "current": {
+      "type": "number",
+      "minimum": 0
+    },
+    "total": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "eventId": {
+      "type": "string"
+    }
+  }
+}

@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 runtime context",
+  "description": "context.json written by the client before starting the process (doc/03 §7). The oneOf branches enforce that task contexts carry execution and service contexts carry service, and that the two never mix.",
+  "type": "object",
+  "required": [
+    "protocolVersion",
+    "clientVersion",
+    "registrationId",
+    "packageId",
+    "kind",
+    "runId",
+    "trigger",
+    "startedAt",
+    "locale",
+    "timeZone",
+    "paths",
+    "cancellation"
+  ],
+  "properties": {
+    "protocolVersion": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+$"
+    },
+    "clientVersion": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "registrationId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "packageId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["task", "service"]
+    },
+    "runId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "execution": {
+      "type": "object",
+      "required": ["id", "attempt"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "required": ["sessionId", "recoveryChainId", "restartAttempt"],
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "recoveryChainId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "restartAttempt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "scheduledAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Only present for schedule-triggered tasks."
+        }
+      }
+    },
+    "startedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "locale": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "timeZone": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "IANA time zone ID, e.g. Asia/Shanghai."
+    },
+    "paths": {
+      "type": "object",
+      "required": ["packageDir", "runDir", "logDir", "cancelFile"],
+      "properties": {
+        "packageDir": { "type": "string", "minLength": 1 },
+        "runDir": { "type": "string", "minLength": 1 },
+        "logDir": { "type": "string", "minLength": 1 },
+        "cancelFile": { "type": "string", "minLength": 1 }
+      }
+    },
+    "cancellation": {
+      "type": "object",
+      "required": ["gracePeriodSeconds"],
+      "properties": {
+        "gracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "description": "Task variant: requires execution, forbids service, schedule triggers allowed.",
+      "properties": {
+        "kind": { "const": "task" },
+        "trigger": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["manual", "schedule"] },
+            "scheduledAt": { "type": "string", "format": "date-time" }
+          }
+        },
+        "service": false
+      },
+      "required": ["execution"]
+    },
+    {
+      "description": "Service variant: requires service, forbids execution.",
+      "properties": {
+        "kind": { "const": "service" },
+        "trigger": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["manual", "auto-start", "restart"] }
+          }
+        },
+        "execution": false
+      },
+      "required": ["service"]
+    }
+  ]
+}

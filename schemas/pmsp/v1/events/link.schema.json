@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 link event",
+  "description": "link event (doc/03 §14). Only http(s) absolute URLs are allowed.",
+  "type": "object",
+  "required": ["type", "label", "url"],
+  "properties": {
+    "type": { "const": "link" },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://",
+      "maxLength": 2048
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "eventId": {
+      "type": "string"
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 service.ready event",
+  "description": "service.ready event (doc/03 §17). Only http(s) absolute URLs are allowed.",
+  "type": "object",
+  "required": ["type", "url"],
+  "properties": {
+    "type": { "const": "service.ready" },
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://",
+      "maxLength": 2048,
+      "description": "Primary access address of the service."
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "links": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "required": ["label", "url"],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://",
+            "maxLength": 2048
+          }
+        }
+      }
+    },
+    "eventId": {
+      "type": "string"
+    }
+  }
+}
