@@ -284,6 +284,17 @@ fn runtime_context_task_with_service_object_fails() {
     assert_invalid(RUNTIME_CONTEXT, &ctx);
 }
 
+#[test]
+fn runtime_context_service_with_execution_fails() {
+    // Reverse of the mixing rule: a service context must not carry execution.
+    let mut ctx = service_runtime_context();
+    ctx["execution"] = json!({
+        "id": "019ac19c-7f43-70ea-8177-67510f9bb454",
+        "attempt": 1
+    });
+    assert_invalid(RUNTIME_CONTEXT, &ctx);
+}
+
 // ---------------------------------------------------------------------------
 // events/*.schema.json
 // ---------------------------------------------------------------------------
@@ -366,6 +377,91 @@ fn events_reject_invalid_notify_level() {
     assert_invalid(
         EVENT_NOTIFY,
         &json!({"type": "notify", "level": "fatal", "title": "标题", "message": "内容"}),
+    );
+}
+
+#[test]
+fn events_reject_oversized_status_message() {
+    assert_invalid(
+        EVENT_STATUS,
+        &json!({"type": "status", "message": "x".repeat(1001)}),
+    );
+}
+
+#[test]
+fn events_reject_oversized_status_phase() {
+    assert_invalid(
+        EVENT_STATUS,
+        &json!({"type": "status", "phase": "p".repeat(65), "message": "扫描"}),
+    );
+}
+
+#[test]
+fn events_reject_result_with_too_many_items() {
+    let items: Vec<Value> = (0..51)
+        .map(|i| json!({"label": format!("item-{i}"), "value": i}))
+        .collect();
+    assert_invalid(EVENT_RESULT, &json!({"type": "result", "items": items}));
+}
+
+#[test]
+fn events_reject_result_item_object_value() {
+    // Values must be flat scalars; nested objects are rejected.
+    assert_invalid(
+        EVENT_RESULT,
+        &json!({"type": "result", "items": [{"label": "嵌套", "value": {}}]}),
+    );
+}
+
+#[test]
+fn events_reject_non_http_link_url() {
+    // Only http/https absolute URLs are allowed.
+    assert_invalid(
+        EVENT_LINK,
+        &json!({"type": "link", "label": "报告", "url": "ftp://example.com/x"}),
+    );
+}
+
+#[test]
+fn events_reject_oversized_link_label() {
+    assert_invalid(
+        EVENT_LINK,
+        &json!({"type": "link", "label": "l".repeat(101), "url": "https://example.com"}),
+    );
+}
+
+#[test]
+fn events_reject_unknown_artifact_kind() {
+    assert_invalid(
+        EVENT_ARTIFACT,
+        &json!({"type": "artifact", "kind": "script", "label": "脚本", "path": "D:\\x.ps1"}),
+    );
+}
+
+#[test]
+fn events_reject_artifact_missing_path() {
+    assert_invalid(
+        EVENT_ARTIFACT,
+        &json!({"type": "artifact", "kind": "file", "label": "本次备份"}),
+    );
+}
+
+#[test]
+fn events_reject_service_ready_too_many_links() {
+    let links: Vec<Value> = (0..21)
+        .map(|i| json!({"label": format!("link-{i}"), "url": format!("http://192.168.1.10:8080/l{i}")}))
+        .collect();
+    assert_invalid(
+        EVENT_SERVICE_READY,
+        &json!({"type": "service.ready", "url": "http://192.168.1.10:8080", "links": links}),
+    );
+}
+
+#[test]
+fn events_reject_non_http_service_ready_url() {
+    assert_invalid(
+        EVENT_SERVICE_READY,
+        &json!({"type": "service.ready", "url": "ftp://192.168.1.10:8080"}),
     );
 }
 
