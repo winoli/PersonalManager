@@ -5,10 +5,11 @@
 //!   transaction per file).
 //! - A single connection guarded by a [`Mutex`] — acceptable for a
 //!   single-process desktop app.
-//! - Write transactions go through [`Database::with_write_txn`], so a
-//!   state change, its Activity projection and the read-model revision
-//!   bump ([`bump_revision`]) commit in the same transaction
-//!   (doc/02 §13.1 关键约束).
+//! - Write transactions go through [`Database::with_write_txn`] — the
+//!   only public write API — which bumps the read-model revision exactly
+//!   once after the caller's closure succeeds, so a state change, its
+//!   Activity projection and the revision commit in the same transaction
+//!   (doc/02 §13.1 关键约束: 每次写事务递增全局 read-model revision).
 //!
 //! The database stores log paths and summaries only — never log or
 //! artifact file contents.
@@ -111,34 +112,40 @@ impl Database {
         })
     }
 
-    /// Run `f` inside a single write transaction (`IMMEDIATE`). Commits
-    /// when `f` returns `Ok`; rolls back on `Err` — including any
-    /// revision bump performed inside. `f` should call [`bump_revision`]
-    /// so the state change, Activity rows and read-model revision commit
-    /// together (doc/02 §13.1). Use [`Self::with_write_txn_bumped`] when
-    /// you want the bump guaranteed automatically.
+    /// Run `f` inside a single write transaction (`IMMEDIATE`), then bump
+    /// the global read-model revision exactly once and commit both
+    /// together. This is **the** public write API: every write
+    /// transaction increments the revision (doc/02 §13.1 关键约束), so a
+    /// state change, its Activity projection and the revision always land
+    /// in the same transaction.
+    ///
+    /// - Do **not** call [`bump_revision`] inside `f` — the wrapper bumps
+    ///   exactly once after your closure returns `Ok`; calling it yourself
+    ///   would double-bump.
+    /// - If `f` returns `Err`, the whole transaction rolls back and the
+    ///   revision is untouched.
     pub fn with_write_txn<F, T>(&self, f: F) -> Result<T, DbError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = f(&tx)?;
-        tx.commit()?;
-        Ok(value)
+        self.with_write_txn_inner(|tx| {
+            let value = f(tx)?;
+            bump_revision(tx)?;
+            Ok(value)
+        })
     }
 
-    /// Like [`Self::with_write_txn`] but always bumps the read-model
-    /// revision after a successful `f`, guaranteeing the "every write
-    /// transaction increments the revision" invariant (doc/02 §13.1).
-    pub fn with_write_txn_bumped<F, T>(&self, f: F) -> Result<T, DbError>
+    /// Raw write transaction: commit on `Ok`, roll back on `Err`, **no**
+    /// revision bump. Private — all writes must go through
+    /// [`Self::with_write_txn`] so the "every write transaction bumps the
+    /// revision" invariant cannot be bypassed.
+    fn with_write_txn_inner<F, T>(&self, f: F) -> Result<T, DbError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
-        bump_revision(&tx)?;
         tx.commit()?;
         Ok(value)
     }
@@ -149,8 +156,11 @@ impl Database {
         read_revision(&conn)
     }
 
-    /// Escape hatch for read paths and ad-hoc queries.
-    pub fn lock(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
+    /// Internal access to the underlying connection (in-module helpers
+    /// and tests only). Deliberately private: handing out the connection
+    /// would expose a write path that skips the revision bump — all
+    /// writes go through [`Self::with_write_txn`].
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
         self.conn.lock().map_err(|_| DbError::PoisonedLock)
     }
 }
@@ -229,8 +239,13 @@ pub fn migrate(conn: &Connection, migrations_dir: &Path) -> Result<Vec<String>, 
 }
 
 /// Increment and return the global read-model revision (single row,
-/// `id = 1`). Call this inside every write transaction so the revision
-/// bumps atomically with the data it invalidates (doc/02 §13.1).
+/// `id = 1`) inside `conn`.
+///
+/// Normal callers must **not** invoke this directly:
+/// [`Database::with_write_txn`] bumps exactly once after its closure
+/// succeeds — calling this inside that closure would double-bump. Kept
+/// public for in-transaction use where the wrapper's bump is not in play
+/// (tests and internal helpers).
 pub fn bump_revision(conn: &Connection) -> Result<i64, DbError> {
     let revision = conn.query_row(
         "INSERT INTO read_model_revisions (id, revision) VALUES (1, 0)
@@ -743,6 +758,148 @@ mod tests {
         assert!(bad.is_err(), "bogus overlap policy must be rejected");
     }
 
+    // -- policy range CHECK constraints (doc/01 §6.2 / §6.3 / §11) ----------
+
+    #[test]
+    fn task_policy_range_checks_reject_violations() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+
+        let insert = |id: &str,
+                      timeout: Option<i64>,
+                      max_retries: i64,
+                      retry_interval: i64,
+                      stop_grace: i64|
+         -> Result<(), DbError> {
+            conn.execute(
+                "INSERT INTO task_definitions
+                     (id, registration_id, display_name, timeout_seconds, max_retries,
+                      retry_interval_seconds, stop_grace_seconds, created_at, updated_at)
+                 VALUES (?1, 's1', ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![id, id, timeout, max_retries, retry_interval, stop_grace, TS],
+            )?;
+            Ok(())
+        };
+
+        // timeout_seconds: NULL (no timeout) and 1..=604800 accepted
+        insert("t-null", None, 0, 30, 10).unwrap();
+        insert("t-tmin", Some(1), 0, 30, 10).unwrap();
+        insert("t-tmax", Some(604800), 0, 30, 10).unwrap();
+        assert!(insert("t-t0", Some(0), 0, 30, 10).is_err(), "timeout 0 must be rejected");
+        assert!(
+            insert("t-tbig", Some(604801), 0, 30, 10).is_err(),
+            "timeout 604801 must be rejected"
+        );
+
+        // max_retries: 0..=10 accepted, 11 rejected
+        insert("t-r0", None, 0, 30, 10).unwrap();
+        insert("t-r10", None, 10, 30, 10).unwrap();
+        assert!(insert("t-r11", None, 11, 30, 10).is_err(), "max_retries 11 must be rejected");
+
+        // retry_interval_seconds: 1..=86400 accepted, 0 / 86401 rejected
+        insert("t-i1", None, 0, 1, 10).unwrap();
+        insert("t-imax", None, 0, 86400, 10).unwrap();
+        assert!(insert("t-i0", None, 0, 0, 10).is_err(), "retry interval 0 must be rejected");
+        assert!(
+            insert("t-imax1", None, 0, 86401, 10).is_err(),
+            "retry interval 86401 must be rejected"
+        );
+
+        // stop_grace_seconds: 1..=300 accepted, 0 / 301 rejected
+        insert("t-g1", None, 0, 30, 1).unwrap();
+        insert("t-gmax", None, 0, 30, 300).unwrap();
+        assert!(insert("t-g0", None, 0, 30, 0).is_err(), "stop grace 0 must be rejected");
+        assert!(insert("t-g301", None, 0, 30, 301).is_err(), "stop grace 301 must be rejected");
+
+        // overlap_policy: bogus string rejected (valid set pinned by
+        // overlap_policy_check_matches_domain_enum)
+        let bad = conn.execute(
+            "INSERT INTO task_definitions
+                 (id, registration_id, display_name, overlap_policy,
+                  created_at, updated_at)
+             VALUES ('t-polbad', 's1', 'bad', 'maybe', ?1, ?1)",
+            [TS],
+        );
+        assert!(bad.is_err(), "bogus overlap policy must be rejected");
+    }
+
+    #[test]
+    fn service_policy_range_checks_reject_violations() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script_kind(&conn, "s1", "C:\\Scripts\\web", "home.example.web", "service").unwrap();
+
+        let insert = |id: &str,
+                      ready_timeout: i64,
+                      max_restarts: i64,
+                      backoff: &str,
+                      stable_reset: i64,
+                      stop_grace: i64|
+         -> Result<(), DbError> {
+            conn.execute(
+                "INSERT INTO service_definitions
+                     (id, registration_id, display_name, ready_timeout_seconds, max_restarts,
+                      restart_backoff_seconds_json, stable_reset_seconds, stop_grace_seconds,
+                      created_at, updated_at)
+                 VALUES (?1, 's1', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                params![id, id, ready_timeout, max_restarts, backoff, stable_reset, stop_grace, TS],
+            )?;
+            Ok(())
+        };
+
+        // accepted boundaries (defaults / min / max)
+        insert("d-rtmin", 1, 3, "[5,15,30]", 300, 10).unwrap();
+        insert("d-rtmax", 3600, 0, "[5]", 60, 1).unwrap();
+        insert("d-stmax", 60, 10, "[1,2,3]", 86400, 300).unwrap();
+
+        // ready_timeout_seconds: 1..=3600, 0 / 3601 rejected
+        assert!(insert("d-rt0", 0, 3, "[5]", 300, 10).is_err(), "ready timeout 0 must be rejected");
+        assert!(
+            insert("d-rt3601", 3601, 3, "[5]", 300, 10).is_err(),
+            "ready timeout 3601 must be rejected"
+        );
+
+        // max_restarts: 0..=10, 11 rejected
+        assert!(
+            insert("d-mr11", 60, 11, "[5]", 300, 10).is_err(),
+            "max_restarts 11 must be rejected"
+        );
+
+        // stable_reset_seconds: 60..=86400, 59 / 86401 rejected
+        assert!(
+            insert("d-st59", 60, 3, "[5]", 59, 10).is_err(),
+            "stable reset 59 must be rejected"
+        );
+        assert!(
+            insert("d-st86401", 60, 3, "[5]", 86401, 10).is_err(),
+            "stable reset 86401 must be rejected"
+        );
+
+        // stop_grace_seconds: 1..=300, 0 / 301 rejected
+        assert!(insert("d-sg0", 60, 3, "[5]", 300, 0).is_err(), "stop grace 0 must be rejected");
+        assert!(
+            insert("d-sg301", 60, 3, "[5]", 300, 301).is_err(),
+            "stop grace 301 must be rejected"
+        );
+
+        // restart_backoff_seconds_json must be valid JSON (json_valid)
+        assert!(
+            insert("d-badjson", 60, 3, "not-json", 300, 10).is_err(),
+            "invalid backoff JSON must be rejected"
+        );
+    }
+
+    #[test]
+    fn registered_script_kind_check_rejects_bogus() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script_kind(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup", "task").unwrap();
+        insert_script_kind(&conn, "s2", "C:\\Scripts\\web", "home.example.web", "service").unwrap();
+        let bad = insert_script_kind(&conn, "s3", "C:\\Scripts\\job", "home.example.job", "job");
+        assert!(bad.is_err(), "bogus registration kind must be rejected");
+    }
+
     // -- foreign keys --------------------------------------------------------
 
     #[test]
@@ -773,22 +930,53 @@ mod tests {
         assert!(bad.is_err(), "session with unknown recovery_chain_id must be rejected");
     }
 
+    #[test]
+    fn delete_task_definition_cascades_schedules_and_executions() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+        insert_schedule(&conn, "sc1", "t1").unwrap();
+        insert_execution(&conn, "e1", "t1", None, "manual", None, "running").unwrap();
+        insert_attempt(&conn, "a1", "e1", 1, "created").unwrap();
+
+        conn.execute("DELETE FROM task_definitions WHERE id = 't1'", [])
+            .unwrap();
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("task_definitions"), 0);
+        assert_eq!(count("schedules"), 0, "schedules must cascade with the task");
+        assert_eq!(count("executions"), 0, "executions must cascade with the task");
+        assert_eq!(count("attempts"), 0, "attempts must cascade transitively");
+    }
+
     // -- transactions & read-model revision (doc/02 §13.1) -------------------
 
     #[test]
     fn with_write_txn_commits_state_and_revision_together() {
         let db = db();
-        let revision = db
+        let inserted = db
             .with_write_txn(|tx| {
-                tx.execute(
+                let n = tx.execute(
                     "INSERT INTO activities (entity_type, entity_id, kind, message, created_at)
                      VALUES ('task', 't1', 'started', '任务已开始', ?1)",
                     [TS],
                 )?;
-                bump_revision(tx)
+                // No explicit bump_revision(): the wrapper bumps exactly
+                // once after this closure succeeds (doc/02 §13.1).
+                Ok(n)
             })
             .unwrap();
-        assert_eq!(revision, 1);
+        assert_eq!(inserted, 1);
+        // exactly one bump — not zero, not two
+        assert_eq!(
+            db.current_revision().unwrap(),
+            1,
+            "with_write_txn must bump the revision exactly once per call"
+        );
         let conn = db.lock().unwrap();
         let activities: i64 = conn
             .query_row("SELECT COUNT(*) FROM activities", [], |row| row.get(0))
@@ -802,8 +990,6 @@ mod tests {
     fn with_write_txn_rolls_back_on_error() {
         let db = db();
         let res: Result<(), DbError> = db.with_write_txn(|tx| {
-            // revision bump first — rollback must undo it too
-            bump_revision(tx)?;
             tx.execute(
                 "INSERT INTO settings (key, value_json) VALUES ('theme', ?1)",
                 ["\"dark\""],
@@ -816,8 +1002,12 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))
             .unwrap();
         assert_eq!(settings, 0, "settings insert must be rolled back");
-        let revision = read_revision(&conn).unwrap();
-        assert_eq!(revision, 0, "revision bump must roll back with the transaction");
+        drop(conn);
+        assert_eq!(
+            db.current_revision().unwrap(),
+            0,
+            "a failed write transaction must not bump the revision"
+        );
     }
 
     #[test]
@@ -827,15 +1017,26 @@ mod tests {
         {
             let db = Database::open_file(&path).unwrap();
             for expected in 1..=3i64 {
-                let got = db.with_write_txn(|tx| bump_revision(tx)).unwrap();
-                assert_eq!(got, expected, "revision must increase monotonically");
+                db.with_write_txn(|tx| {
+                    tx.execute(
+                        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                        params![format!("k{expected}"), "1"],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(
+                    db.current_revision().unwrap(),
+                    expected,
+                    "revision must increase monotonically once per write transaction"
+                );
             }
             assert_eq!(db.current_revision().unwrap(), 3);
         }
         // revision persists across a reopen
         let db = Database::open_file(&path).unwrap();
         assert_eq!(db.current_revision().unwrap(), 3);
-        // manual transactional bump works too
+        // bump_revision() itself still works for in-module manual use
         {
             let conn = db.lock().unwrap();
             let tx = conn.unchecked_transaction().unwrap();
@@ -863,7 +1064,7 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 1, "read_model_revisions must hold exactly one row");
         }
-        db.with_write_txn_bumped(|tx| {
+        db.with_write_txn(|tx| {
             tx.execute(
                 "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
                 params!["logRetentionDays", "30"],
