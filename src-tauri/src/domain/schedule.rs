@@ -69,7 +69,16 @@ impl ScheduleSpec {
             }
         }
         if let ScheduleSpec::Cron { expression, .. } = self {
-            parse_cron(expression)?;
+            let expr = parse_cron(expression)?;
+            // Satisfiability: a day-of-month that can never occur in any
+            // allowed month would pass syntax checks but never fire (and
+            // panic in next_after() after the bounded scan). Vixie OR: when
+            // BOTH dom and dow are restricted, the dow side alone keeps the
+            // expression satisfiable (every allowed weekday recurs in every
+            // month), so the check only guards the dom-only case.
+            if expr.dom_restricted && !expr.dow_restricted {
+                check_dom_satisfiable(&expr)?;
+            }
         }
         Ok(())
     }
@@ -345,6 +354,46 @@ impl CronExpr {
             (false, false) => true,
         }
     }
+}
+
+/// Maximum days a month can have (February counted with a leap day).
+const MONTH_MAX_DAYS: [(u32, u32); 12] = [
+    (1, 31),
+    (2, 29),
+    (3, 31),
+    (4, 30),
+    (5, 31),
+    (6, 30),
+    (7, 31),
+    (8, 31),
+    (9, 30),
+    (10, 31),
+    (11, 30),
+    (12, 31),
+];
+
+fn max_days_of_month(month: u32) -> u32 {
+    MONTH_MAX_DAYS
+        .iter()
+        .find(|(m, _)| *m == month)
+        .map_or(0, |(_, days)| *days)
+}
+
+/// Every allowed day-of-month must be able to occur in at least one allowed
+/// month — otherwise the expression can never match (e.g. `0 0 30 2 *`,
+/// February never has a 30th). Callers apply this only to the dom-restricted
+/// case; under Vixie OR a restricted dow side always saves the expression.
+fn check_dom_satisfiable(expr: &CronExpr) -> Result<(), String> {
+    for &dom in &expr.days_of_month {
+        if !expr.months.iter().any(|&m| max_days_of_month(m) >= dom) {
+            return Err(format!(
+                "day-of-month {dom} cannot occur in any allowed month \
+                 (allowed months {:?} never have day {dom})",
+                expr.months
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_cron(expression: &str) -> Result<CronExpr, String> {
@@ -859,6 +908,77 @@ mod tests {
         assert!(ScheduleSpec::Cron {
             expression: "0 0 * * *".into(),
             time_zone: "Bad/Zone".into()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn validate_rejects_unsatisfiable_cron_expressions() {
+        // Feb 30 never exists → the expression would pass syntax checks but
+        // panic in next_after() after the bounded scan; reject it up front.
+        let err = ScheduleSpec::Cron {
+            expression: "0 0 30 2 *".into(),
+            time_zone: "UTC".into(),
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.contains("30"),
+            "error should name the impossible day-of-month, got: {err}"
+        );
+
+        // Apr/Jun/Sep/Nov all have at most 30 days → day 31 impossible
+        let err = ScheduleSpec::Cron {
+            expression: "0 0 31 4,6,9,11 *".into(),
+            time_zone: "UTC".into(),
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.contains("31"),
+            "error should name the impossible day-of-month, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_satisfiable_cron_expressions() {
+        // Feb 29 exists in leap years
+        assert!(ScheduleSpec::Cron {
+            expression: "0 0 29 2 *".into(),
+            time_zone: "UTC".into()
+        }
+        .validate()
+        .is_ok());
+        // Jan 31 always exists
+        assert!(ScheduleSpec::Cron {
+            expression: "0 0 31 1 *".into(),
+            time_zone: "UTC".into()
+        }
+        .validate()
+        .is_ok());
+        // both dom AND dow restricted → Vixie OR: any allowed Monday occurs,
+        // so the dow side keeps the expression satisfiable even though
+        // February has no 30th (the review's `0 0 30 2 * MON` example has
+        // 6 fields; the 5-field both-restricted form is `0 0 30 2 MON`)
+        assert!(ScheduleSpec::Cron {
+            expression: "0 0 30 2 MON".into(),
+            time_zone: "UTC".into()
+        }
+        .validate()
+        .is_ok());
+        // dow side also saves a 31st-only schedule in 30-day months
+        assert!(ScheduleSpec::Cron {
+            expression: "0 0 31 4,6,9,11 MON".into(),
+            time_zone: "UTC".into()
+        }
+        .validate()
+        .is_ok());
+        // the review's literal 6-field example stays invalid (cron5-v1 has
+        // no seconds field — `0 0 30 2 *` is minute hour dom month dow)
+        assert!(ScheduleSpec::Cron {
+            expression: "0 0 30 2 * MON".into(),
+            time_zone: "UTC".into()
         }
         .validate()
         .is_err());

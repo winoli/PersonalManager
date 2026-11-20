@@ -370,7 +370,7 @@ mod tests {
             retry_interval_seconds: 30,
             stop_grace_seconds: 15,
         };
-        let json = serde_json::to_value(&p).unwrap();
+        let json = serde_json::to_value(p).unwrap();
         assert_eq!(json["timeoutSeconds"].as_u64(), Some(60));
         assert_eq!(json["maxRetries"].as_u64(), Some(3));
         assert_eq!(json["retryIntervalSeconds"].as_u64(), Some(30));
@@ -382,7 +382,7 @@ mod tests {
             timeout_seconds: None,
             ..p
         };
-        let json = serde_json::to_value(&no_timeout).unwrap();
+        let json = serde_json::to_value(no_timeout).unwrap();
         assert!(json["timeoutSeconds"].is_null());
         let back: TaskRetryPolicy = serde_json::from_value(json).unwrap();
         assert_eq!(back, no_timeout);
