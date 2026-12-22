@@ -1,8 +1,10 @@
 //! SQLite storage foundation (doc/02 §13.1).
 //!
-//! - Forward-only SQL migrations in `src-tauri/migrations/*.sql`, applied
-//!   in filename order and recorded in `schema_migrations` (one
-//!   transaction per file).
+//! - Forward-only SQL migrations: the default open path applies the
+//!   compile-time [`EMBEDDED_MIGRATIONS`] manifest (`include_str!` of
+//!   `src-tauri/migrations/*.sql`, filename order); explicit-directory
+//!   entries ([`migrate`]) remain for dev and tests. Applied versions are
+//!   recorded in `schema_migrations` (one transaction per file).
 //! - A single connection guarded by a [`Mutex`] — acceptable for a
 //!   single-process desktop app.
 //! - Write transactions go through [`Database::with_write_txn`] — the
@@ -76,36 +78,41 @@ pub struct Database {
 
 impl Database {
     /// Open (creating parent directories as needed) a file database,
-    /// apply PRAGMAs and run pending migrations from
-    /// [`default_migrations_dir`].
+    /// apply PRAGMAs and run pending **embedded** migrations
+    /// ([`EMBEDDED_MIGRATIONS`]). Never reads the filesystem for
+    /// migrations: packaged installations do not ship
+    /// `src-tauri/migrations/`, and `CARGO_MANIFEST_DIR` points at the
+    /// build machine's source tree at runtime.
     pub fn open_file(path: &Path) -> Result<Self, DbError> {
-        Self::open_file_with_migrations(path, &default_migrations_dir())
+        let conn = open_file_connection(path)?;
+        migrate_embedded(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
-    /// [`Self::open_file`] with an explicit migrations directory.
+    /// [`Self::open_file`] with an explicit migrations **directory**
+    /// (dev/tests — the directory must exist at runtime).
     pub fn open_file_with_migrations(path: &Path, migrations_dir: &Path) -> Result<Self, DbError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let conn = Connection::open(path)?;
-        configure_pragmas(&conn, true)?;
+        let conn = open_file_connection(path)?;
         migrate(&conn, migrations_dir)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    /// In-memory database (tests): PRAGMAs + migrations, no WAL.
+    /// In-memory database (tests): PRAGMAs + **embedded** migrations, no WAL.
     pub fn open_in_memory() -> Result<Self, DbError> {
-        Self::open_in_memory_with_migrations(&default_migrations_dir())
+        let conn = open_memory_connection()?;
+        migrate_embedded(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     /// [`Self::open_in_memory`] with an explicit migrations directory.
     pub fn open_in_memory_with_migrations(migrations_dir: &Path) -> Result<Self, DbError> {
-        let conn = Connection::open_in_memory()?;
-        configure_pragmas(&conn, false)?;
+        let conn = open_memory_connection()?;
         migrate(&conn, migrations_dir)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -124,6 +131,10 @@ impl Database {
     ///   would double-bump.
     /// - If `f` returns `Err`, the whole transaction rolls back and the
     ///   revision is untouched.
+    /// - The closure must **not** re-enter [`Self::with_write_txn`] (or
+    ///   [`Self::lock`]) on the same `Database`: the connection mutex is
+    ///   not reentrant, so a nested call would deadlock. Nested work
+    ///   happens on the `tx` handle you already hold.
     pub fn with_write_txn<F, T>(&self, f: F) -> Result<T, DbError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, DbError>,
@@ -165,6 +176,26 @@ impl Database {
     }
 }
 
+/// Open a file connection with parent-directory creation and file
+/// PRAGMAs (`foreign_keys`, `busy_timeout`, WAL).
+fn open_file_connection(path: &Path) -> Result<Connection, DbError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let conn = Connection::open(path)?;
+    configure_pragmas(&conn, true)?;
+    Ok(conn)
+}
+
+/// Open an in-memory connection with non-WAL PRAGMAs.
+fn open_memory_connection() -> Result<Connection, DbError> {
+    let conn = Connection::open_in_memory()?;
+    configure_pragmas(&conn, false)?;
+    Ok(conn)
+}
+
 /// Apply the standard connection PRAGMAs: `foreign_keys = ON`,
 /// `busy_timeout`, and `journal_mode = WAL` for file databases
 /// (doc/02 §13.1 关键约束 / PRAGMA 要求).
@@ -179,38 +210,106 @@ pub fn configure_pragmas(conn: &Connection, journal_wal: bool) -> Result<(), DbE
     Ok(())
 }
 
-/// Directory holding the forward-only `*.sql` migrations.
+/// A migration compiled into the binary via `include_str!`.
+#[derive(Debug, Clone, Copy)]
+pub struct EmbeddedMigration {
+    /// Version identifier — identical to the `.sql` file stem used by
+    /// directory mode, so databases migrated either way never re-apply.
+    pub version: &'static str,
+    /// Full SQL of the migration file.
+    pub sql: &'static str,
+}
+
+/// Ordered manifest of migrations compiled into the binary. The default
+/// [`Database::open_file`] / [`Database::open_in_memory`] path applies
+/// exactly this list and never reads the filesystem for migrations:
+/// packaged installations (`tauri.conf.json` `bundle` ships no
+/// `resources`) do not contain `src-tauri/migrations/`, and
+/// `CARGO_MANIFEST_DIR` would point at the build machine's source tree at
+/// runtime. Keep entries in filename order with file-stem versions.
+pub static EMBEDDED_MIGRATIONS: &[EmbeddedMigration] = &[EmbeddedMigration {
+    version: "0001_initial_schema",
+    sql: include_str!("../../migrations/0001_initial_schema.sql"),
+}];
+
+/// Directory holding the on-disk `*.sql` migrations — used only by the
+/// **explicit-directory** entries ([`migrate`],
+/// [`Database::open_file_with_migrations`], …), mainly for dev and tests.
+/// The default open path does NOT use this: it applies
+/// [`EMBEDDED_MIGRATIONS`] compiled into the binary.
 pub fn default_migrations_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")
 }
 
-/// Apply every unapplied `*.sql` migration in `migrations_dir`, in
-/// filename order. Each file runs inside its own transaction and is
-/// recorded in `schema_migrations` only after its statements succeed.
-/// Forward-only: there are no down migrations. Returns the versions
-/// applied by this call (empty on an already-migrated database).
-pub fn migrate(conn: &Connection, migrations_dir: &Path) -> Result<Vec<String>, DbError> {
+/// Create `schema_migrations` if needed and return the versions already
+/// recorded on this database.
+fn applied_versions(conn: &Connection) -> Result<std::collections::HashSet<String>, DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version    TEXT PRIMARY KEY,
              applied_at TEXT NOT NULL
          );",
     )?;
-
-    let mut files: Vec<PathBuf> = std::fs::read_dir(migrations_dir)?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("sql"))
-        .collect();
-    files.sort();
-
     let mut applied: std::collections::HashSet<String> = Default::default();
-    {
-        let mut stmt = conn.prepare("SELECT version FROM schema_migrations")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            applied.insert(row?);
+    let mut stmt = conn.prepare("SELECT version FROM schema_migrations")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        applied.insert(row?);
+    }
+    Ok(applied)
+}
+
+/// Apply a single migration inside its own transaction and record its
+/// version. Shared by directory and embedded mode. Both the SQL
+/// execution and the version record are wrapped in [`DbError::Migration`]
+/// so every failure carries the version; the transaction rolls back
+/// either way, so nothing partial is ever applied or recorded.
+fn apply_migration(conn: &Connection, version: &str, sql: &str) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(sql).map_err(|e| DbError::Migration {
+        version: version.to_string(),
+        message: e.to_string(),
+    })?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        rusqlite::params![version, now_rfc3339()],
+    )
+    .map_err(|e| DbError::Migration {
+        version: version.to_string(),
+        message: format!("failed to record version: {e}"),
+    })?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Collect `*.sql` migration paths from `read_dir` results, **propagating
+/// per-entry I/O errors** instead of silently dropping them.
+fn collect_migration_paths(
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+) -> Result<Vec<PathBuf>, DbError> {
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry?;
+        if path.extension().and_then(|e| e.to_str()) == Some("sql") {
+            paths.push(path);
         }
     }
+    Ok(paths)
+}
+
+/// Apply every unapplied `*.sql` migration in `migrations_dir`, in
+/// filename order — the explicit-directory entry (dev/tests); the default
+/// open path uses [`migrate_embedded`] instead. Each file runs inside its
+/// own transaction and is recorded in `schema_migrations` only after its
+/// statements succeed. Forward-only: there are no down migrations.
+/// Returns the versions applied by this call (empty on an
+/// already-migrated database).
+pub fn migrate(conn: &Connection, migrations_dir: &Path) -> Result<Vec<String>, DbError> {
+    let applied = applied_versions(conn)?;
+    let mut files = collect_migration_paths(
+        std::fs::read_dir(migrations_dir)?.map(|entry| entry.map(|e| e.path())),
+    )?;
+    files.sort();
 
     let mut newly_applied = Vec::new();
     for file in files {
@@ -223,17 +322,27 @@ pub fn migrate(conn: &Connection, migrations_dir: &Path) -> Result<Vec<String>, 
             continue;
         }
         let sql = std::fs::read_to_string(&file)?;
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(&sql).map_err(|e| DbError::Migration {
-            version: version.clone(),
-            message: e.to_string(),
-        })?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            rusqlite::params![version, now_rfc3339()],
-        )?;
-        tx.commit()?;
+        apply_migration(conn, &version, &sql)?;
         newly_applied.push(version);
+    }
+    Ok(newly_applied)
+}
+
+/// Apply every unapplied migration from [`EMBEDDED_MIGRATIONS`] — the
+/// default path used by [`Database::open_file`] /
+/// [`Database::open_in_memory`]. Shares [`applied_versions`] and
+/// [`apply_migration`] with directory mode, so version identifiers and
+/// bookkeeping are identical and previously migrated databases never
+/// re-apply.
+fn migrate_embedded(conn: &Connection) -> Result<Vec<String>, DbError> {
+    let applied = applied_versions(conn)?;
+    let mut newly_applied = Vec::new();
+    for migration in EMBEDDED_MIGRATIONS {
+        if applied.contains(migration.version) {
+            continue;
+        }
+        apply_migration(conn, migration.version, migration.sql)?;
+        newly_applied.push(migration.version.to_string());
     }
     Ok(newly_applied)
 }
@@ -509,6 +618,214 @@ mod tests {
         assert!(table_exists(&conn, "executions"));
     }
 
+    // -- embedded manifest & migration execution (packaged installs) --------
+
+    #[test]
+    fn embedded_migration_manifest_is_ordered_and_complete() {
+        let versions: Vec<&str> = EMBEDDED_MIGRATIONS.iter().map(|m| m.version).collect();
+        assert_eq!(
+            versions,
+            vec!["0001_initial_schema"],
+            "ordered manifest must contain exactly the initial migration"
+        );
+        let sql = EMBEDDED_MIGRATIONS[0].sql;
+        assert!(
+            sql.contains("CREATE TABLE IF NOT EXISTS read_model_revisions"),
+            "embedded SQL must be the real 0001 schema"
+        );
+        // sync guard: the compile-time copy equals the on-disk file
+        let on_disk = std::fs::read_to_string(
+            default_migrations_dir().join("0001_initial_schema.sql"),
+        )
+        .expect("0001_initial_schema.sql must exist in the source tree");
+        assert_eq!(
+            sql, on_disk,
+            "embedded manifest must stay in sync with the .sql file"
+        );
+    }
+
+    #[test]
+    fn embedded_manifest_matches_directory_mode_versions() {
+        // directory (explicit-dir) entry …
+        let dir_conn = Connection::open_in_memory().unwrap();
+        configure_pragmas(&dir_conn, false).unwrap();
+        let dir_applied = migrate(&dir_conn, &default_migrations_dir()).unwrap();
+        // … and embedded (default) entry must record identical versions
+        let emb_conn = Connection::open_in_memory().unwrap();
+        configure_pragmas(&emb_conn, false).unwrap();
+        let emb_applied = migrate_embedded(&emb_conn).unwrap();
+        assert_eq!(
+            dir_applied, emb_applied,
+            "version identifiers must be identical between directory and embedded modes"
+        );
+    }
+
+    #[test]
+    fn existing_database_reopened_does_not_replay_migrations() {
+        let dir = std::env::temp_dir().join(format!("pm-replay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.db");
+        // legacy directory-mode database (pre-fix installs used the dir entry)
+        {
+            let conn = Connection::open(&path).unwrap();
+            configure_pragmas(&conn, true).unwrap();
+            let applied = migrate(&conn, &default_migrations_dir()).unwrap();
+            assert_eq!(applied, vec!["0001_initial_schema".to_string()]);
+            drop(conn); // close before reopening
+        }
+        // default (embedded) open must not re-apply or duplicate versions
+        let db = Database::open_file(&path).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "old DB reopened must not replay migrations");
+            let version: String = conn
+                .query_row("SELECT version FROM schema_migrations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, "0001_initial_schema");
+        }
+        drop(db); // a second default open is also a no-op
+        let db2 = Database::open_file(&path).unwrap();
+        {
+            let conn = db2.lock().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "second default open must not replay either");
+        }
+        drop(db2); // close the connection before cleaning the temp dir
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_file_migrations_apply_in_filename_order() {
+        let dir = std::env::temp_dir().join(format!("pm-order-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // created in scrambled order on purpose — filename order must win
+        std::fs::write(dir.join("0010_tenth.sql"), "CREATE TABLE IF NOT EXISTS t_tenth (x);")
+            .unwrap();
+        std::fs::write(dir.join("0002_second.sql"), "CREATE TABLE IF NOT EXISTS t_second (x);")
+            .unwrap();
+        std::fs::write(dir.join("0001_first.sql"), "CREATE TABLE IF NOT EXISTS t_first (x);")
+            .unwrap();
+        // non-.sql files are ignored
+        std::fs::write(dir.join("README.md"), "not a migration").unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        configure_pragmas(&conn, false).unwrap();
+        let applied = migrate(&conn, &dir).unwrap();
+        assert_eq!(applied, vec!["0001_first", "0002_second", "0010_tenth"]);
+        assert!(
+            migrate(&conn, &dir).unwrap().is_empty(),
+            "second run must apply nothing"
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_migration_rolls_back_is_not_recorded_and_can_retry() {
+        let dir = std::env::temp_dir().join(format!("pm-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0001_ok.sql"), "CREATE TABLE IF NOT EXISTS ok_base (x);")
+            .unwrap();
+        std::fs::write(
+            dir.join("0002_bad.sql"),
+            "CREATE TABLE IF NOT EXISTS partial_row (x);\n\
+             INSERT INTO partial_row VALUES (1);\n\
+             THIS IS NOT VALID SQL;",
+        )
+        .unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        configure_pragmas(&conn, false).unwrap();
+        // one migrate call applies 0001 (own transaction, committed) and
+        // then fails on 0002 — its statements roll back with the tx
+        let err = migrate(&conn, &dir).unwrap_err();
+        match &err {
+            DbError::Migration { version, .. } => assert_eq!(version, "0002_bad"),
+            other => panic!("expected Migration error, got {other:?}"),
+        }
+        assert!(
+            table_exists(&conn, "ok_base"),
+            "0001 must have committed in its own transaction"
+        );
+        assert!(
+            !table_exists(&conn, "partial_row"),
+            "failed migration statements must roll back"
+        );
+        let recorded: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(recorded, 1, "failed migration must not be recorded");
+
+        // fix the file, then retry succeeds
+        std::fs::write(dir.join("0002_bad.sql"), "CREATE TABLE IF NOT EXISTS partial_row (x);")
+            .unwrap();
+        let second = migrate(&conn, &dir).unwrap();
+        assert_eq!(second, vec!["0002_bad"]);
+        assert!(table_exists(&conn, "partial_row"));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_record_failure_error_carries_version() {
+        let dir = std::env::temp_dir().join(format!("pm-recverr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0001_ok.sql"), "CREATE TABLE IF NOT EXISTS ok_base (x);")
+            .unwrap();
+        // the migration file pre-inserts its own version row, so the
+        // executor's record INSERT hits the PRIMARY KEY conflict
+        std::fs::write(
+            dir.join("0002_conflict.sql"),
+            "INSERT INTO schema_migrations (version, applied_at)\n\
+             VALUES ('0002_conflict', '2026-01-01T00:00:00.000Z');",
+        )
+        .unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        configure_pragmas(&conn, false).unwrap();
+        // 0001 commits first; recording 0002 then hits the PRIMARY KEY
+        // conflict created by the file's own self-insert
+        let err = migrate(&conn, &dir).unwrap_err();
+        assert!(
+            matches!(&err, DbError::Migration { version, .. } if version == "0002_conflict"),
+            "expected Migration{{0002_conflict}}, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("0002_conflict"),
+            "version-record failure must carry the version: {msg}"
+        );
+        // the file's own self-insert rolled back with the transaction
+        let recorded: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(recorded, 1, "conflicted record must roll back");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_migration_paths_propagates_entry_errors() {
+        let entries = vec![
+            Ok::<PathBuf, std::io::Error>(PathBuf::from("0001_ok.sql")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "entry vanished",
+            )),
+            Ok(PathBuf::from("0002_next.sql")),
+        ];
+        let err = collect_migration_paths(entries).unwrap_err();
+        assert!(
+            matches!(err, DbError::Io(_)),
+            "read_dir entry errors must propagate, got {err:?}"
+        );
+    }
+
     #[test]
     fn all_fifteen_tables_exist_with_path_only_columns() {
         let db = db();
@@ -576,6 +893,7 @@ mod tests {
             let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0)).unwrap();
             assert_eq!(fk, 1);
         }
+        drop(dbf); // close the connection before cleaning the temp dir
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1045,6 +1363,7 @@ mod tests {
             assert_eq!(got, 4);
         }
         assert_eq!(db.current_revision().unwrap(), 4);
+        drop(db); // close the connection before cleaning the temp dir
         let _ = std::fs::remove_dir_all(&dir);
     }
 
