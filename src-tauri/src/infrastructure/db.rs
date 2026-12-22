@@ -399,17 +399,20 @@ mod tests {
 
     const TS: &str = "2026-01-01T00:00:00.000Z";
 
-    /// All 15 tables required by doc/02 §13.1 + read_model_revisions.
-    const ALL_TABLES: [&str; 15] = [
+    /// All tables required by doc/02 §13.1 (baseline + v1.3 request layer)
+    /// + read_model_revisions.
+    const ALL_TABLES: [&str; 17] = [
         "schema_migrations",
         "registered_scripts",
         "task_definitions",
         "schedules",
-        "task_queue_markers",
+        "task_requests",
+        "request_dedup",
         "service_definitions",
         "executions",
         "attempts",
         "service_sessions",
+        "service_bindings",
         "recovery_chains",
         "structured_events",
         "artifacts",
@@ -519,17 +522,14 @@ mod tests {
         conn: &Connection,
         id: &str,
         task_id: &str,
-        schedule_id: Option<&str>,
-        trigger: &str,
-        scheduled_at: Option<&str>,
+        request_id: &str,
         state: &str,
     ) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO executions
-                 (id, task_id, schedule_id, trigger, scheduled_at_utc, state,
-                  created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-            params![id, task_id, schedule_id, trigger, scheduled_at, state, TS],
+                 (id, task_id, request_id, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, task_id, request_id, state, TS],
         )?;
         Ok(())
     }
@@ -578,7 +578,8 @@ mod tests {
     ) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO service_sessions
-                 (id, service_id, recovery_chain_id, trigger, state, created_at, updated_at)
+                 (id, service_id, recovery_chain_id, trigger_type, state,
+                  created_at, updated_at)
              VALUES (?1, ?2, ?3, 'manual', ?4, ?5, ?5)",
             params![id, service_id, chain_id, state, TS],
         )?;
@@ -827,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn all_fifteen_tables_exist_with_path_only_columns() {
+    fn all_required_tables_exist_with_path_only_columns() {
         let db = db();
         let conn = db.lock().unwrap();
         for name in ALL_TABLES {
@@ -918,35 +919,28 @@ mod tests {
     }
 
     #[test]
-    fn schedule_occurrence_dedup_key_unique() {
+    fn schedule_occurrence_dedup_moved_to_task_requests() {
+        // doc/02 §13.1 v1.3: 计划去重与来源字段迁入请求层 — executions no
+        // longer own (schedule_id, scheduled_at_utc); the dedup key lives on
+        // task_requests and is asserted in task_requests_schedule_dedup_partial_unique.
         let db = db();
         let conn = db.lock().unwrap();
-        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
-        insert_task(&conn, "t1", "s1").unwrap();
-        insert_schedule(&conn, "sc1", "t1").unwrap();
-
-        let at = "2026-11-12T04:00:00Z";
-        insert_execution(&conn, "e1", "t1", Some("sc1"), "schedule", Some(at), "starting")
-            .unwrap();
-        let dup = insert_execution(&conn, "e2", "t1", Some("sc1"), "schedule", Some(at), "starting");
+        let cols = table_columns(&conn, "executions");
+        for legacy in ["schedule_id", "scheduled_at_utc", "trigger"] {
+            assert!(
+                !has_column(&cols, legacy),
+                "executions.{legacy} must move to the request layer"
+            );
+        }
+        assert!(has_column(&cols, "request_id"), "executions.request_id must exist");
         assert!(
-            dup.is_err(),
-            "duplicate (schedule_id, scheduled_at_utc) must be rejected"
+            index_exists(&conn, "ux_executions_request"),
+            "executions.request_id must be unique"
         );
-        // different occurrence is fine
-        insert_execution(
-            &conn,
-            "e3",
-            "t1",
-            Some("sc1"),
-            "schedule",
-            Some("2026-11-13T04:00:00Z"),
-            "starting",
-        )
-        .unwrap();
-        // manual executions carry NULL in both columns — multiple allowed
-        insert_execution(&conn, "e4", "t1", None, "manual", None, "starting").unwrap();
-        insert_execution(&conn, "e5", "t1", None, "manual", None, "starting").unwrap();
+        assert!(
+            !index_exists(&conn, "ux_executions_schedule_occurrence"),
+            "legacy schedule dedup index must not exist on executions"
+        );
     }
 
     // -- state CHECK constraints match the domain enums ----------------------
@@ -969,23 +963,19 @@ mod tests {
         let conn = db.lock().unwrap();
         let expected = serde_strings(&all);
         assert_eq!(check_in_values(&conn, "executions", "state"), expected);
-        // every domain variant is accepted by the DB
+        // every domain variant is accepted by the DB (each execution needs
+        // its own accepted request — request_id is NOT NULL UNIQUE)
         insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
         insert_task(&conn, "t1", "s1").unwrap();
         for (i, state) in expected.iter().enumerate() {
-            insert_execution(
-                &conn,
-                &format!("e{i}"),
-                "t1",
-                None,
-                "manual",
-                None,
-                state,
-            )
-            .unwrap_or_else(|e| panic!("state {state} must be accepted: {e}"));
+            let request_id = format!("r{i}");
+            insert_request(&conn, &request_id, "s1", "started", None).unwrap();
+            insert_execution(&conn, &format!("e{i}"), "t1", &request_id, state)
+                .unwrap_or_else(|e| panic!("state {state} must be accepted: {e}"));
         }
         // an unknown state string is rejected
-        let bad = insert_execution(&conn, "ebad", "t1", None, "manual", None, "exploded");
+        insert_request(&conn, "rbad", "s1", "started", None).unwrap();
+        let bad = insert_execution(&conn, "ebad", "t1", "rbad", "exploded");
         assert!(bad.is_err(), "bogus execution state must be rejected");
     }
 
@@ -1008,7 +998,8 @@ mod tests {
         assert_eq!(check_in_values(&conn, "attempts", "state"), expected);
         insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
         insert_task(&conn, "t1", "s1").unwrap();
-        insert_execution(&conn, "e1", "t1", None, "manual", None, "running").unwrap();
+        insert_request(&conn, "r1", "s1", "started", None).unwrap();
+        insert_execution(&conn, "e1", "t1", "r1", "running").unwrap();
         for (i, state) in expected.iter().enumerate() {
             insert_attempt(&conn, &format!("a{i}"), "e1", (i + 1) as i64, state)
                 .unwrap_or_else(|e| panic!("attempt state {state} must be accepted: {e}"));
@@ -1226,7 +1217,9 @@ mod tests {
         let conn = db.lock().unwrap();
         let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0)).unwrap();
         assert_eq!(fk, 1);
-        let bad = insert_execution(&conn, "e1", "no-such-task", None, "manual", None, "starting");
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_request(&conn, "r1", "s1", "started", None).unwrap();
+        let bad = insert_execution(&conn, "e1", "no-such-task", "r1", "starting");
         assert!(bad.is_err(), "execution with unknown task_id must be rejected");
     }
 
@@ -1255,7 +1248,8 @@ mod tests {
         insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
         insert_task(&conn, "t1", "s1").unwrap();
         insert_schedule(&conn, "sc1", "t1").unwrap();
-        insert_execution(&conn, "e1", "t1", None, "manual", None, "running").unwrap();
+        insert_request(&conn, "r1", "s1", "started", None).unwrap();
+        insert_execution(&conn, "e1", "t1", "r1", "running").unwrap();
         insert_attempt(&conn, "a1", "e1", 1, "created").unwrap();
 
         conn.execute("DELETE FROM task_definitions WHERE id = 't1'", [])
@@ -1269,6 +1263,15 @@ mod tests {
         assert_eq!(count("schedules"), 0, "schedules must cascade with the task");
         assert_eq!(count("executions"), 0, "executions must cascade with the task");
         assert_eq!(count("attempts"), 0, "attempts must cascade transitively");
+        // request history belongs to the registration, not the task definition:
+        // the row survives with its execution link cleared (doc/01 §6.1)
+        assert_eq!(count("task_requests"), 1, "request history must survive");
+        let execution_id: Option<String> = conn
+            .query_row("SELECT execution_id FROM task_requests WHERE id = 'r1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(execution_id, None, "request must lose its deleted execution");
     }
 
     // -- transactions & read-model revision (doc/02 §13.1) -------------------
@@ -1410,15 +1413,30 @@ mod tests {
         let db = db();
         let conn = db.lock().unwrap();
         for name in [
+            // baseline
             "ix_activities_created_at",
             "ix_executions_task_started",
             "ix_artifacts_execution",
-            "ux_executions_schedule_occurrence",
             "ix_attempts_state",
             "ix_service_sessions_service",
+            // v1.3 (doc/02 §13.1)
+            "ux_registered_scripts_path_active",
+            "ux_registered_scripts_manifest_id_active",
+            "ux_task_requests_queued",
+            "ux_task_requests_schedule",
+            "ux_executions_request",
+            "ux_request_dedup_scope",
+            "ix_request_dedup_expires",
+            "ux_service_bindings_pair",
+            "ix_service_bindings_service",
         ] {
             assert!(index_exists(&conn, name), "missing index {name}");
         }
+        // the retired queue-marker index must be gone
+        assert!(
+            !index_exists(&conn, "ix_task_queue_markers_execution"),
+            "retired task_queue_markers index must not exist"
+        );
     }
 
     #[test]
@@ -1427,30 +1445,16 @@ mod tests {
         let conn = db.lock().unwrap();
         insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
         insert_task(&conn, "t1", "s1").unwrap();
-        insert_execution(&conn, "e1", "t1", None, "manual", None, "running").unwrap();
+        insert_request(&conn, "r1", "s1", "started", None).unwrap();
+        insert_execution(&conn, "e1", "t1", "r1", "running").unwrap();
         insert_attempt(&conn, "a1", "e1", 1, "created").unwrap();
         let dup = insert_attempt(&conn, "a2", "e1", 1, "created");
         assert!(dup.is_err(), "duplicate attempt_no per execution must be rejected");
         insert_attempt(&conn, "a3", "e1", 2, "created").unwrap();
     }
 
-    #[test]
-    fn queue_marker_one_per_task() {
-        let db = db();
-        let conn = db.lock().unwrap();
-        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
-        insert_task(&conn, "t1", "s1").unwrap();
-        conn.execute(
-            "INSERT INTO task_queue_markers (task_id, created_at) VALUES ('t1', ?1)",
-            [TS],
-        )
-        .unwrap();
-        let dup = conn.execute(
-            "INSERT INTO task_queue_markers (task_id, created_at) VALUES ('t1', ?1)",
-            [TS],
-        );
-        assert!(dup.is_err(), "second queue marker for one task must be rejected");
-    }
+    // queue markers are retired: task_queue_markers_replaced_by_task_requests
+    // asserts the queue now lives on task_requests.
 
     #[test]
     fn structured_events_owner_seq_and_payload_cap() {
@@ -1458,7 +1462,8 @@ mod tests {
         let conn = db.lock().unwrap();
         insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
         insert_task(&conn, "t1", "s1").unwrap();
-        insert_execution(&conn, "e1", "t1", None, "manual", None, "running").unwrap();
+        insert_request(&conn, "r1", "s1", "started", None).unwrap();
+        insert_execution(&conn, "e1", "t1", "r1", "running").unwrap();
 
         // an event needs an execution or session owner
         let no_owner = conn.execute(
@@ -1502,5 +1507,934 @@ mod tests {
             params![exact, TS],
         )
         .unwrap();
+    }
+
+    // -- v1.3 request & registration storage (plan 0.5; doc/02 §13.1,
+    //    doc/01 §6.1/§8, doc/03 §28–30) ------------------------------------
+
+    /// One `task_requests` row (doc/02 §6.4, doc/03 §28.1). `outcome` is the
+    /// immutable initial receipt; `status` is the current five-value state.
+    fn insert_request(
+        conn: &Connection,
+        id: &str,
+        registration_id: &str,
+        status: &str,
+        scheduled_at: Option<&str>,
+    ) -> Result<(), DbError> {
+        let outcome = match status {
+            "queued" | "started" | "skipped" => status,
+            // replaced / cancelled requests were originally accepted as queued
+            _ => "queued",
+        };
+        conn.execute(
+            "INSERT INTO task_requests
+                 (id, registration_id, trigger_type, principal_type, principal_id,
+                  package_generation, scheduled_at, outcome, status,
+                  created_at, updated_at)
+             VALUES (?1, ?2, 'manual', 'user', 'local-user', 0, ?3, ?4, ?5, ?6, ?6)",
+            params![id, registration_id, scheduled_at, outcome, status, TS],
+        )?;
+        Ok(())
+    }
+
+    /// One `service_bindings` row (doc/02 §6.11, doc/03 §29). The declaring
+    /// side is a registration UUID; `kind = 'plugin'` arrives with plugin
+    /// support (plan 0.8/8.1), so the storage contract is tested with the
+    /// kinds that exist today.
+    fn insert_binding(
+        conn: &Connection,
+        id: &str,
+        plugin_registration_id: &str,
+        service_registration_id: &str,
+        service_manifest_id: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT INTO service_bindings
+                 (id, plugin_registration_id, service_registration_id,
+                  service_manifest_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, plugin_registration_id, service_registration_id, service_manifest_id, TS],
+        )?;
+        Ok(())
+    }
+
+    /// One `request_dedup` row (doc/03 §28.2): scope + key + input HMAC +
+    /// initial receipt + expiry.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_dedup(
+        conn: &Connection,
+        id: &str,
+        principal_type: &str,
+        principal_id: &str,
+        registration_id: &str,
+        idempotency_key: &str,
+        input_hmac: &str,
+        request_id: &str,
+        expires_at: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT INTO request_dedup
+                 (id, principal_type, principal_id, registration_id, idempotency_key,
+                  input_hmac, receipt_json, request_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                principal_type,
+                principal_id,
+                registration_id,
+                idempotency_key,
+                input_hmac,
+                format!(r#"{{"requestId":"{request_id}","outcome":"started"}}"#),
+                request_id,
+                TS,
+                expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Full request → execution → attempt graph for the final schema:
+    /// the request is accepted first, the execution then claims it, and the
+    /// back-reference is written in the same flow the application uses
+    /// (doc/02 §6.4: only `started` has exactly one Execution).
+    fn insert_run(
+        conn: &Connection,
+        registration_id: &str,
+        execution_id: &str,
+        request_id: &str,
+        attempt_id: &str,
+    ) -> Result<(), DbError> {
+        insert_request(conn, request_id, registration_id, "started", None)?;
+        conn.execute(
+            "INSERT INTO executions
+                 (id, task_id, request_id, state, created_at, updated_at)
+             VALUES (?1,
+                     (SELECT id FROM task_definitions
+                      WHERE registration_id = ?2 LIMIT 1),
+                     ?3, 'running', ?4, ?4)",
+            params![execution_id, registration_id, request_id, TS],
+        )?;
+        conn.execute(
+            "UPDATE task_requests SET execution_id = ?1 WHERE id = ?2",
+            params![execution_id, request_id],
+        )?;
+        conn.execute(
+            "INSERT INTO attempts
+                 (id, execution_id, attempt_no, state, created_at, updated_at)
+             VALUES (?1, ?2, 1, 'created', ?3, ?3)",
+            params![attempt_id, execution_id, TS],
+        )?;
+        Ok(())
+    }
+
+    /// Service session with an explicit trigger source (doc/03 §7.1) and
+    /// optional caller identity (doc/02 §6.5).
+    fn insert_session_source(
+        conn: &Connection,
+        id: &str,
+        service_id: &str,
+        chain_id: Option<&str>,
+        state: &str,
+        trigger_type: &str,
+        caller_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT INTO service_sessions
+                 (id, service_id, recovery_chain_id, trigger_type, caller_id,
+                  state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![id, service_id, chain_id, trigger_type, caller_id, state, TS],
+        )?;
+        Ok(())
+    }
+
+    // -- registration partial uniqueness & re-registration (doc/01 §6.1,
+    //    doc/02 §13.1 关键约束) -------------------------------------------
+
+    #[test]
+    fn registered_scripts_archive_allows_reregistration() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        // two live registrations may not share path or manifest id
+        assert!(
+            insert_script(&conn, "s2", "C:\\Scripts\\backup", "home.example.other").is_err(),
+            "live duplicate path must be rejected"
+        );
+        assert!(
+            insert_script(&conn, "s3", "C:\\Scripts\\other", "home.example.backup").is_err(),
+            "live duplicate manifest id must be rejected"
+        );
+        // soft-delete (archive) the first registration …
+        conn.execute(
+            "UPDATE registered_scripts SET removed_at = ?1 WHERE id = 's1'",
+            [TS],
+        )
+        .unwrap();
+        // … the archived path and manifest id become registrable again
+        insert_script(&conn, "s4", "C:\\Scripts\\backup", "home.example.backup")
+            .unwrap_or_else(|e| panic!("archived registration must not block re-registration: {e}"));
+        // history is kept: the archived row still exists
+        let archived: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM registered_scripts WHERE removed_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived, 1, "archived registration must be kept");
+        // … and the new live row owns the path again
+        let live: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM registered_scripts
+                 WHERE path = 'C:\\Scripts\\backup' AND removed_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 1, "exactly one live registration may hold the path");
+    }
+
+    // -- task_requests replace queue markers (doc/02 §13.1 v1.3,
+    //    doc/03 §28.1) -----------------------------------------------------
+
+    #[test]
+    fn task_queue_markers_replaced_by_task_requests() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        assert!(
+            !table_exists(&conn, "task_queue_markers"),
+            "doc/02 §13.1 v1.3 retires task_queue_markers; the queue lives in task_requests"
+        );
+        assert!(table_exists(&conn, "task_requests"), "task_requests must exist");
+        assert!(table_exists(&conn, "request_dedup"), "request_dedup must exist");
+
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        // at most one queued request per registration (partial unique index)
+        insert_request(&conn, "r1", "s1", "queued", None).unwrap();
+        assert!(
+            insert_request(&conn, "r2", "s1", "queued", None).is_err(),
+            "second queued request for one registration must be rejected"
+        );
+        // once the first leaves 'queued' the slot frees up
+        conn.execute("UPDATE task_requests SET status = 'started' WHERE id = 'r1'", [])
+            .unwrap();
+        insert_request(&conn, "r3", "s1", "queued", None).unwrap();
+        // … and other registrations keep their own slot
+        insert_script(&conn, "s2", "C:\\Scripts\\other", "home.example.other").unwrap();
+        insert_request(&conn, "r4", "s2", "queued", None).unwrap();
+        // non-queued history rows are never limited by the queue index
+        conn.execute(
+            "UPDATE task_requests SET status = 'replaced' WHERE id = 'r3'",
+            [],
+        )
+        .unwrap();
+        insert_request(&conn, "r5", "s1", "queued", None).unwrap();
+    }
+
+    #[test]
+    fn task_requests_schedule_dedup_partial_unique() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_script(&conn, "s2", "C:\\Scripts\\other", "home.example.other").unwrap();
+
+        let at = "2026-11-12T04:00:00.000Z";
+        insert_request(&conn, "r1", "s1", "started", Some(at)).unwrap();
+        assert!(
+            insert_request(&conn, "r2", "s1", "queued", Some(at)).is_err(),
+            "duplicate (registration_id, scheduled_at) must be rejected"
+        );
+        // another occurrence of the same registration is fine
+        insert_request(&conn, "r3", "s1", "started", Some("2026-11-13T04:00:00.000Z"))
+            .unwrap();
+        // the same occurrence of another registration is fine
+        insert_request(&conn, "r4", "s2", "queued", Some(at)).unwrap();
+        // manual / external triggers carry NULL scheduled_at — unlimited
+        insert_request(&conn, "r5", "s1", "queued", None).unwrap();
+        insert_request(&conn, "r6", "s1", "started", None).unwrap();
+    }
+
+    #[test]
+    fn schedule_last_scheduled_at_high_watermark() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+        insert_schedule(&conn, "sc1", "t1").unwrap();
+
+        let cols = table_columns(&conn, "schedules");
+        assert!(
+            has_column(&cols, "last_scheduled_at"),
+            "schedules.last_scheduled_at high-water mark must exist (doc/02 §13.1 v1.3)"
+        );
+        // NULL until the first accepted scheduled trigger
+        let initial: Option<String> = conn
+            .query_row(
+                "SELECT last_scheduled_at FROM schedules WHERE id = 'sc1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(initial, None);
+        // the watermark stores the last accepted UTC occurrence
+        let at = "2026-11-12T04:00:00.000Z";
+        conn.execute(
+            "UPDATE schedules SET last_scheduled_at = ?1 WHERE id = 'sc1'",
+            [at],
+        )
+        .unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT last_scheduled_at FROM schedules WHERE id = 'sc1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, at, "high-water mark must round-trip");
+        // moving the watermark forward keeps the column a plain nullable
+        // TEXT — it is never part of a uniqueness rule
+        let later = "2026-11-13T04:00:00.000Z";
+        conn.execute(
+            "UPDATE schedules SET last_scheduled_at = ?1 WHERE id = 'sc1'",
+            [later],
+        )
+        .unwrap();
+        let updated: String = conn
+            .query_row(
+                "SELECT last_scheduled_at FROM schedules WHERE id = 'sc1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated, later, "watermark must advance");
+    }
+
+    // -- request_dedup (doc/03 §28.2) --------------------------------------
+
+    #[test]
+    fn request_dedup_scope_key_and_expiry() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_script(&conn, "s2", "C:\\Scripts\\other", "home.example.other").unwrap();
+        insert_request(&conn, "r1", "s1", "started", None).unwrap();
+        insert_request(&conn, "r2", "s2", "started", None).unwrap();
+
+        let cols = table_columns(&conn, "request_dedup");
+        for col in [
+            "principal_type",
+            "principal_id",
+            "registration_id",
+            "idempotency_key",
+            "input_hmac",
+            "receipt_json",
+            "request_id",
+            "created_at",
+            "expires_at",
+        ] {
+            assert!(has_column(&cols, col), "request_dedup.{col} must exist");
+        }
+        assert!(
+            index_exists(&conn, "ix_request_dedup_expires"),
+            "expiry index required for window cleanup"
+        );
+
+        let expires = "2026-01-02T00:00:00.000Z"; // created + 24h
+        insert_dedup(
+            &conn, "d1", "external_caller", "caller_1", "s1", "key-1", "hmac-1", "r1", expires,
+        )
+        .unwrap();
+        // (principal_type, principal_id, registration_id, key) is the scope
+        assert!(
+            insert_dedup(
+                &conn, "d2", "external_caller", "caller_1", "s1", "key-1", "hmac-2", "r1", expires,
+            )
+            .is_err(),
+            "duplicate idempotency scope must be rejected"
+        );
+        insert_dedup(
+            &conn, "d3", "external_caller", "caller_2", "s1", "key-1", "hmac-1", "r1", expires,
+        )
+        .unwrap_or_else(|e| panic!("different principal must have its own scope: {e}"));
+        insert_dedup(
+            &conn, "d4", "plugin", "caller_1", "s1", "key-1", "hmac-1", "r1", expires,
+        )
+        .unwrap_or_else(|e| panic!("different principal type must have its own scope: {e}"));
+        insert_dedup(
+            &conn, "d5", "external_caller", "caller_1", "s2", "key-1", "hmac-1", "r2", expires,
+        )
+        .unwrap_or_else(|e| panic!("different registration must have its own scope: {e}"));
+        insert_dedup(
+            &conn, "d6", "external_caller", "caller_1", "s1", "key-2", "hmac-1", "r1", expires,
+        )
+        .unwrap_or_else(|e| panic!("different key must have its own scope: {e}"));
+
+        // key charset: ^[A-Za-z0-9_-]{1,64}$ (doc/03 §28.2)
+        assert!(
+            insert_dedup(
+                &conn, "d7", "user", "u1", "s1", "bad key!", "hmac", "r1", expires,
+            )
+            .is_err(),
+            "idempotency key with illegal characters must be rejected"
+        );
+        let too_long = "k".repeat(65);
+        assert!(
+            insert_dedup(
+                &conn, "d8", "user", "u1", "s1", &too_long, "hmac", "r1", expires,
+            )
+            .is_err(),
+            "idempotency key longer than 64 chars must be rejected"
+        );
+        let exactly_64 = "k".repeat(64);
+        insert_dedup(
+            &conn, "d9", "user", "u1", "s1", &exactly_64, "hmac", "r1", expires,
+        )
+        .unwrap_or_else(|e| panic!("64-char key must be accepted: {e}"));
+        assert!(
+            insert_dedup(
+                &conn, "d10", "user", "u1", "s1", "", "hmac", "r1", expires,
+            )
+            .is_err(),
+            "empty idempotency key must be rejected"
+        );
+        // only the HMAC fingerprint and the receipt are stored — no raw input
+        let raw_cols: Vec<String> = table_columns(&conn, "request_dedup")
+            .into_iter()
+            .filter(|c| c.contains("input") && c != "input_hmac")
+            .collect();
+        assert!(
+            raw_cols.is_empty(),
+            "request_dedup must not store raw inputs: {raw_cols:?}"
+        );
+    }
+
+    // -- service bindings, both directions (doc/02 §6.11/§13.1, doc/03 §29)
+
+    #[test]
+    fn service_bindings_bidirectional_lookup() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "p1", "C:\\Plugins\\media", "home.example.media-studio").unwrap();
+        insert_script_kind(&conn, "svc1", "C:\\Services\\web", "home.example.web", "service")
+            .unwrap();
+
+        insert_binding(&conn, "b1", "p1", "svc1", "home.example.web").unwrap();
+        assert!(
+            insert_binding(&conn, "b2", "p1", "svc1", "home.example.web").is_err(),
+            "duplicate (plugin, service) binding must be rejected"
+        );
+        // both directions are indexed by registration UUID (doc/02 §13.1)
+        assert!(
+            index_exists(&conn, "ux_service_bindings_pair"),
+            "missing plugin-side binding index"
+        );
+        assert!(
+            index_exists(&conn, "ix_service_bindings_service"),
+            "missing service-side binding index"
+        );
+
+        // forward: bindings declared by the plugin
+        let mut stmt = conn
+            .prepare(
+                "SELECT service_registration_id FROM service_bindings
+                 WHERE plugin_registration_id = 'p1'",
+            )
+            .unwrap();
+        let forward: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(forward, vec!["svc1".to_string()]);
+
+        // reverse: plugins bound to this service (shared-stop confirmation)
+        let mut stmt = conn
+            .prepare(
+                "SELECT plugin_registration_id FROM service_bindings
+                 WHERE service_registration_id = 'svc1'",
+            )
+            .unwrap();
+        let reverse: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(reverse, vec!["p1".to_string()]);
+
+        // removing the service unbinds both directions (doc/02 §6.11)
+        conn.execute("DELETE FROM registered_scripts WHERE id = 'svc1'", [])
+            .unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM service_bindings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0, "service removal must unbind both directions");
+    }
+
+    // -- session trigger source (doc/02 §6.5/§13.1, doc/03 §7.1) -----------
+
+    #[test]
+    fn service_session_trigger_source_and_caller() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script_kind(&conn, "s1", "C:\\Scripts\\web", "home.example.web", "service").unwrap();
+        insert_service_def(&conn, "d1", "s1").unwrap();
+        insert_chain(&conn, "c1", "d1").unwrap();
+
+        let cols = table_columns(&conn, "service_sessions");
+        assert!(
+            has_column(&cols, "trigger_type"),
+            "service_sessions.trigger_type must exist (doc/02 §13.1)"
+        );
+        assert!(
+            has_column(&cols, "caller_id"),
+            "service_sessions.caller_id must exist (doc/02 §13.1)"
+        );
+
+        let sources = [
+            ("manual", None),
+            ("auto-start", None),
+            ("restart", None),
+            ("api", Some("caller_019ac200")),
+            ("mcp", Some("caller_019ac200")),
+            ("plugin", Some("home.example.media-studio")),
+        ];
+        for (i, (trigger_type, caller)) in sources.iter().enumerate() {
+            insert_session_source(
+                &conn,
+                &format!("x{i}"),
+                "d1",
+                Some("c1"),
+                "stopped",
+                trigger_type,
+                *caller,
+            )
+            .unwrap_or_else(|e| panic!("trigger source {trigger_type} must be accepted: {e}"));
+        }
+        assert!(
+            insert_session_source(&conn, "xbad", "d1", Some("c1"), "stopped", "auto_start", None)
+                .is_err(),
+            "bogus trigger source must be rejected"
+        );
+        // caller identity round-trips for external/plugin sources
+        let caller: String = conn
+            .query_row(
+                "SELECT caller_id FROM service_sessions WHERE trigger_type = 'plugin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(caller, "home.example.media-studio");
+        // host-owned sessions carry no caller
+        let no_caller: Option<String> = conn
+            .query_row(
+                "SELECT caller_id FROM service_sessions WHERE trigger_type = 'manual'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(no_caller, None);
+    }
+
+    // -- registration package generation / authorization metadata
+    //    (doc/02 §13.1 v1.3, doc/03 §30.2/§30.3) --------------------------
+
+    #[test]
+    fn registered_scripts_package_generation_metadata() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+
+        let cols = table_columns(&conn, "registered_scripts");
+        for col in [
+            "package_generation",
+            "package_fingerprint",
+            "negotiation_summary",
+            "authorization_revision",
+            "kv_version",
+        ] {
+            assert!(
+                has_column(&cols, col),
+                "registered_scripts.{col} must exist (doc/02 §13.1 v1.3)"
+            );
+        }
+
+        conn.execute(
+            "UPDATE registered_scripts
+             SET package_generation = 3,
+                 package_fingerprint = 'sha256:0123',
+                 negotiation_summary = '{\"protocolVersion\":\"1.2\",\"accepted\":true}',
+                 authorization_revision = 7,
+                 kv_version = 2
+             WHERE id = 's1'",
+            [],
+        )
+        .unwrap();
+        let (gen, fp, neg, auth, kv): (i64, String, String, i64, i64) = conn
+            .query_row(
+                "SELECT package_generation, package_fingerprint, negotiation_summary,
+                        authorization_revision, kv_version
+                 FROM registered_scripts WHERE id = 's1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!((gen, fp, auth, kv), (3, "sha256:0123".to_string(), 7, 2));
+        assert!(neg.contains("1.2"), "negotiation digest must round-trip");
+
+        // negotiation summary must stay valid JSON
+        assert!(
+            conn.execute(
+                "UPDATE registered_scripts SET negotiation_summary = 'not-json' WHERE id = 's1'",
+                [],
+            )
+            .is_err(),
+            "non-JSON negotiation summary must be rejected"
+        );
+        // KV structure version is bounded to 1..65535 (doc/03 §30.3)
+        assert!(
+            conn.execute(
+                "UPDATE registered_scripts SET kv_version = 0 WHERE id = 's1'",
+                [],
+            )
+            .is_err(),
+            "kv_version 0 must be rejected"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE registered_scripts SET kv_version = 65536 WHERE id = 's1'",
+                [],
+            )
+            .is_err(),
+            "kv_version 65536 must be rejected"
+        );
+        conn.execute(
+            "UPDATE registered_scripts SET kv_version = 65535 WHERE id = 's1'",
+            [],
+        )
+        .unwrap();
+        // generation / authorization revision never go negative
+        assert!(
+            conn.execute(
+                "UPDATE registered_scripts SET package_generation = -1 WHERE id = 's1'",
+                [],
+            )
+            .is_err(),
+            "negative package generation must be rejected"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE registered_scripts SET authorization_revision = -1 WHERE id = 's1'",
+                [],
+            )
+            .is_err(),
+            "negative authorization revision must be rejected"
+        );
+    }
+
+    // -- artifacts: run attribution + result truncation bits
+    //    (doc/02 §13.1 v1.3, doc/03 §28.4) ---------------------------------
+
+    #[test]
+    fn artifacts_run_attribution_and_truncation_bits() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+        insert_run(&conn, "s1", "e1", "r1", "a1").unwrap();
+
+        let artifact_cols = table_columns(&conn, "artifacts");
+        for col in ["run_id", "description", "available", "truncated"] {
+            assert!(
+                has_column(&artifact_cols, col),
+                "artifacts.{col} must exist (doc/02 §13.1 v1.3)"
+            );
+        }
+        let attempt_cols = table_columns(&conn, "attempts");
+        assert!(
+            has_column(&attempt_cols, "results_truncated"),
+            "attempts.results_truncated must exist (doc/02 §13.1: 持久化各类结果截断位)"
+        );
+
+        conn.execute(
+            "INSERT INTO artifacts
+                 (id, execution_id, run_id, kind, path, label, description,
+                  available, truncated, created_at)
+             VALUES ('art1', 'e1', 'a1', 'file', 'C:\\out\\report.pdf',
+                     'report', 'weekly report', 1, 0, ?1)",
+            [TS],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO artifacts
+                     (id, execution_id, run_id, kind, path, created_at)
+                 VALUES ('art2', 'e1', 'no-such-run', 'file', 'C:\\out\\x.bin', ?1)",
+                [TS],
+            )
+            .is_err(),
+            "artifact with unknown run_id must be rejected"
+        );
+        // truncation / availability bits are 0/1 only
+        assert!(
+            conn.execute("UPDATE artifacts SET truncated = 2 WHERE id = 'art1'", [])
+                .is_err(),
+            "truncated must be a 0/1 bit"
+        );
+        assert!(
+            conn.execute("UPDATE artifacts SET available = 3 WHERE id = 'art1'", [])
+                .is_err(),
+            "available must be a 0/1 bit"
+        );
+        conn.execute("UPDATE attempts SET results_truncated = 1 WHERE id = 'a1'", [])
+            .unwrap();
+        assert!(
+            conn.execute(
+                "UPDATE attempts SET results_truncated = 2 WHERE id = 'a1'",
+                []
+            )
+            .is_err(),
+            "results_truncated must be a 0/1 bit"
+        );
+        // deleting the run clears the attribution but keeps the artifact row
+        conn.execute("DELETE FROM attempts WHERE id = 'a1'", []).unwrap();
+        let run: Option<String> = conn
+            .query_row("SELECT run_id FROM artifacts WHERE id = 'art1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(run, None, "run attribution must be cleared with the run");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifacts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "artifact history must survive its run");
+    }
+
+    // -- executions ↔ requests link (doc/02 §13.1: request_id 非空唯一) ----
+
+    #[test]
+    fn execution_request_link_is_non_null_unique() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+        insert_request(&conn, "r1", "s1", "started", None).unwrap();
+
+        assert!(
+            conn.execute(
+                "INSERT INTO executions (id, task_id, state, created_at, updated_at)
+                 VALUES ('e-noreq', 't1', 'starting', ?1, ?1)",
+                [TS],
+            )
+            .is_err(),
+            "execution without request_id must be rejected (NOT NULL)"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO executions (id, task_id, request_id, state, created_at, updated_at)
+                 VALUES ('e-ghost', 't1', 'no-such-request', 'starting', ?1, ?1)",
+                [TS],
+            )
+            .is_err(),
+            "execution with unknown request_id must be rejected (FK)"
+        );
+        conn.execute(
+            "INSERT INTO executions (id, task_id, request_id, state, created_at, updated_at)
+             VALUES ('e1', 't1', 'r1', 'starting', ?1, ?1)",
+            [TS],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO executions (id, task_id, request_id, state, created_at, updated_at)
+                 VALUES ('e2', 't1', 'r1', 'starting', ?1, ?1)",
+                [TS],
+            )
+            .is_err(),
+            "one request must map to at most one execution (UNIQUE)"
+        );
+        // reverse link: exactly one execution, set when it is scheduled
+        conn.execute(
+            "UPDATE task_requests SET execution_id = 'e1' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "UPDATE task_requests SET execution_id = 'e1' WHERE id = 'r1'",
+                []
+            )
+            .is_ok(),
+            "relinking the same execution is idempotent"
+        );
+        let (rid, eid): (String, Option<String>) = conn
+            .query_row(
+                "SELECT r.id, r.execution_id
+                 FROM task_requests r
+                 JOIN executions e ON e.request_id = r.id
+                 WHERE e.id = 'e1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((rid.as_str(), eid.as_deref()), ("r1", Some("e1")));
+    }
+
+    // -- startup integrity: init rollback, reopen idempotency, FK check ----
+
+    #[test]
+    fn initialization_failure_leaves_no_partial_schema() {
+        let dir = std::env::temp_dir().join(format!("pm-initfail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a broken initial schema: valid statements followed by garbage
+        std::fs::write(
+            dir.join("0001_initial_schema.sql"),
+            "CREATE TABLE IF NOT EXISTS half_done (x);\n\
+             INSERT INTO half_done VALUES (1);\n\
+             THIS IS NOT VALID SQL;",
+        )
+        .unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        configure_pragmas(&conn, false).unwrap();
+        let err = migrate(&conn, &dir).unwrap_err();
+        assert!(
+            matches!(&err, DbError::Migration { version, .. } if version == "0001_initial_schema"),
+            "expected Migration{{0001_initial_schema}}, got {err:?}"
+        );
+        assert!(
+            !table_exists(&conn, "half_done"),
+            "failed initialization must roll back every statement"
+        );
+        assert!(
+            !table_exists(&conn, "registered_scripts"),
+            "a failed initial schema must leave no partial tables"
+        );
+        assert!(
+            !table_exists(&conn, "task_requests"),
+            "a failed initial schema must leave no partial tables"
+        );
+        let recorded: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(recorded, 0, "failed initialization must not record a version");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_is_idempotent_for_v13_schema() {
+        let dir = std::env::temp_dir().join(format!("pm-reopen-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("data").join("app.db");
+        {
+            let db = Database::open_file(&path).unwrap();
+            let conn = db.lock().unwrap();
+            for name in ["task_requests", "request_dedup", "service_bindings"] {
+                assert!(table_exists(&conn, name), "first open must create {name}");
+            }
+            assert!(
+                !table_exists(&conn, "task_queue_markers"),
+                "first open must not create the retired queue table"
+            );
+            assert!(
+                index_exists(&conn, "ux_task_requests_queued"),
+                "first open must create the queue partial unique index"
+            );
+        } // close before reopening
+        let db = Database::open_file(&path).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "reopen must not replay the migration");
+            for name in ["task_requests", "request_dedup", "service_bindings"] {
+                assert!(table_exists(&conn, name), "reopen must keep {name}");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_key_check_clean_on_full_graph() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        // registrations
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_script_kind(&conn, "s2", "C:\\Scripts\\web", "home.example.web", "service")
+            .unwrap();
+        insert_script(&conn, "s3", "C:\\Plugins\\media", "home.example.media-studio").unwrap();
+        // task side
+        insert_task(&conn, "t1", "s1").unwrap();
+        insert_schedule(&conn, "sc1", "t1").unwrap();
+        insert_run(&conn, "s1", "e1", "r1", "a1").unwrap();
+        insert_dedup(
+            &conn,
+            "d1",
+            "external_caller",
+            "caller_1",
+            "s1",
+            "key-1",
+            "hmac-1",
+            "r1",
+            "2026-11-02T00:00:00.000Z",
+        )
+        .unwrap();
+        // service side
+        insert_service_def(&conn, "sd1", "s2").unwrap();
+        insert_chain(&conn, "c1", "sd1").unwrap();
+        insert_session(&conn, "x1", "sd1", Some("c1"), "stopped").unwrap();
+        insert_binding(&conn, "b1", "s3", "s2", "home.example.web").unwrap();
+        // event / artifact side
+        conn.execute(
+            "INSERT INTO structured_events
+                 (execution_id, event_type, payload_json, seq, created_at)
+             VALUES ('e1', 'status', '{}', 1, ?1)",
+            [TS],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifacts
+                 (id, execution_id, run_id, kind, path, created_at)
+             VALUES ('art1', 'e1', 'a1', 'file', 'C:\\out\\r.pdf', ?1)",
+            [TS],
+        )
+        .unwrap();
+        // non-FK tables
+        conn.execute(
+            "INSERT INTO activities (entity_type, entity_id, kind, message, created_at)
+             VALUES ('task', 't1', 'started', 'ok', ?1)",
+            [TS],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('theme', '\"system\"')",
+            [],
+        )
+        .unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations: Vec<String> = stmt
+            .query_map([], |row| {
+                let table: String = row.get(0)?;
+                let parent: String = row.get(2)?;
+                Ok(format!("{table} -> {parent}"))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            violations.is_empty(),
+            "PRAGMA foreign_key_check must return no rows, got: {violations:?}"
+        );
     }
 }

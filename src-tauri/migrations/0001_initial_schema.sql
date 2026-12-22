@@ -1,9 +1,12 @@
--- 0001_initial_schema.sql — initial schema (doc/02 §13.1, doc/01 §9).
+-- 0001_initial_schema.sql — initial schema (doc/02 §13.1, doc/01 §9,
+-- v1.3 request layer per doc/03 §28–30).
 --
 -- Forward-only: there are no down migrations; every structural change
 -- ships as a new file applied after this one. Applied files are recorded
 -- in schema_migrations by the migration executor (one transaction per
--- file).
+-- file). The product has not shipped yet, so the v1.3 request/registration
+-- storage lives in this first schema directly — there is no upgrade
+-- script and no backfill; only fresh databases are initialized.
 --
 -- Conventions:
 --   * timestamps  — RFC 3339 UTC strings, e.g. 2026-11-12T04:00:00.000Z
@@ -36,26 +39,44 @@ INSERT OR IGNORE INTO read_model_revisions (id, revision) VALUES (1, 0);
 
 -- ---------------------------------------------------------------------------
 -- Script registrations (doc/01 §5.2, §6.1).
--- path holds the normalized/absolute form and is unique; manifest id is
--- unique; kind is task|service; available marks a lost directory; removed_at
--- is the soft delete (doc/01 §7).
+-- path holds the normalized/absolute form; manifest_id is the package ID;
+-- kind is task|service; available marks a lost directory; removed_at is the
+-- soft delete (doc/01 §7). v1.3 (doc/02 §13.1): the committed package
+-- generation, content fingerprint, protocol negotiation digest, grant
+-- revision and plugin KV structure version are stored with the registration;
+-- path and manifest id are unique only among live rows (partial unique
+-- indexes below) so an archived registration never blocks re-registration
+-- of the same path or ID (doc/01 §6.1).
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS registered_scripts (
-    id               TEXT PRIMARY KEY,
-    path             TEXT NOT NULL UNIQUE,
-    manifest_id      TEXT NOT NULL UNIQUE,
-    name             TEXT NOT NULL,
-    version          TEXT,
-    kind             TEXT NOT NULL CHECK (kind IN ('task', 'service')),
-    protocol_version INTEGER,
-    manifest_json    TEXT,
-    trusted          INTEGER NOT NULL DEFAULT 0 CHECK (trusted IN (0, 1)),
-    auto_start       INTEGER NOT NULL DEFAULT 0 CHECK (auto_start IN (0, 1)),
-    available        INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
-    removed_at       TEXT,
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
+    id                    TEXT PRIMARY KEY,
+    path                  TEXT NOT NULL,
+    manifest_id           TEXT NOT NULL,
+    name                  TEXT NOT NULL,
+    version               TEXT,
+    kind                  TEXT NOT NULL CHECK (kind IN ('task', 'service')),
+    protocol_version      INTEGER,
+    manifest_json         TEXT,
+    trusted               INTEGER NOT NULL DEFAULT 0 CHECK (trusted IN (0, 1)),
+    auto_start            INTEGER NOT NULL DEFAULT 0 CHECK (auto_start IN (0, 1)),
+    available             INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
+    package_generation    INTEGER NOT NULL DEFAULT 0
+        CHECK (package_generation >= 0),
+    package_fingerprint   TEXT,
+    negotiation_summary   TEXT
+        CHECK (negotiation_summary IS NULL OR json_valid(negotiation_summary)),
+    authorization_revision INTEGER NOT NULL DEFAULT 0
+        CHECK (authorization_revision >= 0),
+    kv_version            INTEGER NOT NULL DEFAULT 1
+        CHECK (kv_version BETWEEN 1 AND 65535),
+    removed_at            TEXT,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS ux_registered_scripts_path_active
+    ON registered_scripts (path) WHERE removed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_registered_scripts_manifest_id_active
+    ON registered_scripts (manifest_id) WHERE removed_at IS NULL;
 
 -- ---------------------------------------------------------------------------
 -- Task definitions with explicit policy columns (doc/01 §6.2):
@@ -99,11 +120,96 @@ CREATE TABLE IF NOT EXISTS schedules (
     enabled             INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     last_occurrence_utc TEXT,
     next_occurrence_utc TEXT,
+    -- doc/02 §13.1 v1.3: high-water mark of the last accepted scheduled
+    -- trigger (UTC). Survives history cleanup so a clock rollback or a
+    -- cleaned-up request row can never re-fire a past occurrence
+    -- (doc/01 §6.2.1: 系统时钟回拨不得重复触发).
+    last_scheduled_at   TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_schedules_next_occurrence
     ON schedules (next_occurrence_utc);
+
+-- ---------------------------------------------------------------------------
+-- Task requests (doc/02 §6.4/§13.1, doc/03 §28.1–28.2): one row per
+-- accepted intent. requestId is the opaque host-generated ID; the target is
+-- the registration UUID; package_generation snapshots the package
+-- generation the request was accepted against (re-checked when a queued
+-- request dequeues); trigger_type is the real source (doc/03 §7.1);
+-- principal_type/principal_id form the immutable subject key; scheduled_at
+-- is the plan occurrence for schedule-dedup; inputs_digest is the redacted
+-- parameter summary (never raw values); outcome is the immutable initial
+-- receipt, status the current five-value state (doc/03 §28.1); reason is
+-- the skip/cancel cause; execution_id is set only for 'started' and is the
+-- reverse of executions.request_id (1:1).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS task_requests (
+    id                 TEXT PRIMARY KEY,
+    registration_id    TEXT NOT NULL
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    trigger_type       TEXT NOT NULL
+        CHECK (trigger_type IN ('manual', 'schedule', 'api', 'mcp', 'plugin')),
+    principal_type     TEXT NOT NULL
+        CHECK (principal_type IN ('user', 'system', 'external_caller', 'plugin')),
+    principal_id       TEXT NOT NULL,
+    package_generation INTEGER NOT NULL DEFAULT 0
+        CHECK (package_generation >= 0),
+    scheduled_at       TEXT,
+    inputs_digest      TEXT,
+    outcome            TEXT NOT NULL
+        CHECK (outcome IN ('started', 'queued', 'skipped')),
+    status             TEXT NOT NULL
+        CHECK (status IN ('queued', 'started', 'replaced', 'cancelled', 'skipped')),
+    reason             TEXT
+        CHECK (reason IS NULL OR reason IN
+               ('overlap', 'parallel_limit', 'user', 'shutdown', 'recovery',
+                'authorization_changed', 'package_changed', 'validation_failed')),
+    execution_id       TEXT UNIQUE REFERENCES executions (id) ON DELETE SET NULL,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+-- Queue slot: at most one 'queued' request per target registration —
+-- this replaces the retired task_queue_markers table (queue_one, doc/01 §6.2,
+-- doc/03 §28.1); 'replaced' history rows are never reused or limited.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_task_requests_queued
+    ON task_requests (registration_id) WHERE status = 'queued';
+-- Schedule dedup: one request per registration + plan occurrence
+-- (doc/01 §6.2.1: registrationId + scheduledAt 去重), independent of
+-- whether an Execution was created.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_task_requests_schedule
+    ON task_requests (registration_id, scheduled_at)
+    WHERE scheduled_at IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- Idempotency replay window (doc/03 §28.2): scope
+-- (principal_type, principal_id, registration_id, idempotency_key) is
+-- unique; a submitted key is valid for 24 h including restarts; input_hmac
+-- is the HMAC-SHA256 fingerprint of the RFC 8785-normalized inputs under a
+-- per-user protected key (never the raw inputs); receipt_json keeps the
+-- original {requestId, outcome} receipt so the row doubles as the minimal
+-- tombstone retained after request history cleanup.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS request_dedup (
+    id              TEXT PRIMARY KEY,
+    principal_type  TEXT NOT NULL
+        CHECK (principal_type IN ('user', 'system', 'external_caller', 'plugin')),
+    principal_id    TEXT NOT NULL,
+    registration_id TEXT NOT NULL
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    idempotency_key TEXT NOT NULL
+        CHECK (length(idempotency_key) BETWEEN 1 AND 64
+               AND idempotency_key NOT GLOB '*[^A-Za-z0-9_-]*'),
+    input_hmac      TEXT NOT NULL,
+    receipt_json    TEXT NOT NULL CHECK (json_valid(receipt_json)),
+    request_id      TEXT REFERENCES task_requests (id) ON DELETE SET NULL,
+    created_at      TEXT NOT NULL,
+    expires_at      TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_request_dedup_scope
+    ON request_dedup (principal_type, principal_id, registration_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS ix_request_dedup_expires
+    ON request_dedup (expires_at);
 
 -- ---------------------------------------------------------------------------
 -- Service definitions with explicit policy columns (doc/01 §6.3, §6.4):
@@ -157,19 +263,19 @@ CREATE INDEX IF NOT EXISTS ix_recovery_chains_service
     ON recovery_chains (service_id);
 
 -- ---------------------------------------------------------------------------
--- Executions (doc/01 §5.5, §8.2). trigger is manual|schedule (doc/03 §7.1).
--- (schedule_id, scheduled_at_utc) is the schedule occurrence dedup key
--- (doc/01 §6.2.1: scheduleId + scheduledAt 去重) — unique, and NULL for
--- manual runs. attempt_count tracks attempts created for this execution;
--- exit info + summary replace any log content (logs live on disk).
+-- Executions (doc/01 §5.5, §8.2, doc/03 §28.1/§28.3). One execution per
+-- accepted request: request_id is NOT NULL and unique (doc/02 §13.1
+-- v1.3: executions.request_id 非空唯一; the schedule-dedup and source
+-- fields moved to task_requests). attempt_count tracks attempts created
+-- for this execution; exit info + summary replace any log content (logs
+-- live on disk).
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS executions (
     id               TEXT PRIMARY KEY,
     task_id          TEXT NOT NULL
         REFERENCES task_definitions (id) ON DELETE CASCADE,
-    schedule_id      TEXT REFERENCES schedules (id) ON DELETE SET NULL,
-    trigger          TEXT NOT NULL CHECK (trigger IN ('manual', 'schedule')),
-    scheduled_at_utc TEXT,
+    request_id       TEXT NOT NULL
+        REFERENCES task_requests (id),
     state            TEXT NOT NULL
         CHECK (state IN ('starting', 'running', 'waiting_retry', 'stopping',
                          'succeeded', 'failed', 'timed_out', 'cancelled',
@@ -187,8 +293,8 @@ CREATE TABLE IF NOT EXISTS executions (
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_executions_schedule_occurrence
-    ON executions (schedule_id, scheduled_at_utc);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_executions_request
+    ON executions (request_id);
 CREATE INDEX IF NOT EXISTS ix_executions_task_started
     ON executions (task_id, started_at);
 CREATE INDEX IF NOT EXISTS ix_executions_state
@@ -216,6 +322,11 @@ CREATE TABLE IF NOT EXISTS attempts (
     finished_at    TEXT,
     log_path       TEXT,
     summary        TEXT,
+    -- doc/02 §13.1 v1.3 持久化各类结果截断位: the result/link category of
+    -- this run's retained output is incomplete (doc/03 §28.4 `truncated`);
+    -- the artifact category bit lives on artifacts.truncated.
+    results_truncated INTEGER NOT NULL DEFAULT 0
+        CHECK (results_truncated IN (0, 1)),
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     UNIQUE (execution_id, attempt_no)
@@ -223,8 +334,10 @@ CREATE TABLE IF NOT EXISTS attempts (
 CREATE INDEX IF NOT EXISTS ix_attempts_state ON attempts (state);
 
 -- ---------------------------------------------------------------------------
--- Service sessions (doc/01 §5.5, §8.4): every service process start forms a
--- session, linked to its recovery chain; ready_addresses_json holds the
+-- Service sessions (doc/01 §5.5, §8.4, doc/02 §6.5): every service process
+-- start forms a session, linked to its recovery chain; trigger_type is the
+-- real source (doc/03 §7.1) and caller_id the optional external/plugin
+-- subject identity recorded by the host; ready_addresses_json holds the
 -- service.ready address list; log_path/summary only, never log content.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS service_sessions (
@@ -232,8 +345,10 @@ CREATE TABLE IF NOT EXISTS service_sessions (
     service_id           TEXT NOT NULL
         REFERENCES service_definitions (id) ON DELETE CASCADE,
     recovery_chain_id    TEXT REFERENCES recovery_chains (id) ON DELETE SET NULL,
-    trigger              TEXT NOT NULL
-        CHECK (trigger IN ('manual', 'auto-start', 'restart')),
+    trigger_type         TEXT NOT NULL
+        CHECK (trigger_type IN ('manual', 'auto-start', 'restart',
+                                'api', 'mcp', 'plugin')),
+    caller_id            TEXT,
     state                TEXT NOT NULL
         CHECK (state IN ('stopped', 'starting', 'ready', 'running_not_ready',
                          'start_failed', 'crashed', 'waiting_restart',
@@ -256,6 +371,34 @@ CREATE INDEX IF NOT EXISTS ix_service_sessions_chain
     ON service_sessions (recovery_chain_id);
 CREATE INDEX IF NOT EXISTS ix_service_sessions_state
     ON service_sessions (state);
+
+-- ---------------------------------------------------------------------------
+-- Service bindings (doc/02 §6.11/§13.1, doc/03 §29): a plugin registration
+-- bound to a confirmed service registration UUID. declared_fingerprint is
+-- the confirmed declaration fingerprint; min/max version are the optional
+-- doc/03 §29 version bounds. Both directions are indexed by registration
+-- UUID: the named unique pair index leads with plugin_registration_id
+-- (forward lookups) and ix_service_bindings_service covers the reverse
+-- lookups used to confirm shared stop/restart. Removing either side
+-- unbinds both directions (ON DELETE CASCADE).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS service_bindings (
+    id                      TEXT PRIMARY KEY,
+    plugin_registration_id  TEXT NOT NULL
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    service_registration_id TEXT NOT NULL
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    service_manifest_id     TEXT NOT NULL,
+    declared_fingerprint    TEXT,
+    min_version             TEXT,
+    max_version_exclusive   TEXT,
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_service_bindings_pair
+    ON service_bindings (plugin_registration_id, service_registration_id);
+CREATE INDEX IF NOT EXISTS ix_service_bindings_service
+    ON service_bindings (service_registration_id);
 
 -- ---------------------------------------------------------------------------
 -- Structured events (doc/01 §6.7, §10.3): an indexed digest of protocol
@@ -283,34 +426,29 @@ CREATE INDEX IF NOT EXISTS ix_structured_events_session
     ON structured_events (session_id);
 
 -- ---------------------------------------------------------------------------
--- Artifacts (doc/01 §6.5): references to user files produced by a run —
--- path only, the client never stores or deletes the file contents.
+-- Artifacts (doc/01 §6.5, doc/02 §13.1 v1.3, doc/03 §28.4): opaque
+-- artifact IDs referencing user files produced by a run — path only, the
+-- client never stores or deletes the file contents. run_id attributes the
+-- artifact to the attempt (run) that produced it and is cleared when that
+-- run is pruned; available marks a missing file; truncated is the
+-- artifact-category result truncation bit (doc/03 §28.4 `truncated`);
+-- subscription and media URLs are never persisted.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS artifacts (
     id           TEXT PRIMARY KEY,
     execution_id TEXT NOT NULL
         REFERENCES executions (id) ON DELETE CASCADE,
+    run_id       TEXT REFERENCES attempts (id) ON DELETE SET NULL,
     kind         TEXT NOT NULL CHECK (kind IN ('file', 'directory')),
     path         TEXT NOT NULL,
     label        TEXT,
+    description  TEXT,
+    available    INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
+    truncated    INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_artifacts_execution
     ON artifacts (execution_id);
-
--- ---------------------------------------------------------------------------
--- Queue-one marker (doc/01 §6.2, doc/02 §9): at most one pending queued
--- run per task; cleared when consumed or cancelled. execution_id is set
--- only if the queued run already produced an execution.
--- ---------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS task_queue_markers (
-    task_id      TEXT PRIMARY KEY
-        REFERENCES task_definitions (id) ON DELETE CASCADE,
-    execution_id TEXT REFERENCES executions (id) ON DELETE SET NULL,
-    created_at   TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_task_queue_markers_execution
-    ON task_queue_markers (execution_id);
 
 -- ---------------------------------------------------------------------------
 -- Global activity timeline (doc/01 §6.8): entity-scoped projections that
