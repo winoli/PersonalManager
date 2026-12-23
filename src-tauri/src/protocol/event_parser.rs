@@ -118,8 +118,11 @@ pub enum WarningCode {
 pub struct ProtocolWarning {
     pub code: WarningCode,
     pub message: String,
-    /// Original bounded line retained for diagnostics.
+    /// Original bounded payload/line retained for diagnostics only.
     pub raw: String,
+    /// Zero-based origin index for per-block `ui.blocks` warnings; `None`
+    /// for line-level warnings.
+    pub position: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,12 +253,67 @@ pub enum UiBlocksMode {
     Replace,
 }
 
+/// One positional block entry in a `ui.blocks` event. Valid blocks keep their
+/// schema- and semantics-validated JSON in original order; rejected blocks are
+/// replaced by a safe placeholder that never carries the rejected payload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiBlockSlot {
+    Valid(Value),
+    Placeholder(UiBlockPlaceholder),
+}
+
+impl UiBlockSlot {
+    pub fn is_valid(&self) -> bool {
+        matches!(self, UiBlockSlot::Valid(_))
+    }
+
+    pub fn as_valid(&self) -> Option<&Value> {
+        match self {
+            UiBlockSlot::Valid(value) => Some(value),
+            UiBlockSlot::Placeholder(_) => None,
+        }
+    }
+
+    pub fn as_placeholder(&self) -> Option<&UiBlockPlaceholder> {
+        match self {
+            UiBlockSlot::Valid(_) => None,
+            UiBlockSlot::Placeholder(placeholder) => Some(placeholder),
+        }
+    }
+}
+
+/// Host-recognizable safe placeholder for a rejected block at its original
+/// index. Raw rejected JSON is kept only in the matching [`ProtocolWarning`]
+/// diagnostics (`raw`), never in this placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiBlockPlaceholder {
+    /// Original index in the event's `blocks` array.
+    pub index: usize,
+    /// Claimed `kind` label, bounded for safe display, when it was a string.
+    pub claimed_kind: Option<String>,
+    pub code: WarningCode,
+    /// Bounded diagnostic reason (no raw executable content).
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiBlocksEvent {
     pub section_id: String,
     pub mode: UiBlocksMode,
-    /// Schema-validated block objects; semantic checks already passed.
-    pub blocks: Vec<Value>,
+    /// Positional slots in original order: valid blocks plus safe placeholders
+    /// for rejected blocks. Invalid blocks generate positioned warnings on the
+    /// enclosing [`LineParse`].
+    pub blocks: Vec<UiBlockSlot>,
+}
+
+impl UiBlocksEvent {
+    pub fn valid_blocks(&self) -> impl Iterator<Item = &Value> {
+        self.blocks.iter().filter_map(UiBlockSlot::as_valid)
+    }
+
+    pub fn placeholders(&self) -> impl Iterator<Item = &UiBlockPlaceholder> {
+        self.blocks.iter().filter_map(UiBlockSlot::as_placeholder)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,6 +355,7 @@ impl EventParser {
                     message: "ordinary log line contained invalid UTF-8; replaced with U+FFFD"
                         .to_string(),
                     raw: line.text.clone(),
+                    position: None,
                 });
             }
             if line.truncated {
@@ -306,6 +365,7 @@ impl EventParser {
                         "log line exceeded {MAX_LINE_BYTES} bytes; excess bytes discarded and marked"
                     ),
                     raw: line.text.clone(),
+                    position: None,
                 });
             }
             return LineParse {
@@ -419,46 +479,48 @@ impl EventParser {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        let parsed = match event_type.as_str() {
-            "status" => parse_status(&value),
-            "progress" => parse_progress(&value),
-            "result" => parse_result(&value),
-            "link" => parse_link(&value),
-            "artifact" => parse_artifact(&value),
-            "notify" => parse_notify(&value),
-            "service.ready" => parse_service_ready(&value, self.context.script_kind),
-            "ui.blocks" => {
-                if !self.context.protocol_version.supports_ui_blocks() {
-                    Err((
-                        WarningCode::UnsupportedProtocolVersion,
-                        format!(
-                            "ui.blocks requires negotiated protocolVersion >= 1.2, got {}",
-                            format_version(self.context.protocol_version)
-                        ),
-                    ))
-                } else {
-                    parse_ui_blocks(&value, self.context.script_kind)
+        let parsed: Result<(EventKind, Vec<ProtocolWarning>), (WarningCode, String)> =
+            match event_type.as_str() {
+                "status" => parse_status(&value).map(|kind| (kind, Vec::new())),
+                "progress" => parse_progress(&value).map(|kind| (kind, Vec::new())),
+                "result" => parse_result(&value).map(|kind| (kind, Vec::new())),
+                "link" => parse_link(&value).map(|kind| (kind, Vec::new())),
+                "artifact" => parse_artifact(&value).map(|kind| (kind, Vec::new())),
+                "notify" => parse_notify(&value).map(|kind| (kind, Vec::new())),
+                "service.ready" => parse_service_ready(&value, self.context.script_kind)
+                    .map(|kind| (kind, Vec::new())),
+                "ui.blocks" => {
+                    if !self.context.protocol_version.supports_ui_blocks() {
+                        Err((
+                            WarningCode::UnsupportedProtocolVersion,
+                            format!(
+                                "ui.blocks requires negotiated protocolVersion >= 1.2, got {}",
+                                format_version(self.context.protocol_version)
+                            ),
+                        ))
+                    } else {
+                        parse_ui_blocks(&value, self.context.script_kind)
+                    }
                 }
-            }
-            _ => {
-                return reject(
-                    WarningCode::UnknownEventType,
-                    Some(event_type.clone()),
-                    format!("unknown event type `{event_type}`"),
-                    raw_line,
-                    raw_payload,
-                )
-            }
-        };
+                _ => {
+                    return reject(
+                        WarningCode::UnknownEventType,
+                        Some(event_type.clone()),
+                        format!("unknown event type `{event_type}`"),
+                        raw_line,
+                        raw_payload,
+                    )
+                }
+            };
 
         match parsed {
-            Ok(kind) => LineParse {
+            Ok((kind, warnings)) => LineParse {
                 outcome: LineOutcome::Event(PmEvent {
                     event_id,
                     raw: value,
                     kind,
                 }),
-                warnings: Vec::new(),
+                warnings,
             },
             Err((code, detail)) => reject(
                 code,
@@ -487,6 +549,7 @@ fn reject(
             code,
             message: detail.clone(),
             raw: raw_line.clone(),
+            position: None,
         }],
         outcome: LineOutcome::InvalidEvent(EventDiagnostic {
             code,
@@ -531,6 +594,33 @@ schema_validator!(artifact_schema, "artifact.schema.json");
 schema_validator!(notify_schema, "notify.schema.json");
 schema_validator!(service_ready_schema, "service-ready.schema.json");
 schema_validator!(ui_blocks_schema, "ui-blocks.schema.json");
+
+/// Compiled validator for the embedded schema's `$defs/block`, reused for each
+/// `ui.blocks` entry independently (cached once per process).
+fn ui_block_schema_validator() -> &'static jsonschema::Validator {
+    static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
+    VALIDATOR.get_or_init(|| {
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../schemas/pmsp/v1/events/ui-blocks.schema.json"
+        ));
+        let root: Value = serde_json::from_str(raw)
+            .expect("embedded PMSP event schema must be valid JSON");
+        let defs = root
+            .get("$defs")
+            .cloned()
+            .expect("ui-blocks schema must define $defs");
+        let wrapper = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": defs,
+            "$ref": "#/$defs/block"
+        });
+        jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&wrapper)
+            .expect("embedded ui.blocks $defs/block schema must compile")
+    })
+}
 
 fn schema_first_error(validator: &jsonschema::Validator, value: &Value) -> Option<String> {
     let mut first = None;
@@ -806,15 +896,8 @@ fn parse_service_ready(
 fn parse_ui_blocks(
     value: &Value,
     script_kind: ScriptKind,
-) -> Result<EventKind, (WarningCode, String)> {
-    validate_schema(ui_blocks_schema(), value, "ui.blocks")?;
-    let obj = value.as_object().ok_or_else(|| {
-        (
-            WarningCode::SchemaViolation,
-            "ui.blocks event must be a JSON object".to_string(),
-        )
-    })?;
-    validate_ui_blocks_semantics(obj, script_kind)?;
+) -> Result<(EventKind, Vec<ProtocolWarning>), (WarningCode, String)> {
+    validate_ui_blocks_outer(value)?;
     let raw: RawUiBlocks = decode(value)?;
     let mode = match raw.mode.as_deref() {
         None | Some("append") => UiBlocksMode::Append,
@@ -826,11 +909,84 @@ fn parse_ui_blocks(
             ))
         }
     };
-    Ok(EventKind::UiBlocks(UiBlocksEvent {
-        section_id: raw.section_id.unwrap_or_else(|| "default".to_string()),
-        mode,
-        blocks: raw.blocks,
-    }))
+    let mut blocks = Vec::with_capacity(raw.blocks.len());
+    let mut warnings = Vec::new();
+    for (index, block) in raw.blocks.into_iter().enumerate() {
+        match validate_ui_block(&block, index, script_kind) {
+            Ok(()) => blocks.push(UiBlockSlot::Valid(block)),
+            Err((code, detail)) => {
+                let detail = truncate_for_diagnostic(&detail, 1024);
+                let claimed_kind = block
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(|kind| truncate_for_diagnostic(kind, 64));
+                let raw_block = block.to_string();
+                warnings.push(ProtocolWarning {
+                    code,
+                    message: detail.clone(),
+                    raw: raw_block,
+                    position: Some(index),
+                });
+                blocks.push(UiBlockSlot::Placeholder(UiBlockPlaceholder {
+                    index,
+                    claimed_kind,
+                    code,
+                    detail,
+                }));
+            }
+        }
+    }
+    Ok((
+        EventKind::UiBlocks(UiBlocksEvent {
+            section_id: raw.section_id.unwrap_or_else(|| "default".to_string()),
+            mode,
+            blocks,
+        }),
+        warnings,
+    ))
+}
+
+/// Outer `ui.blocks` envelope validation stays strict. The event's own
+/// embedded schema is reused after substituting each entry with a valid stub
+/// so block-level failures do not reject the whole event; block count, array
+/// type, mode, sectionId and append/replace emptiness remain schema-checked.
+fn validate_ui_blocks_outer(value: &Value) -> Result<(), (WarningCode, String)> {
+    let obj = value.as_object().ok_or_else(|| {
+        (
+            WarningCode::SchemaViolation,
+            "`ui.blocks` event must be a JSON object".to_string(),
+        )
+    })?;
+    let block_count = obj
+        .get("blocks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            (
+                WarningCode::SchemaViolation,
+                "`ui.blocks` event failed schema validation: blocks must be an array"
+                    .to_string(),
+            )
+        })?
+        .len();
+    let mut sanitized = obj.clone();
+    sanitized.insert(
+        "blocks".to_string(),
+        Value::Array(
+            (0..block_count)
+                .map(|_| serde_json::json!({"kind": "text", "text": "x"}))
+                .collect(),
+        ),
+    );
+    validate_schema(ui_blocks_schema(), &Value::Object(sanitized), "ui.blocks")
+}
+
+fn truncate_for_diagnostic(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let mut truncated: String = raw.chars().take(max_chars).collect();
+    truncated.push('…');
+    truncated
 }
 
 fn validate_http_url(raw: &str) -> Result<(), String> {
@@ -887,32 +1043,34 @@ fn ui_err(message: impl Into<String>) -> (WarningCode, String) {
     (WarningCode::InvalidUiBlocks, message.into())
 }
 
-fn validate_ui_blocks_semantics(
-    obj: &Map<String, Value>,
-    script_kind: ScriptKind,
-) -> SemResult {
-    let blocks = obj
-        .get("blocks")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ui_err("ui.blocks.blocks must be an array"))?;
-    for (index, block) in blocks.iter().enumerate() {
-        let block_obj = block
-            .as_object()
-            .ok_or_else(|| ui_err(format!("blocks[{index}] must be an object")))?;
-        let kind = block_obj
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ui_err(format!("blocks[{index}].kind must be a string")))?;
-        let result = match kind {
-            "form" => validate_form_block(block_obj, script_kind),
-            "table" => validate_table_block(block_obj),
-            "chart" => validate_chart_block(block_obj),
-            "media-gallery" => validate_media_gallery_block(block_obj),
-            "actions" => validate_actions_block(block_obj, script_kind),
-            _ => Ok(()),
-        };
-        result.map_err(|(code, message)| (code, format!("blocks[{index}] ({kind}): {message}")))?;
+/// Validate one block independently against the embedded `$defs/block` schema
+/// and then its cross-field/applicability semantics. Details include the
+/// original block index.
+fn validate_ui_block(value: &Value, index: usize, script_kind: ScriptKind) -> SemResult {
+    if schema_first_error(ui_block_schema_validator(), value).is_some() {
+        // Do not echo schema instance payloads into placeholders/messages;
+        // the original block JSON stays available in `ProtocolWarning.raw`.
+        return Err((
+            WarningCode::SchemaViolation,
+            format!("blocks[{index}] failed block schema validation"),
+        ));
     }
+    let block_obj = value
+        .as_object()
+        .ok_or_else(|| ui_err(format!("blocks[{index}] must be an object")))?;
+    let kind = block_obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ui_err(format!("blocks[{index}].kind must be a string")))?;
+    let result = match kind {
+        "form" => validate_form_block(block_obj, script_kind),
+        "table" => validate_table_block(block_obj),
+        "chart" => validate_chart_block(block_obj),
+        "media-gallery" => validate_media_gallery_block(block_obj),
+        "actions" => validate_actions_block(block_obj, script_kind),
+        _ => Ok(()),
+    };
+    result.map_err(|(code, message)| (code, format!("blocks[{index}] ({kind}): {message}")))?;
     Ok(())
 }
 
@@ -1306,6 +1464,33 @@ mod tests {
         }
     }
 
+    fn expect_event_with_warnings(parse: LineParse) -> (PmEvent, Vec<ProtocolWarning>) {
+        assert!(
+            !parse.warnings.is_empty(),
+            "expected positioned block warnings"
+        );
+        match parse.outcome {
+            LineOutcome::Event(event) => (event, parse.warnings),
+            other => panic!("expected partial event, got {other:?}"),
+        }
+    }
+
+    fn expect_partial_ui(parse: LineParse) -> (UiBlocksEvent, Vec<ProtocolWarning>) {
+        let (event, warnings) = expect_event_with_warnings(parse);
+        match event.kind {
+            EventKind::UiBlocks(ui) => (ui, warnings),
+            other => panic!("expected ui.blocks event, got {other:?}"),
+        }
+    }
+
+    fn assert_valid_text(slot: &UiBlockSlot, expected_text: &str) {
+        let value = slot
+            .as_valid()
+            .unwrap_or_else(|| panic!("expected valid block, got {slot:?}"));
+        assert_eq!(value["kind"], "text");
+        assert_eq!(value["text"], expected_text);
+    }
+
     #[test]
     fn protocol_version_parses_and_compares_numerically() {
         assert_eq!(
@@ -1471,6 +1656,7 @@ mod tests {
                 assert_eq!(e.section_id, "gallery");
                 assert_eq!(e.mode, UiBlocksMode::Replace);
                 assert_eq!(e.blocks.len(), 11);
+                assert!(e.blocks.iter().all(UiBlockSlot::is_valid));
             }
             other => panic!("unexpected kind {other:?}"),
         }
@@ -1955,16 +2141,30 @@ mod tests {
             "fields":[{"key":"x","label":"X","type":"string"}],
             "onSubmit":{"kind":"invoke_action","targetId":"act"}
         }));
-        let diag = expect_invalid(parse_value(&task, &invoke_form));
-        assert_eq!(diag.code, WarningCode::ForbiddenAction);
+        let (ui, warnings) = expect_partial_ui(parse_value(&task, &invoke_form));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, WarningCode::ForbiddenAction);
+        assert_eq!(warnings[0].position, Some(0));
+        let placeholder = ui.blocks[0].as_placeholder().expect("forbidden form is placeholder");
+        assert_eq!(placeholder.index, 0);
+        assert_eq!(placeholder.claimed_kind.as_deref(), Some("form"));
+        assert_eq!(placeholder.code, WarningCode::ForbiddenAction);
         expect_event(parse_value(&plugin, &invoke_form));
 
         let invoke_actions = ui_with(json!({
             "kind":"actions",
             "items":[{"label":"go","action":{"kind":"invoke_action","actionId":"act"}}]
         }));
-        let diag = expect_invalid(parse_value(&task, &invoke_actions));
-        assert_eq!(diag.code, WarningCode::ForbiddenAction);
+        let (ui, warnings) = expect_partial_ui(parse_value(&task, &invoke_actions));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, WarningCode::ForbiddenAction);
+        assert_eq!(warnings[0].position, Some(0));
+        let placeholder = ui.blocks[0]
+            .as_placeholder()
+            .expect("forbidden actions block is placeholder");
+        assert_eq!(placeholder.index, 0);
+        assert_eq!(placeholder.claimed_kind.as_deref(), Some("actions"));
+        assert_eq!(placeholder.code, WarningCode::ForbiddenAction);
         expect_event(parse_value(&plugin, &invoke_actions));
 
         // Non-privileged actions are structurally accepted for task/service;
@@ -2044,23 +2244,35 @@ mod tests {
             json!({"kind":"text","text":""}),
         ];
         for bad in invalid_blocks {
-            let diag = expect_invalid(parse_value(&parser, &ui_with(bad.clone())));
+            let (ui, warnings) = expect_partial_ui(parse_value(&parser, &ui_with(bad.clone())));
+            assert_eq!(warnings.len(), 1, "block={bad}");
+            let warning = &warnings[0];
+            assert_eq!(warning.position, Some(0), "block={bad}");
             assert!(
                 matches!(
-                    diag.code,
-                    WarningCode::InvalidUiBlocks | WarningCode::SchemaViolation | WarningCode::InvalidUrl
+                    warning.code,
+                    WarningCode::InvalidUiBlocks
+                        | WarningCode::SchemaViolation
+                        | WarningCode::InvalidUrl
                 ),
                 "unexpected code for {bad}: {:?}",
-                diag.code
+                warning.code
             );
-            // Specifically reject via semantic layer where schema would pass.
-            if matches!(
-                bad["kind"].as_str(),
-                Some("form" | "table" | "chart" | "media-gallery" | "actions")
-            ) && diag.code != WarningCode::SchemaViolation
-            {
-                assert_ne!(diag.code, WarningCode::ForbiddenAction);
-            }
+            assert_eq!(ui.blocks.len(), 1, "block={bad}");
+            let placeholder = ui.blocks[0]
+                .as_placeholder()
+                .unwrap_or_else(|| panic!("bad block must be placeholder: {bad}"));
+            assert_eq!(placeholder.index, 0);
+            assert_eq!(placeholder.code, warning.code);
+            assert!(placeholder.detail.contains("blocks[0]"), "detail={}", placeholder.detail);
+            assert!(
+                placeholder.claimed_kind.is_some(),
+                "claimed kind should be retained as label for {bad}"
+            );
+            assert!(
+                !format!("{placeholder:?}").contains(&bad.to_string()),
+                "placeholder must not embed raw block JSON: {bad}"
+            );
         }
 
         // Missing row cells are allowed; rows only need to use declared keys.
@@ -2071,25 +2283,204 @@ mod tests {
 
         // copy_text limit is 16 KiB in UTF-8 bytes.
         let too_big = "中".repeat(6000); // 18,000 bytes, 6,000 chars
-        let diag = expect_invalid(parse_value(
+        let (ui, warnings) = expect_partial_ui(parse_value(
             &parser,
             &ui_with(json!({"kind":"actions","items":[{"label":"copy","action":{"kind":"copy_text","text":too_big}}]})),
         ));
-        assert_eq!(diag.code, WarningCode::InvalidUiBlocks);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, WarningCode::InvalidUiBlocks);
+        assert_eq!(warnings[0].position, Some(0));
+        assert_eq!(
+            ui.blocks[0].as_placeholder().unwrap().code,
+            WarningCode::InvalidUiBlocks
+        );
+    }
+
+    #[test]
+    fn ui_blocks_good_bad_good_preserves_order_and_safe_placeholder() {
+        let parser = parser_at("1.2", ScriptKind::Task);
+        let bad_block = json!({"kind":"heading","level":4,"text":"SECRET_EXEC_PAYLOAD"});
+        let event = ui(json!([
+            {"kind":"text","text":"first"},
+            bad_block.clone(),
+            {"kind":"text","text":"last"}
+        ]));
+        let (ui, warnings) = expect_partial_ui(parse_value(&parser, &event));
+        assert_eq!(ui.blocks.len(), 3);
+        assert_valid_text(&ui.blocks[0], "first");
+        let placeholder = ui.blocks[1]
+            .as_placeholder()
+            .expect("bad middle block must be a placeholder");
+        assert_eq!(placeholder.index, 1);
+        assert_eq!(placeholder.claimed_kind.as_deref(), Some("heading"));
+        assert_eq!(placeholder.code, WarningCode::SchemaViolation);
+        assert!(placeholder.detail.contains("blocks[1]"));
+        assert_valid_text(&ui.blocks[2], "last");
+        assert_eq!(ui.valid_blocks().count(), 2);
+        assert_eq!(ui.placeholders().count(), 1);
+
+        // Rejected payload must never appear in executable block slots or the
+        // safe placeholder; it is retained only in diagnostics.
+        assert!(!format!("{:?}", ui.blocks).contains("SECRET_EXEC_PAYLOAD"));
+        assert!(!format!("{placeholder:?}").contains("SECRET_EXEC_PAYLOAD"));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, WarningCode::SchemaViolation);
+        assert_eq!(warnings[0].position, Some(1));
+        assert!(warnings[0].message.contains("blocks[1]"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&warnings[0].raw).unwrap(),
+            bad_block
+        );
+    }
+
+    #[test]
+    fn ui_blocks_multiple_bad_blocks_report_each_original_position() {
+        let parser = parser_at("1.2", ScriptKind::Task);
+        let bad_table = json!({"kind":"table","columns":[{"key":"a","label":"A"},{"key":"a","label":"B"}],"rows":[]});
+        let bad_schema = json!({"kind":"unknown-kind","text":"SECRET_NOPE"});
+        let bad_form = json!({
+            "kind":"form","formId":"f",
+            "fields":[{"key":"x","label":"X","type":"string"}],
+            "onSubmit":{"kind":"invoke_action","targetId":"act"}
+        });
+        let event = ui(json!([
+            {"kind":"text","text":"first"},
+            bad_table,
+            bad_schema,
+            bad_form,
+            {"kind":"text","text":"last"}
+        ]));
+        let (ui, warnings) = expect_partial_ui(parse_value(&parser, &event));
+        assert_eq!(warnings.len(), 3);
+        let positions: Vec<usize> = warnings
+            .iter()
+            .map(|w| w.position.expect("positioned warning"))
+            .collect();
+        assert_eq!(positions, vec![1, 2, 3]);
+        let codes: Vec<WarningCode> = warnings.iter().map(|w| w.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                WarningCode::InvalidUiBlocks,
+                WarningCode::SchemaViolation,
+                WarningCode::ForbiddenAction
+            ]
+        );
+
+        assert_eq!(ui.blocks.len(), 5);
+        assert_valid_text(&ui.blocks[0], "first");
+        assert_valid_text(&ui.blocks[4], "last");
+        for (slot_pos, warning_index) in [(1usize, 0usize), (2, 1), (3, 2)] {
+            let placeholder = ui.blocks[slot_pos]
+                .as_placeholder()
+                .unwrap_or_else(|| panic!("slot {slot_pos} must be placeholder"));
+            assert_eq!(placeholder.index, slot_pos);
+            assert_eq!(placeholder.code, warnings[warning_index].code);
+            assert_eq!(warnings[warning_index].position, Some(slot_pos));
+            assert!(placeholder.detail.contains(&format!("blocks[{slot_pos}]")));
+        }
+        assert_eq!(
+            ui.blocks[1].as_placeholder().unwrap().claimed_kind.as_deref(),
+            Some("table")
+        );
+        assert_eq!(
+            ui.blocks[2].as_placeholder().unwrap().claimed_kind.as_deref(),
+            Some("unknown-kind")
+        );
+        assert_eq!(
+            ui.blocks[3].as_placeholder().unwrap().claimed_kind.as_deref(),
+            Some("form")
+        );
+        assert!(!format!("{:?}", ui.blocks).contains("SECRET_NOPE"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&warnings[1].raw).unwrap(),
+            bad_schema
+        );
+    }
+
+    #[test]
+    fn ui_blocks_all_bad_blocks_yield_all_placeholders() {
+        let parser = parser_at("1.2", ScriptKind::Task);
+        let event = ui(json!([
+            {"kind":"heading","level":4,"text":"x"},
+            {"kind":"text","text":""},
+            {"kind":"table","columns":[{"key":"a","label":"A"},{"key":"a","label":"B"}],"rows":[]}
+        ]));
+        let (ui, warnings) = expect_partial_ui(parse_value(&parser, &event));
+        assert_eq!(ui.blocks.len(), 3);
+        assert_eq!(ui.valid_blocks().count(), 0);
+        assert_eq!(ui.placeholders().count(), 3);
+        let positions: Vec<usize> = warnings.iter().map(|w| w.position.unwrap()).collect();
+        assert_eq!(positions, vec![0, 1, 2]);
+        for (index, slot) in ui.blocks.iter().enumerate() {
+            let placeholder = slot.as_placeholder().expect("all slots are placeholders");
+            assert_eq!(placeholder.index, index);
+            assert_eq!(placeholder.code, warnings[index].code);
+            assert!(matches!(
+                placeholder.code,
+                WarningCode::SchemaViolation | WarningCode::InvalidUiBlocks
+            ));
+            assert_eq!(
+                serde_json::from_str::<Value>(&warnings[index].raw).unwrap(),
+                event["blocks"][index]
+            );
+        }
+    }
+
+    #[test]
+    fn ui_blocks_invalid_outer_rejects_whole_event_and_recovers_next_line() {
+        let parser = parser_at("1.2", ScriptKind::Task);
+        let outer_bad = event_line(&json!({
+            "type":"ui.blocks",
+            "mode":"merge",
+            "blocks":[{"kind":"text","text":"would-be-valid"}]
+        }));
+        let valid_status =
+            event_line(&json!({"type":"status","message":"after outer failure"}));
+        let valid_ui = event_line(&json!({
+            "type":"ui.blocks",
+            "blocks":[{"kind":"heading","level":2,"text":"ok"}]
+        }));
+        let input = format!("{outer_bad}\n{valid_status}\n{valid_ui}\n");
+        let mut framer = LineFramer::new();
+        let frames = framer.push(Stream::Stdout, input.as_bytes());
+        assert_eq!(frames.len(), 3);
+
+        let diag = expect_invalid_code(parser.parse_line(&frames[0]), WarningCode::SchemaViolation);
+        assert_eq!(diag.event_type.as_deref(), Some("ui.blocks"));
+        assert_eq!(
+            parser.parse_line(&frames[0]).outcome,
+            LineOutcome::InvalidEvent(diag.clone())
+        );
+        assert!(parser.parse_line(&frames[0]).warnings[0]
+            .raw
+            .contains("would-be-valid"));
+
+        let status = expect_event(parser.parse_line(&frames[1]));
+        assert!(matches!(status.kind, EventKind::Status(_)));
+
+        let recovered = expect_event(parser.parse_line(&frames[2]));
+        match recovered.kind {
+            EventKind::UiBlocks(e) => {
+                assert_eq!(e.blocks.len(), 1);
+                let block = e.blocks[0].as_valid().expect("recovered block is valid");
+                assert_eq!(block["kind"], "heading");
+                assert_eq!(block["level"], 2);
+                assert_eq!(block["text"], "ok");
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
     }
 
     #[test]
     fn ui_blocks_enforces_top_level_block_limits_and_schema() {
         let parser = parser_at("1.2", ScriptKind::Task);
+        // Outer envelope failures still reject the whole event.
         expect_invalid(parse_value(&parser, &ui(json!([]))));
         let fifty_one: Vec<Value> = (0..51)
             .map(|i| json!({"kind":"text","text":format!("t{i}")}))
             .collect();
         expect_invalid(parse_value(&parser, &ui(Value::Array(fifty_one))));
-        expect_invalid(parse_value(
-            &parser,
-            &ui_with(json!({"kind":"unknown","text":"x"})),
-        ));
         expect_invalid(parse_value(
             &parser,
             &json!({"type":"ui.blocks","blocks":[{"kind":"text","text":"x"}],"mode":"merge"}),
@@ -2098,6 +2489,24 @@ mod tests {
             &parser,
             &json!({"type":"ui.blocks","blocks":[{"kind":"text","text":"x"}],"sectionId":""}),
         ));
+        expect_invalid(parse_value(
+            &parser,
+            &json!({"type":"ui.blocks","blocks":"not-an-array"}),
+        ));
+        expect_invalid(parse_value(&parser, &json!({"type":"ui.blocks"})));
+
+        // Block-level schema failures are isolated to their slot instead.
+        let (ui, warnings) = expect_partial_ui(parse_value(
+            &parser,
+            &ui_with(json!({"kind":"unknown","text":"x"})),
+        ));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, WarningCode::SchemaViolation);
+        assert_eq!(warnings[0].position, Some(0));
+        assert_eq!(ui.blocks.len(), 1);
+        let placeholder = ui.blocks[0].as_placeholder().unwrap();
+        assert_eq!(placeholder.index, 0);
+        assert_eq!(placeholder.claimed_kind.as_deref(), Some("unknown"));
     }
 
     #[test]
