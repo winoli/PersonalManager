@@ -1839,18 +1839,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(owner, "r-start");
-        // … while another started request is a valid target, and re-linking
-        // the same row stays an idempotent no-op
-        conn.execute(
+        // A different started request cannot take ownership.
+        assert!(conn.execute(
             "UPDATE executions SET request_id = 'r-start2' WHERE id = 'e-start'",
+            [],
+        ).is_err());
+        conn.execute(
+            "UPDATE executions SET request_id = 'r-start' WHERE id = 'e-start'",
             [],
         )
         .unwrap();
-        conn.execute(
-            "UPDATE executions SET request_id = 'r-start2' WHERE id = 'e-start'",
-            [],
-        )
-        .unwrap();
+        assert!(conn.execute(
+            "UPDATE task_requests SET execution_id='e-start' WHERE id='r-start2'", [],
+        ).is_err());
+        insert_script(&conn, "s2", "C:\\Scripts\\other", "home.example.other").unwrap();
+        insert_request(&conn, "r-other", "s2", "started", None).unwrap();
+        assert!(insert_exec("e-other", "r-other").is_err());
     }
 
     #[test]
@@ -1933,21 +1937,20 @@ mod tests {
             "backfilled request must not move away from started"
         );
 
-        // control: a request without an execution still moves freely
+        // Terminal status is independent of the lifetime of the execution.
         insert_request(&conn, "r-free", "s1", "queued", None).unwrap();
         conn.execute(
             "UPDATE task_requests SET status = 'started' WHERE id = 'r-free'",
             [],
         )
         .unwrap();
-        conn.execute(
+        assert!(conn.execute(
             "UPDATE task_requests SET status = 'replaced' WHERE id = 'r-free'",
             [],
-        )
-        .unwrap();
+        ).is_err());
 
         // delete cleanup: removing the execution clears the reverse link
-        // (ON DELETE SET NULL) and the freed request may move again
+        // (ON DELETE SET NULL) without reopening the request
         conn.execute("DELETE FROM executions WHERE id = 'e-deq'", []).unwrap();
         let execution_id: Option<String> = conn
             .query_row(
@@ -1957,11 +1960,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(execution_id, None, "link cleared by the delete");
-        conn.execute(
+        assert!(conn.execute(
             "UPDATE task_requests SET status = 'replaced' WHERE id = 'r-deq'",
             [],
-        )
-        .unwrap();
+        ).is_err());
     }
 
     // -- policy range CHECK constraints (doc/01 §6.2 / §6.3 / §11) ----------

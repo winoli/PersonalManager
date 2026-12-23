@@ -338,32 +338,40 @@ CREATE TRIGGER IF NOT EXISTS trg_executions_request_insert_started
 BEFORE INSERT ON executions
 WHEN NOT EXISTS (
     SELECT 1 FROM task_requests r
-    WHERE r.id = NEW.request_id AND r.status = 'started'
+    JOIN task_definitions t ON t.registration_id = r.registration_id
+    WHERE r.id = NEW.request_id AND r.status = 'started' AND t.id = NEW.task_id
 )
 BEGIN
     SELECT RAISE(ABORT, 'executions.request_id must reference a started request');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_executions_request_repoint_started
-BEFORE UPDATE OF request_id ON executions
-WHEN NOT EXISTS (
-    SELECT 1 FROM task_requests r
-    WHERE r.id = NEW.request_id AND r.status = 'started'
+CREATE TRIGGER IF NOT EXISTS trg_executions_owner_immutable
+BEFORE UPDATE OF request_id, task_id ON executions
+WHEN NEW.request_id IS NOT OLD.request_id OR NEW.task_id IS NOT OLD.task_id
+BEGIN
+    SELECT RAISE(ABORT, 'execution ownership is immutable');
+END;
+-- The request is created first. Only its own execution can be linked back.
+CREATE TRIGGER IF NOT EXISTS trg_request_link_matches_owner
+BEFORE UPDATE OF execution_id ON task_requests
+WHEN NEW.execution_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM executions WHERE id = NEW.execution_id AND request_id = NEW.id
 )
 BEGIN
-    SELECT RAISE(ABORT, 'executions.request_id must reference a started request');
+    SELECT RAISE(ABORT, 'execution belongs to another request');
 END;
--- And the association is stable on the request side: once an Execution
--- exists (either direction of the link), the request's status must stay
--- `started` — no UPDATE may invalidate it (doc/03 §28.1). The legal
--- request → execution → backfill order never changes status, and DELETE
--- cleanup runs through the FK actions (no trigger fires on DELETE).
-CREATE TRIGGER IF NOT EXISTS trg_task_requests_status_keeps_execution
+CREATE TRIGGER IF NOT EXISTS trg_request_initial_link
+BEFORE INSERT ON task_requests WHEN NEW.execution_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'create the request before its execution');
+END;
+-- Only queued requests can change status, even after history cleanup.
+CREATE TRIGGER IF NOT EXISTS trg_task_requests_status_transition
 BEFORE UPDATE OF status ON task_requests
-WHEN NEW.status <> 'started'
- AND (OLD.execution_id IS NOT NULL
-      OR EXISTS (SELECT 1 FROM executions e WHERE e.request_id = OLD.id))
+WHEN NEW.status <> OLD.status AND NOT (
+    OLD.status = 'queued' AND NEW.status IN ('started', 'replaced', 'cancelled')
+)
 BEGIN
-    SELECT RAISE(ABORT, 'task_requests.status: a request linked to an execution stays started');
+    SELECT RAISE(ABORT, 'invalid request status transition');
 END;
 
 -- ---------------------------------------------------------------------------
