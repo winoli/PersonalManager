@@ -168,13 +168,30 @@ CREATE TABLE IF NOT EXISTS task_requests (
     status             TEXT NOT NULL
         CHECK (status IN ('queued', 'started', 'replaced', 'cancelled', 'skipped')),
     reason             TEXT
-        CHECK (reason IS NULL OR reason IN
-               ('overlap', 'parallel_limit', 'user', 'shutdown', 'recovery',
-                'authorization_changed', 'package_changed', 'validation_failed')),
+        CHECK (reason IS NULL OR reason IN ('overlap', 'parallel_limit',
+               'user', 'shutdown', 'recovery', 'authorization_changed',
+                'package_changed', 'validation_failed')),
     execution_id       TEXT UNIQUE REFERENCES executions (id) ON DELETE SET NULL,
     created_at         TEXT NOT NULL,
-    updated_at         TEXT NOT NULL
+    updated_at         TEXT NOT NULL,
+    -- receipt/status consistency (doc/03 §28.1): a `started` receipt never
+    -- un-starts (but a `queued` receipt may dequeue to `started`);
+    -- `skipped` is receipt AND status together — a skip happens at
+    -- admission, never afterwards, and a queued receipt is never skipped.
+    CHECK (outcome <> 'started' OR status = 'started'),
+    CHECK ((outcome = 'skipped') = (status = 'skipped')),
+    -- only a `started` request owns an Execution (doc/03 §28.1: 仅 started
+    -- 带 executionId) — skipped/replaced/cancelled/queued stay NULL forever.
+    CHECK (execution_id IS NULL OR status = 'started')
 );
+-- The initial receipt is immutable (doc/03 §28.1: outcome 是初始回执，
+-- 不随后续状态改变): status may move on, outcome never does.
+CREATE TRIGGER IF NOT EXISTS trg_task_requests_outcome_immutable
+BEFORE UPDATE OF outcome ON task_requests
+WHEN NEW.outcome <> OLD.outcome
+BEGIN
+    SELECT RAISE(ABORT, 'task_requests.outcome is the immutable initial receipt');
+END;
 -- Queue slot: at most one 'queued' request per target registration —
 -- this replaces the retired task_queue_markers table (queue_one, doc/01 §6.2,
 -- doc/03 §28.1); 'replaced' history rows are never reused or limited.
@@ -291,16 +308,16 @@ CREATE TABLE IF NOT EXISTS executions (
     state            TEXT NOT NULL
         CHECK (state IN ('starting', 'running', 'waiting_retry', 'stopping',
                          'succeeded', 'failed', 'timed_out', 'cancelled',
-                         'skipped', 'interrupted')),
+                         'interrupted')),
     attempt_count    INTEGER NOT NULL DEFAULT 0,
     started_at       TEXT,
     finished_at      TEXT,
     next_retry_at    TEXT,
     exit_code        INTEGER,
     failure_reason   TEXT
-        CHECK (failure_reason IS NULL OR failure_reason IN
-               ('non_zero_exit', 'spawn_failed', 'timed_out', 'user_cancelled',
-                'missed_schedule', 'overlap_skipped', 'client_interrupted')),
+        CHECK (failure_reason IS NULL OR failure_reason IN ('non_zero_exit',
+               'spawn_failed', 'timed_out', 'user_cancelled',
+               'client_interrupted')),
     summary          TEXT,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
@@ -327,9 +344,9 @@ CREATE TABLE IF NOT EXISTS attempts (
                          'interrupted')),
     exit_code      INTEGER,
     failure_reason TEXT
-        CHECK (failure_reason IS NULL OR failure_reason IN
-               ('non_zero_exit', 'spawn_failed', 'timed_out', 'user_cancelled',
-                'missed_schedule', 'overlap_skipped', 'client_interrupted')),
+        CHECK (failure_reason IS NULL OR failure_reason IN ('non_zero_exit',
+               'spawn_failed', 'timed_out', 'user_cancelled',
+               'client_interrupted')),
     started_at     TEXT,
     finished_at    TEXT,
     log_path       TEXT,

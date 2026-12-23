@@ -43,8 +43,8 @@ impl ExecutionStateMachine {
     }
 
     /// Build a machine around an existing state (e.g. rehydrated from the
-    /// database). Terminal states — including `Skipped` — are only
-    /// reachable this way or via [`mark_skipped`](Self::mark_skipped).
+    /// database). Terminal states are only reachable this way — there is
+    /// no skip state: a skip never creates an Execution (doc/03 §28.1).
     pub fn from_state(state: ExecutionState) -> Self {
         Self { state }
     }
@@ -76,24 +76,9 @@ impl ExecutionStateMachine {
         Ok(())
     }
 
-    /// Mark the execution as overlap-skipped. Only valid from `Starting`:
-    /// the skip decision happens at trigger time, before any process runs.
-    /// A `Skipped` state can also be constructed directly via [`from_state`].
-    pub fn mark_skipped(&mut self) -> Result<(), TransitionError<ExecutionState>> {
-        let from = self.state;
-        if from == ExecutionState::Starting {
-            self.state = ExecutionState::Skipped;
-            Ok(())
-        } else {
-            Err(TransitionError {
-                from,
-                to: ExecutionState::Skipped,
-            })
-        }
-    }
-
     /// Active = Starting | Running | WaitingRetry | Stopping.
-    /// Delegates to [`ExecutionState::is_active`].
+    /// Delegates to [`ExecutionState::is_active`]. `WaitingRetry` counts
+    /// as active — it occupies concurrency (doc/01 §6.2).
     pub fn is_active(&self) -> bool {
         self.state.is_active()
     }
@@ -103,8 +88,9 @@ impl ExecutionStateMachine {
         self.state.is_terminal()
     }
 
-    /// Legal transitions (doc/01 §8.2). `Skipped` is never reachable via
-    /// `transition` — it is entered through [`mark_skipped`](Self::mark_skipped).
+    /// Legal transitions (doc/01 §8.2). There is no `Skipped` state to
+    /// enter: an overlap or parallel-limit skip is recorded on the
+    /// *request* (`RequestState`), never on an Execution.
     fn is_legal(from: ExecutionState, to: ExecutionState) -> bool {
         use ExecutionState::*;
         match from {
@@ -121,7 +107,7 @@ impl ExecutionStateMachine {
             // classified by how the process ended during the grace period;
             // the normal user-stop path is Cancelled regardless of exit code
             Stopping => matches!(to, Cancelled | Succeeded | Failed | TimedOut | Interrupted),
-            // terminal states (incl. Skipped) allow no transitions
+            // terminal states allow no transitions
             _ => false,
         }
     }
@@ -134,7 +120,7 @@ impl Default for ExecutionStateMachine {
 }
 
 /// State machine for a single Attempt (doc/01 §8.3). Same pattern as
-/// [`ExecutionStateMachine`], minus `WaitingRetry`/`Skipped`: attempts
+/// [`ExecutionStateMachine`], minus `WaitingRetry`: attempts
 /// never wait for retry — each retry creates a fresh attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttemptStateMachine {
@@ -222,7 +208,7 @@ impl Default for AttemptStateMachine {
 mod tests {
     use super::*;
 
-    fn all_execution_states() -> [ExecutionState; 10] {
+    fn all_execution_states() -> [ExecutionState; 9] {
         [
             ExecutionState::Starting,
             ExecutionState::Running,
@@ -232,7 +218,6 @@ mod tests {
             ExecutionState::Failed,
             ExecutionState::TimedOut,
             ExecutionState::Cancelled,
-            ExecutionState::Skipped,
             ExecutionState::Interrupted,
         ]
     }
@@ -326,7 +311,6 @@ mod tests {
             ExecutionState::Failed,
             ExecutionState::TimedOut,
             ExecutionState::Cancelled,
-            ExecutionState::Skipped,
             ExecutionState::Interrupted,
         ];
         for from in terminals {
@@ -349,17 +333,10 @@ mod tests {
         assert!(m.transition(ExecutionState::Succeeded).is_err());
         assert_eq!(m.state(), ExecutionState::Starting);
 
-        // Starting → TimedOut / WaitingRetry / Skipped are not legal either
+        // Starting → TimedOut / WaitingRetry are not legal either
         assert!(m.transition(ExecutionState::TimedOut).is_err());
         assert!(m.transition(ExecutionState::WaitingRetry).is_err());
-        assert!(m.transition(ExecutionState::Skipped).is_err());
         assert_eq!(m.state(), ExecutionState::Starting);
-
-        // Running → Skipped is NOT reachable (skip happens at trigger time)
-        let mut m = ExecutionStateMachine::new();
-        assert!(m.transition(ExecutionState::Running).is_ok());
-        assert!(m.transition(ExecutionState::Skipped).is_err());
-        assert_eq!(m.state(), ExecutionState::Running);
 
         // WaitingRetry → Succeeded is not legal (no live attempt to succeed)
         let mut m = ExecutionStateMachine::new();
@@ -377,7 +354,6 @@ mod tests {
             ExecutionState::Starting,
             ExecutionState::Running,
             ExecutionState::WaitingRetry,
-            ExecutionState::Skipped,
         ] {
             assert!(m.transition(to).is_err(), "Stopping → {to:?} must be rejected");
             assert_eq!(m.state(), ExecutionState::Stopping);
@@ -396,38 +372,35 @@ mod tests {
         assert_eq!(m.state(), ExecutionState::Running);
     }
 
-    // -- ExecutionStateMachine: skipped --------------------------------------
+    // -- ExecutionStateMachine: no skip state -------------------------------
 
     #[test]
-    fn execution_mark_skipped_only_from_starting() {
-        // allowed: fresh machine at Starting
-        let mut m = ExecutionStateMachine::new();
-        assert!(m.mark_skipped().is_ok());
-        assert_eq!(m.state(), ExecutionState::Skipped);
-        assert!(m.state().is_terminal());
-        assert!(!m.is_active());
-        // Skipped is terminal → nothing further
-        assert!(m.transition(ExecutionState::Running).is_err());
-        assert!(m.mark_skipped().is_err());
-
-        // rejected from Running (skip happens at trigger time, before Running)
-        let mut m = ExecutionStateMachine::new();
-        assert!(m.transition(ExecutionState::Running).is_ok());
-        assert!(m.mark_skipped().is_err());
-        assert_eq!(m.state(), ExecutionState::Running);
-
-        // rejected from other non-terminal states
-        let mut m = ExecutionStateMachine::new();
-        assert!(m.transition(ExecutionState::Stopping).is_ok());
-        assert!(m.mark_skipped().is_err());
-        assert_eq!(m.state(), ExecutionState::Stopping);
-
-        // a directly constructed Skipped machine is terminal only
-        let mut m = ExecutionStateMachine::from_state(ExecutionState::Skipped);
-        assert!(m.is_terminal());
-        assert!(!m.is_active());
-        assert!(m.mark_skipped().is_err());
-        assert!(m.transition(ExecutionState::Cancelled).is_err());
+    fn execution_states_are_the_nine_documented_ones() {
+        // doc/01 §8.2 lists nine execution states and none of them is
+        // `skipped`: a skip (overlap or parallel limit) only ever produces a
+        // `skipped` request with no Execution or Attempt (doc/03 §28.1).
+        let all = all_execution_states();
+        assert_eq!(all.len(), 9);
+        for s in all {
+            assert_ne!(
+                serde_json::to_string(&s).unwrap(),
+                "\"skipped\"",
+                "{s:?} must not be a skip state"
+            );
+        }
+        // the machine therefore has no way to become "skipped": the terminal
+        // set is exactly the four failure/cancel terminals
+        for from in all {
+            let mut m = ExecutionStateMachine::from_state(from);
+            if from.is_terminal() {
+                for to in all {
+                    assert!(
+                        m.transition(to).is_err(),
+                        "terminal {from:?} must reject {to:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

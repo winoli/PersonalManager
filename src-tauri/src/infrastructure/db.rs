@@ -787,8 +787,9 @@ pub fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::request_state::{CancelReason, RequestOutcome, RequestStatus, SkipReason};
     use crate::domain::service_state::ServiceState;
-    use crate::domain::types::{AttemptState, ExecutionState, OverlapPolicy};
+    use crate::domain::types::{AttemptState, ExecutionState, FailureReason, OverlapPolicy};
     use rusqlite::params;
     use serde::Serialize;
     use std::collections::HashSet;
@@ -942,6 +943,40 @@ mod tests {
                  (id, execution_id, attempt_no, state, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
             params![id, execution_id, attempt_no, state, TS],
+        )?;
+        Ok(())
+    }
+
+    /// An execution row that also carries a `failure_reason`.
+    fn insert_execution_with_reason(
+        conn: &Connection,
+        id: &str,
+        task_id: &str,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT INTO executions
+                 (id, task_id, request_id, state, failure_reason, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'failed', ?4, ?5, ?5)",
+            params![id, task_id, request_id, reason, TS],
+        )?;
+        Ok(())
+    }
+
+    /// An attempt row that also carries a `failure_reason`.
+    fn insert_attempt_with_reason(
+        conn: &Connection,
+        id: &str,
+        execution_id: &str,
+        attempt_no: i64,
+        reason: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT INTO attempts
+                 (id, execution_id, attempt_no, state, failure_reason, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'failed', ?4, ?5, ?5)",
+            params![id, execution_id, attempt_no, reason, TS],
         )?;
         Ok(())
     }
@@ -1352,13 +1387,18 @@ mod tests {
             ExecutionState::Failed,
             ExecutionState::TimedOut,
             ExecutionState::Cancelled,
-            ExecutionState::Skipped,
             ExecutionState::Interrupted,
         ];
         let db = db();
         let conn = db.lock().unwrap();
         let expected = serde_strings(&all);
         assert_eq!(check_in_values(&conn, "executions", "state"), expected);
+        // doc/03 §28.1: a skip never creates an Execution, so `skipped` is
+        // a request status only and must be gone from the execution CHECK.
+        assert!(
+            !expected.contains("skipped"),
+            "executions.state must not accept 'skipped' (skip has no Execution)"
+        );
         // every domain variant is accepted by the DB (each execution needs
         // its own accepted request — request_id is NOT NULL UNIQUE)
         insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
@@ -1373,6 +1413,63 @@ mod tests {
         insert_request(&conn, "rbad", "s1", "started", None).unwrap();
         let bad = insert_execution(&conn, "ebad", "t1", "rbad", "exploded");
         assert!(bad.is_err(), "bogus execution state must be rejected");
+        // the retired skip state is rejected too
+        insert_request(&conn, "rskip", "s1", "started", None).unwrap();
+        let skipped = insert_execution(&conn, "eskip", "t1", "rskip", "skipped");
+        assert!(
+            skipped.is_err(),
+            "'skipped' must be rejected by executions.state (doc/03 §28.1)"
+        );
+    }
+
+    /// `failure_reason` on executions and attempts mirrors
+    /// `domain::types::FailureReason` — schedule misses and overlap skips
+    /// never reach an execution (doc/03 §28.1), so they are not failure
+    /// reasons of an execution or attempt.
+    #[test]
+    fn failure_reason_check_matches_domain_enum() {
+        let all = [
+            FailureReason::NonZeroExit,
+            FailureReason::SpawnFailed,
+            FailureReason::TimedOut,
+            FailureReason::UserCancelled,
+            FailureReason::ClientInterrupted,
+        ];
+        let db = db();
+        let conn = db.lock().unwrap();
+        let expected = serde_strings(&all);
+        assert_eq!(check_in_values(&conn, "executions", "failure_reason"), expected);
+        assert_eq!(check_in_values(&conn, "attempts", "failure_reason"), expected);
+        for retired in ["missed_schedule", "overlap_skipped"] {
+            assert!(
+                !expected.contains(retired),
+                "{retired} must not survive as an execution failure reason"
+            );
+        }
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+        for (i, reason) in expected.iter().enumerate() {
+            let request_id = format!("fr{i}");
+            insert_request(&conn, &request_id, "s1", "started", None).unwrap();
+            let execution_id = format!("fe{i}");
+            insert_execution_with_reason(&conn, &execution_id, "t1", &request_id, reason)
+                .unwrap_or_else(|e| panic!("failure reason {reason} must be accepted: {e}"));
+            insert_attempt_with_reason(&conn, &format!("fa{i}"), &execution_id, 1, reason)
+                .unwrap_or_else(|e| panic!("failure reason {reason} must be accepted: {e}"));
+        }
+        // the retired reasons are rejected on both tables
+        for retired in ["missed_schedule", "overlap_skipped"] {
+            let request_id = format!("fr-{retired}");
+            insert_request(&conn, &request_id, "s1", "started", None).unwrap();
+            assert!(
+                insert_execution_with_reason(&conn, "fe-bad", "t1", &request_id, retired).is_err(),
+                "executions.failure_reason must reject {retired}"
+            );
+            assert!(
+                insert_attempt_with_reason(&conn, "fa-bad", "fe0", 99, retired).is_err(),
+                "attempts.failure_reason must reject {retired}"
+            );
+        }
     }
 
     #[test]
@@ -1461,6 +1558,214 @@ mod tests {
             [TS],
         );
         assert!(bad.is_err(), "bogus overlap policy must be rejected");
+    }
+
+    // -- task_requests receipt / status / reason CHECKs vs domain enums -----
+
+    #[test]
+    fn request_outcome_status_and_reason_checks_match_domain_enums() {
+        let outcomes = [
+            RequestOutcome::Started,
+            RequestOutcome::Queued,
+            RequestOutcome::Skipped,
+        ];
+        let statuses = [
+            RequestStatus::Queued,
+            RequestStatus::Started,
+            RequestStatus::Replaced,
+            RequestStatus::Cancelled,
+            RequestStatus::Skipped,
+        ];
+        let skip_reasons = serde_strings(&[SkipReason::Overlap, SkipReason::ParallelLimit]);
+        let cancel_reasons = serde_strings(&[
+            CancelReason::User,
+            CancelReason::Shutdown,
+            CancelReason::Recovery,
+            CancelReason::AuthorizationChanged,
+            CancelReason::PackageChanged,
+            CancelReason::ValidationFailed,
+        ]);
+        let mut reasons = skip_reasons.clone();
+        reasons.extend(cancel_reasons.iter().cloned());
+
+        let db = db();
+        let conn = db.lock().unwrap();
+        assert_eq!(
+            check_in_values(&conn, "task_requests", "outcome"),
+            serde_strings(&outcomes),
+            "outcome is the immutable initial receipt (doc/03 §28.1)"
+        );
+        assert_eq!(
+            check_in_values(&conn, "task_requests", "status"),
+            serde_strings(&statuses),
+            "status is the current five-value state (doc/03 §28.1)"
+        );
+        assert_eq!(
+            check_in_values(&conn, "task_requests", "reason"),
+            reasons,
+            "reason = skip causes ∪ cancel causes (doc/03 §28.1–28.2)"
+        );
+
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_script(&conn, "s2", "C:\\Scripts\\other", "home.example.other").unwrap();
+
+        // every domain status is accepted (the single queue slot lives on s1,
+        // so the raw consistency pairs below use s2)
+        for (i, status) in statuses.iter().enumerate() {
+            let status = serde_json::to_string(status).unwrap();
+            let status = status.trim_matches('"');
+            insert_request(&conn, &format!("rq{i}"), "s1", status, None)
+                .unwrap_or_else(|e| panic!("status {status} must be accepted: {e}"));
+        }
+        // skip and cancel reasons are accepted
+        for reason in &skip_reasons {
+            insert_raw_request(
+                &conn,
+                &format!("rs-{reason}"),
+                "s2",
+                "skipped",
+                "skipped",
+                Some(reason),
+            )
+            .unwrap_or_else(|e| panic!("skip reason {reason} must be accepted: {e}"));
+        }
+        for reason in &cancel_reasons {
+            insert_raw_request(
+                &conn,
+                &format!("rx-{reason}"),
+                "s2",
+                "queued",
+                "cancelled",
+                Some(reason),
+            )
+            .unwrap_or_else(|e| panic!("cancel reason {reason} must be accepted: {e}"));
+        }
+
+        // unknown strings are rejected
+        assert!(
+            insert_raw_request(&conn, "rb-outcome", "s2", "accepted", "started", None).is_err(),
+            "bogus outcome must be rejected"
+        );
+        assert!(
+            insert_raw_request(&conn, "rb-status", "s2", "queued", "pending", None).is_err(),
+            "bogus status must be rejected"
+        );
+        assert!(
+            insert_raw_request(&conn, "rb-reason", "s2", "queued", "cancelled", Some("maybe"))
+                .is_err(),
+            "bogus reason must be rejected"
+        );
+    }
+
+    #[test]
+    fn request_receipt_and_status_stay_consistent() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+
+        // admissible pairs: the receipt records the admission, the status
+        // tracks what happened afterwards (doc/03 §28.1)
+        insert_raw_request(&conn, "c1", "s1", "started", "started", None).unwrap();
+        insert_raw_request(&conn, "c2", "s1", "queued", "queued", None).unwrap();
+        insert_raw_request(&conn, "c3", "s1", "queued", "started", None).unwrap();
+        insert_raw_request(&conn, "c4", "s1", "queued", "replaced", None).unwrap();
+        insert_raw_request(&conn, "c5", "s1", "queued", "cancelled", None).unwrap();
+        insert_raw_request(&conn, "c6", "s1", "skipped", "skipped", None).unwrap();
+
+        // inadmissible pairs: a started receipt never un-starts, a skipped
+        // receipt is terminal from admission, a queued receipt is never skipped
+        for (id, outcome, status) in [
+            ("b1", "started", "queued"),
+            ("b2", "started", "replaced"),
+            ("b3", "started", "cancelled"),
+            ("b4", "started", "skipped"),
+            ("b5", "queued", "skipped"),
+            ("b6", "skipped", "queued"),
+            ("b7", "skipped", "started"),
+            ("b8", "skipped", "replaced"),
+            ("b9", "skipped", "cancelled"),
+        ] {
+            assert!(
+                insert_raw_request(&conn, id, "s1", outcome, status, None).is_err(),
+                "receipt {outcome} + status {status} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_and_replaced_requests_never_own_an_execution() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+
+        // a started request owns exactly one execution (doc/03 §28.1)
+        insert_request(&conn, "r-start", "s1", "started", None).unwrap();
+        insert_execution(&conn, "e-start", "t1", "r-start", "starting").unwrap();
+        conn.execute(
+            "UPDATE task_requests SET execution_id = 'e-start' WHERE id = 'r-start'",
+            [],
+        )
+        .unwrap();
+
+        // skipped / replaced / cancelled requests keep execution_id NULL
+        insert_request(&conn, "r-skip", "s1", "skipped", None).unwrap();
+        insert_request(&conn, "r-repl", "s1", "replaced", None).unwrap();
+        insert_request(&conn, "r-canc", "s1", "cancelled", None).unwrap();
+        for id in ["r-skip", "r-repl", "r-canc"] {
+            let eid: Option<String> = conn
+                .query_row(
+                    "SELECT execution_id FROM task_requests WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(eid, None, "{id} must not reference an execution");
+        }
+
+        // … and they can never be linked to one later: the receipt stays
+        // without an execution even when a free execution id exists
+        insert_request(&conn, "r-free", "s1", "started", None).unwrap();
+        insert_execution(&conn, "e-free", "t1", "r-free", "starting").unwrap();
+        for id in ["r-skip", "r-repl", "r-canc"] {
+            assert!(
+                conn.execute(
+                    "UPDATE task_requests SET execution_id = 'e-free' WHERE id = ?1",
+                    [id],
+                )
+                .is_err(),
+                "{id} must never be linked to an execution (doc/03 §28.1)"
+            );
+        }
+        // the started request keeps its link
+        let linked: Option<String> = conn
+            .query_row(
+                "SELECT execution_id FROM task_requests WHERE id = 'r-start'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked.as_deref(), Some("e-start"));
+    }
+
+    /// A `task_requests` row with explicit receipt/status/reason — used to
+    /// probe the consistency CHECKs the domain enums are synced against.
+    fn insert_raw_request(
+        conn: &Connection,
+        id: &str,
+        registration_id: &str,
+        outcome: &str,
+        status: &str,
+        reason: Option<&str>,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT INTO task_requests
+                 (id, registration_id, trigger_type, principal_type, principal_id,
+                  package_generation, outcome, status, reason, created_at, updated_at)
+             VALUES (?1, ?2, 'manual', 'user', 'local-user', 0, ?3, ?4, ?5, ?6, ?6)",
+            params![id, registration_id, outcome, status, reason, TS],
+        )?;
+        Ok(())
     }
 
     // -- policy range CHECK constraints (doc/01 §6.2 / §6.3 / §11) ----------
@@ -2135,6 +2440,29 @@ mod tests {
         )
         .unwrap();
         insert_request(&conn, "r5", "s1", "queued", None).unwrap();
+        // the replaced request keeps its immutable initial receipt: only the
+        // status changed (doc/03 §28.1 "outcome 是初始回执，不随后续状态改变")
+        let (outcome, status): (String, String) = conn
+            .query_row(
+                "SELECT outcome, status FROM task_requests WHERE id = 'r3'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (outcome.as_str(), status.as_str()),
+            ("queued", "replaced"),
+            "receipt stays queued while the status moves to replaced"
+        );
+        // … and it never owned an execution
+        let eid: Option<String> = conn
+            .query_row(
+                "SELECT execution_id FROM task_requests WHERE id = 'r3'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(eid, None, "a replaced request has no execution");
     }
 
     #[test]
@@ -2158,6 +2486,15 @@ mod tests {
         // manual / external triggers carry NULL scheduled_at — unlimited
         insert_request(&conn, "r5", "s1", "queued", None).unwrap();
         insert_request(&conn, "r6", "s1", "started", None).unwrap();
+        // dedup does not depend on whether an Execution was created: a skip
+        // for the same occurrence is rejected as well (doc/01 §6.2.1)
+        assert!(
+            insert_request(&conn, "r7", "s1", "skipped", Some(at)).is_err(),
+            "a skipped request must not bypass (registrationId, scheduledAt) dedup"
+        );
+        // … and a skipped request may still take a *different* occurrence
+        insert_request(&conn, "r8", "s1", "skipped", Some("2026-11-14T04:00:00.000Z"))
+            .unwrap();
     }
 
     #[test]

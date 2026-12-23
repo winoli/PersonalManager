@@ -127,12 +127,14 @@ pub fn is_misfire(scheduled_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now > scheduled_at + Duration::seconds(MISFIRE_TOLERANCE_SECS)
 }
 
-/// Dedup key for `scheduleId + scheduledAt` (doc/01 §6.2.1): the schedule id
-/// plus the occurrence as RFC3339 with seconds precision, UTC, `Z` suffix —
-/// e.g. `"sched-1:2026-11-12T04:00:00Z"`.
-pub fn schedule_occurrence_key(schedule_id: &str, scheduled_at: DateTime<Utc>) -> String {
+/// Dedup key for one planned occurrence: `(registrationId, scheduledAt)`
+/// (doc/01 §6.2.1, doc/03 §28.2) — the registration UUID plus the
+/// occurrence as RFC3339 with seconds precision, UTC, `Z` suffix —
+/// e.g. `"reg-1:2026-11-12T04:00:00Z"`. The key depends only on that pair,
+/// never on whether an Execution was created for the occurrence.
+pub fn schedule_dedup_key(registration_id: &str, scheduled_at: DateTime<Utc>) -> String {
     format!(
-        "{schedule_id}:{}",
+        "{registration_id}:{}",
         scheduled_at.to_rfc3339_opts(SecondsFormat::Secs, true)
     )
 }
@@ -833,19 +835,21 @@ mod tests {
     }
 
     #[test]
-    fn occurrence_key_format_and_uniqueness() {
+    fn schedule_dedup_key_is_registration_plus_occurrence() {
         let t = utc("2026-11-12T04:00:00.125Z");
-        let key = schedule_occurrence_key("sched-1", t);
+        let key = schedule_dedup_key("reg-1", t);
         // RFC3339, seconds precision, UTC, Z suffix
-        assert_eq!(key, "sched-1:2026-11-12T04:00:00Z");
+        assert_eq!(key, "reg-1:2026-11-12T04:00:00Z");
         assert!(key.ends_with('Z'));
         assert!(!key.contains('+'));
-        // deterministic
-        assert_eq!(key, schedule_occurrence_key("sched-1", t));
+        // deterministic — the key depends only on (registrationId,
+        // scheduledAt), never on whether an Execution was created
+        // (doc/01 §6.2.1, doc/03 §28.2 计划另按 (registrationId, scheduledAt) 去重)
+        assert_eq!(key, schedule_dedup_key("reg-1", t));
         // distinct occurrences → distinct keys
-        assert_ne!(key, schedule_occurrence_key("sched-1", t + chrono::Duration::seconds(1)));
-        // distinct schedules → distinct keys
-        assert_ne!(key, schedule_occurrence_key("sched-2", t));
+        assert_ne!(key, schedule_dedup_key("reg-1", t + chrono::Duration::seconds(1)));
+        // distinct registrations → distinct keys
+        assert_ne!(key, schedule_dedup_key("reg-2", t));
     }
 
     // -- validate() ----------------------------------------------------------

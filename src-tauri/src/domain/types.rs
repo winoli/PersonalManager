@@ -4,9 +4,12 @@
 //! API is intentionally larger than current usage.
 #![allow(dead_code)]
 
+use super::request_state::SkipReason;
 use serde::{Deserialize, Serialize};
 
-/// Execution lifecycle state (doc/01 §8.2).
+/// Execution lifecycle state (doc/01 §8.2). There is deliberately no
+/// `skipped` variant: a skip only ever produces a `skipped` *request*
+/// with no Execution or Attempt (doc/03 §28.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionState {
@@ -18,7 +21,6 @@ pub enum ExecutionState {
     Failed,
     TimedOut,
     Cancelled,
-    Skipped,
     Interrupted,
 }
 
@@ -31,7 +33,6 @@ impl ExecutionState {
                 | Self::Failed
                 | Self::TimedOut
                 | Self::Cancelled
-                | Self::Skipped
                 | Self::Interrupted
         )
     }
@@ -88,41 +89,67 @@ pub enum OverlapPolicy {
 }
 
 /// What a fresh trigger should do under an [`OverlapPolicy`].
+///
+/// * [`Run`](Self::Run) — create a new Execution.
+/// * [`RecordSkipped`](Self::RecordSkipped) — record a `skipped` request
+///   with the given [`SkipReason`]; no Execution, no Attempt, never a
+///   failure (doc/03 §28.1).
+/// * [`Enqueue`](Self::Enqueue) — take the single queue slot; `replaces`
+///   marks that an older queued request is being replaced in the same
+///   transaction (doc/01 §6.2 单槽排队).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerAction {
     /// Nothing holds the trigger back — start a new execution.
     Run,
-    /// An execution is active — record an overlap skip (not a failure).
-    RecordSkipped,
-    /// An execution is active and no marker exists yet — queue one run.
-    SetQueueMarker,
-    /// A queue marker already exists — nothing more to queue.
-    AlreadyQueued,
+    /// Record an admission-time skip (overlap or parallel limit).
+    RecordSkipped { reason: SkipReason },
+    /// Enqueue into the single queue slot; `replaces = true` when an older
+    /// queued request loses the slot to this one.
+    Enqueue { replaces: bool },
 }
 
-/// Pure overlap resolution: given the policy, how many executions are
-/// active, and whether a queue-one marker already exists, decide what a
-/// new trigger does. Pure — no I/O, no clock, no randomness.
+/// Pure trigger resolution: given the policy, how many executions are
+/// active (including `waiting_retry`, doc/01 §6.2), whether a queued
+/// request already holds the single slot, and the task's parallel cap,
+/// decide what a new trigger does. Pure — no I/O, no clock, no randomness.
+///
+/// * `Skip` — anything active → overlap skip; idle → run.
+/// * `QueueOne` — runs only when idle **and** nothing is queued; otherwise
+///   the new request enqueues into the single slot (`replaces` tells the
+///   caller to retire the previous holder as `replaced`).
+/// * `Parallel` — runs while `active_count < max_parallel_executions`,
+///   otherwise a `parallel_limit` skip. The cap is validated to `1..=16`
+///   (default 4); `0` is out of range and fails closed (no run).
 pub fn resolve_trigger(
     policy: OverlapPolicy,
     active_count: usize,
     has_queued: bool,
+    max_parallel_executions: u32,
 ) -> TriggerAction {
     match policy {
-        OverlapPolicy::Parallel => TriggerAction::Run,
-        OverlapPolicy::QueueOne => {
-            if has_queued {
-                TriggerAction::AlreadyQueued
-            } else if active_count > 0 {
-                TriggerAction::SetQueueMarker
-            } else {
+        OverlapPolicy::Parallel => {
+            let capacity = usize::try_from(max_parallel_executions).unwrap_or(0);
+            if capacity > 0 && active_count < capacity {
                 TriggerAction::Run
+            } else {
+                TriggerAction::RecordSkipped {
+                    reason: SkipReason::ParallelLimit,
+                }
+            }
+        }
+        OverlapPolicy::QueueOne => {
+            if active_count == 0 && !has_queued {
+                TriggerAction::Run
+            } else {
+                TriggerAction::Enqueue { replaces: has_queued }
             }
         }
         OverlapPolicy::Skip => {
             if active_count > 0 {
-                TriggerAction::RecordSkipped
+                TriggerAction::RecordSkipped {
+                    reason: SkipReason::Overlap,
+                }
             } else {
                 TriggerAction::Run
             }
@@ -131,6 +158,10 @@ pub fn resolve_trigger(
 }
 
 /// Why an attempt/execution ended badly (or was aborted).
+///
+/// Retired: `missed_schedule` and `overlap_skipped` — a missed schedule or
+/// an overlap/parallel-limit skip never creates an Execution (doc/03
+/// §28.1), so they are request outcomes, not execution failure reasons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
@@ -138,8 +169,6 @@ pub enum FailureReason {
     SpawnFailed,
     TimedOut,
     UserCancelled,
-    MissedSchedule,
-    OverlapSkipped,
     ClientInterrupted,
 }
 
@@ -151,6 +180,14 @@ pub enum RetryDecision {
     Schedule { delay_secs: u64 },
     /// Give up: finalize the execution in `state`.
     Finalize { state: ExecutionState },
+}
+
+/// Default parallel cap for overlap policy `parallel`
+/// (doc/01 §6.2: `maxParallelExecutions` 1..=16, 默认 4).
+pub const DEFAULT_MAX_PARALLEL_EXECUTIONS: u32 = 4;
+
+fn default_max_parallel_executions() -> u32 {
+    DEFAULT_MAX_PARALLEL_EXECUTIONS
 }
 
 /// Task retry/timeout policy (doc/01 §6.2, config-export `taskPolicy`).
@@ -166,6 +203,11 @@ pub struct TaskRetryPolicy {
     pub retry_interval_seconds: u64,
     /// 1..=300 seconds granted for a graceful stop.
     pub stop_grace_seconds: u64,
+    /// 1..=16 concurrent executions for overlap policy `parallel`
+    /// (default 4). Legacy `taskPolicy` JSON without the field keeps the
+    /// default.
+    #[serde(default = "default_max_parallel_executions")]
+    pub max_parallel_executions: u32,
 }
 
 impl TaskRetryPolicy {
@@ -176,21 +218,15 @@ impl TaskRetryPolicy {
     /// scheduled while `attempt_count <= max_retries`.
     ///
     /// Only non-zero exit, spawn failure and timeout are retryable.
-    /// User cancel, missed schedule, overlap skip and client interrupt
-    /// always finalize (doc/01 §6.2: they must never trigger a retry).
+    /// User cancel and client interrupt always finalize (doc/01 §6.2:
+    /// they must never trigger a retry). Missed schedules and overlap
+    /// skips are not failure reasons at all — they never produce an
+    /// Execution (doc/03 §28.1).
     pub fn decide(&self, attempt_count: u32, reason: FailureReason) -> RetryDecision {
         match reason {
             FailureReason::UserCancelled => RetryDecision::Finalize {
                 state: ExecutionState::Cancelled,
             },
-            // A missed schedule and an overlap skip both mean "never ran":
-            // finalize as skipped, not as a failure (doc/01 §6.1 "错过计划
-            // 一律跳过", "重叠跳过…不标记为执行失败").
-            FailureReason::MissedSchedule | FailureReason::OverlapSkipped => {
-                RetryDecision::Finalize {
-                    state: ExecutionState::Skipped,
-                }
-            }
             FailureReason::ClientInterrupted => RetryDecision::Finalize {
                 state: ExecutionState::Interrupted,
             },
@@ -238,6 +274,12 @@ impl TaskRetryPolicy {
                 self.stop_grace_seconds
             ));
         }
+        if !(1..=16).contains(&self.max_parallel_executions) {
+            return Err(format!(
+                "max_parallel_executions must be within 1..=16, got {}",
+                self.max_parallel_executions
+            ));
+        }
         Ok(())
     }
 }
@@ -254,14 +296,14 @@ mod tests {
 
     #[test]
     fn execution_state_terminal_and_active_partition() {
-        // terminal set
+        // terminal set — no `Skipped`: a skip never creates an Execution
+        // (doc/03 §28.1), so it is a request status only (doc/01 §8.2)
         assert!(ExecutionState::Succeeded.is_terminal());
         assert!(ExecutionState::Failed.is_terminal());
         assert!(ExecutionState::TimedOut.is_terminal());
         assert!(ExecutionState::Cancelled.is_terminal());
-        assert!(ExecutionState::Skipped.is_terminal());
         assert!(ExecutionState::Interrupted.is_terminal());
-        // active set
+        // active set — `WaitingRetry` occupies concurrency (doc/01 §6.2)
         assert!(ExecutionState::Starting.is_active());
         assert!(ExecutionState::Running.is_active());
         assert!(ExecutionState::WaitingRetry.is_active());
@@ -276,12 +318,17 @@ mod tests {
             ExecutionState::Failed,
             ExecutionState::TimedOut,
             ExecutionState::Cancelled,
-            ExecutionState::Skipped,
             ExecutionState::Interrupted,
         ];
+        assert_eq!(all.len(), 9, "doc/01 §8.2 lists nine execution states");
         for s in all {
             assert_eq!(s.is_terminal(), !s.is_active(), "{s:?} must be terminal xor active");
         }
+        // the retired skip state is gone from the enum entirely
+        assert!(
+            serde_json::from_str::<ExecutionState>("\"skipped\"").is_err(),
+            "ExecutionState must not deserialize \"skipped\""
+        );
     }
 
     // -- AttemptState --------------------------------------------------------
@@ -329,8 +376,8 @@ mod tests {
             serde_json::to_string(&ExecutionState::Interrupted).unwrap(),
             "\"interrupted\""
         );
-        let back: ExecutionState = serde_json::from_str("\"skipped\"").unwrap();
-        assert_eq!(back, ExecutionState::Skipped);
+        // the retired `skipped` value is rejected on the way back in
+        assert!(serde_json::from_str::<ExecutionState>("\"skipped\"").is_err());
     }
 
     #[test]
@@ -369,12 +416,14 @@ mod tests {
             max_retries: 3,
             retry_interval_seconds: 30,
             stop_grace_seconds: 15,
+            max_parallel_executions: 6,
         };
         let json = serde_json::to_value(p).unwrap();
         assert_eq!(json["timeoutSeconds"].as_u64(), Some(60));
         assert_eq!(json["maxRetries"].as_u64(), Some(3));
         assert_eq!(json["retryIntervalSeconds"].as_u64(), Some(30));
         assert_eq!(json["stopGraceSeconds"].as_u64(), Some(15));
+        assert_eq!(json["maxParallelExecutions"].as_u64(), Some(6));
         let back: TaskRetryPolicy = serde_json::from_value(json).unwrap();
         assert_eq!(back, p);
         // null timeout round-trips
@@ -386,6 +435,11 @@ mod tests {
         assert!(json["timeoutSeconds"].is_null());
         let back: TaskRetryPolicy = serde_json::from_value(json).unwrap();
         assert_eq!(back, no_timeout);
+        // legacy taskPolicy JSON without the field keeps the default cap of 4
+        let mut legacy = serde_json::to_value(p).unwrap();
+        legacy.as_object_mut().unwrap().remove("maxParallelExecutions");
+        let back: TaskRetryPolicy = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.max_parallel_executions, 4);
     }
 
     // -- resolve_trigger truth table ----------------------------------------
@@ -394,38 +448,91 @@ mod tests {
     fn resolve_trigger_truth_table() {
         use OverlapPolicy::*;
         use TriggerAction::*;
-        // (policy, active_count, has_queued, expected)
+        // (policy, active_count, has_queued, max_parallel_executions, expected)
         let cases = [
-            // Parallel → Run always
-            (Parallel, 0usize, false, Run),
-            (Parallel, 1, false, Run),
-            (Parallel, 1, true, Run),
-            (Parallel, 5, true, Run),
-            // QueueOne → AlreadyQueued if queued marker exists
-            (QueueOne, 0, true, AlreadyQueued),
-            (QueueOne, 1, true, AlreadyQueued),
-            (QueueOne, 2, true, AlreadyQueued),
-            // QueueOne → SetQueueMarker if active but nothing queued yet
-            (QueueOne, 1, false, SetQueueMarker),
-            (QueueOne, 2, false, SetQueueMarker),
-            // QueueOne → Run if idle
-            (QueueOne, 0, false, Run),
-            // Skip → RecordSkipped if anything active (queued flag irrelevant)
-            (Skip, 1, false, RecordSkipped),
-            (Skip, 1, true, RecordSkipped),
-            (Skip, 3, false, RecordSkipped),
-            (Skip, 3, true, RecordSkipped),
+            // Parallel → Run while under the cap …
+            (Parallel, 0usize, false, 4u32, Run),
+            (Parallel, 3, false, 4, Run),
+            (Parallel, 0, true, 4, Run),
+            (Parallel, 15, false, 16, Run),
+            // … at/over the cap the new trigger is skipped (recorded as a
+            // request, never as an Execution; doc/01 §6.2 并发受限跳过)
+            (Parallel, 4, false, 4, RecordSkipped { reason: SkipReason::ParallelLimit }),
+            (Parallel, 5, true, 4, RecordSkipped { reason: SkipReason::ParallelLimit }),
+            (Parallel, 16, false, 16, RecordSkipped { reason: SkipReason::ParallelLimit }),
+            // cap 0 is out of the validated 1..=16 range → fail closed
+            (Parallel, 0, false, 0, RecordSkipped { reason: SkipReason::ParallelLimit }),
+            // QueueOne → single slot: runs only when idle and nothing queued;
+            // otherwise the new request takes the slot (replacing the old)
+            (QueueOne, 0, false, 4, Run),
+            (QueueOne, 1, false, 4, Enqueue { replaces: false }),
+            (QueueOne, 2, false, 4, Enqueue { replaces: false }),
+            (QueueOne, 1, true, 4, Enqueue { replaces: true }),
+            (QueueOne, 0, true, 4, Enqueue { replaces: true }),
+            // Skip → overlap skip if anything is active (queued irrelevant)
+            (Skip, 1, false, 4, RecordSkipped { reason: SkipReason::Overlap }),
+            (Skip, 1, true, 4, RecordSkipped { reason: SkipReason::Overlap }),
+            (Skip, 3, false, 4, RecordSkipped { reason: SkipReason::Overlap }),
+            (Skip, 3, true, 4, RecordSkipped { reason: SkipReason::Overlap }),
             // Skip → Run if idle
-            (Skip, 0, false, Run),
-            (Skip, 0, true, Run),
+            (Skip, 0, false, 4, Run),
+            (Skip, 0, true, 4, Run),
         ];
-        for (policy, active_count, has_queued, expected) in cases {
+        for (policy, active_count, has_queued, max_parallel, expected) in cases {
             assert_eq!(
-                resolve_trigger(policy, active_count, has_queued),
+                resolve_trigger(policy, active_count, has_queued, max_parallel),
                 expected,
-                "policy={policy:?} active_count={active_count} has_queued={has_queued}"
+                "policy={policy:?} active_count={active_count} has_queued={has_queued} max={max_parallel}"
             );
         }
+    }
+
+    #[test]
+    fn max_parallel_executions_defaults_to_four_and_stays_in_1_to_16() {
+        // doc/01 §6.2: maxParallelExecutions 1..=16, default 4
+        assert_eq!(DEFAULT_MAX_PARALLEL_EXECUTIONS, 4);
+        let base = TaskRetryPolicy {
+            timeout_seconds: Some(60),
+            max_retries: 0,
+            retry_interval_seconds: 30,
+            stop_grace_seconds: 10,
+            max_parallel_executions: DEFAULT_MAX_PARALLEL_EXECUTIONS,
+        };
+        assert!(base.validate().is_ok());
+        for ok in [1u32, 4, 16] {
+            assert!(
+                TaskRetryPolicy {
+                    max_parallel_executions: ok,
+                    ..base
+                }
+                .validate()
+                .is_ok(),
+                "{ok} must be accepted"
+            );
+        }
+        for bad in [0u32, 17] {
+            assert!(
+                TaskRetryPolicy {
+                    max_parallel_executions: bad,
+                    ..base
+                }
+                .validate()
+                .is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        // resolve_trigger honours the same range (cap 1 runs the first
+        // concurrent execution, then skips)
+        assert_eq!(
+            resolve_trigger(OverlapPolicy::Parallel, 0, false, 1),
+            TriggerAction::Run
+        );
+        assert_eq!(
+            resolve_trigger(OverlapPolicy::Parallel, 1, false, 1),
+            TriggerAction::RecordSkipped {
+                reason: SkipReason::ParallelLimit
+            }
+        );
     }
 
     // -- retry policy matrix -------------------------------------------------
@@ -436,6 +543,7 @@ mod tests {
             max_retries,
             retry_interval_seconds: 30,
             stop_grace_seconds: 10,
+            max_parallel_executions: 4,
         }
     }
 
@@ -444,11 +552,11 @@ mod tests {
         use ExecutionState as E;
         use FailureReason as R;
         let p = policy(10);
-        // (reason, expected finalize state) — never retried regardless of budget
+        // (reason, expected finalize state) — never retried regardless of budget.
+        // Retired reasons (missed_schedule, overlap_skipped) no longer exist:
+        // a skip is a request status, never an execution failure (doc/03 §28.1).
         let cases = [
             (R::UserCancelled, E::Cancelled),
-            (R::MissedSchedule, E::Skipped),
-            (R::OverlapSkipped, E::Skipped),
             (R::ClientInterrupted, E::Interrupted),
         ];
         for (reason, expected) in cases {
@@ -531,6 +639,7 @@ mod tests {
             max_retries: 0,
             retry_interval_seconds: 1,
             stop_grace_seconds: 1,
+            max_parallel_executions: 4,
         };
         assert!(base.validate().is_ok());
 
@@ -609,6 +718,32 @@ mod tests {
         .is_ok());
         assert!(TaskRetryPolicy {
             stop_grace_seconds: 301,
+            ..base
+        }
+        .validate()
+        .is_err());
+
+        // max_parallel_executions: 1..=16 accepted; 0 / 17 rejected
+        assert!(TaskRetryPolicy {
+            max_parallel_executions: 1,
+            ..base
+        }
+        .validate()
+        .is_ok());
+        assert!(TaskRetryPolicy {
+            max_parallel_executions: 16,
+            ..base
+        }
+        .validate()
+        .is_ok());
+        assert!(TaskRetryPolicy {
+            max_parallel_executions: 0,
+            ..base
+        }
+        .validate()
+        .is_err());
+        assert!(TaskRetryPolicy {
+            max_parallel_executions: 17,
             ..base
         }
         .validate()
