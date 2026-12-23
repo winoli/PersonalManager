@@ -328,6 +328,43 @@ CREATE INDEX IF NOT EXISTS ix_executions_task_started
     ON executions (task_id, started_at);
 CREATE INDEX IF NOT EXISTS ix_executions_state
     ON executions (state);
+-- The FK + UNIQUE above only pin the *identity* of the referenced request;
+-- this pair gates its *status*: an Execution may only ever reference a
+-- request whose current status is 'started' — skipped / replaced /
+-- queued / cancelled requests never own one (doc/03 §28.1). Both the
+-- initial INSERT and re-pointing `request_id` go through here (SQLite
+-- cannot combine INSERT with UPDATE OF column in one trigger).
+CREATE TRIGGER IF NOT EXISTS trg_executions_request_insert_started
+BEFORE INSERT ON executions
+WHEN NOT EXISTS (
+    SELECT 1 FROM task_requests r
+    WHERE r.id = NEW.request_id AND r.status = 'started'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'executions.request_id must reference a started request');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_executions_request_repoint_started
+BEFORE UPDATE OF request_id ON executions
+WHEN NOT EXISTS (
+    SELECT 1 FROM task_requests r
+    WHERE r.id = NEW.request_id AND r.status = 'started'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'executions.request_id must reference a started request');
+END;
+-- And the association is stable on the request side: once an Execution
+-- exists (either direction of the link), the request's status must stay
+-- `started` — no UPDATE may invalidate it (doc/03 §28.1). The legal
+-- request → execution → backfill order never changes status, and DELETE
+-- cleanup runs through the FK actions (no trigger fires on DELETE).
+CREATE TRIGGER IF NOT EXISTS trg_task_requests_status_keeps_execution
+BEFORE UPDATE OF status ON task_requests
+WHEN NEW.status <> 'started'
+ AND (OLD.execution_id IS NOT NULL
+      OR EXISTS (SELECT 1 FROM executions e WHERE e.request_id = OLD.id))
+BEGIN
+    SELECT RAISE(ABORT, 'task_requests.status: a request linked to an execution stays started');
+END;
 
 -- ---------------------------------------------------------------------------
 -- Attempts (doc/01 §5.5, §8.3): one row per OS process of an execution;

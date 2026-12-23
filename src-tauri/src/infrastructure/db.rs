@@ -1768,6 +1768,202 @@ mod tests {
         Ok(())
     }
 
+    // -- executions ↔ request status gating (doc/03 §28.1) ------------------
+
+    #[test]
+    fn execution_reference_requires_a_started_request() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+
+        // one request per non-started status; the queue slot holds r-queue
+        insert_request(&conn, "r-skip", "s1", "skipped", None).unwrap();
+        insert_request(&conn, "r-repl", "s1", "replaced", None).unwrap();
+        insert_request(&conn, "r-canc", "s1", "cancelled", None).unwrap();
+        insert_request(&conn, "r-start", "s1", "started", None).unwrap();
+        // a queued receipt dequeues to started first …
+        insert_request(&conn, "r-deq", "s1", "queued", None).unwrap();
+        conn.execute(
+            "UPDATE task_requests SET status = 'started' WHERE id = 'r-deq'",
+            [],
+        )
+        .unwrap();
+        // … and only then does the slot hold a fresh queued request
+        insert_request(&conn, "r-queue", "s1", "queued", None).unwrap();
+        insert_request(&conn, "r-start2", "s1", "started", None).unwrap();
+
+        let insert_exec = |id: &str, request_id: &str| -> rusqlite::Result<usize> {
+            conn.execute(
+                "INSERT INTO executions (id, task_id, request_id, state, created_at, updated_at)
+                 VALUES (?1, 't1', ?2, 'starting', ?3, ?3)",
+                params![id, request_id, TS],
+            )
+        };
+
+        // skipped / replaced / cancelled / queued requests never own an
+        // Execution — the INSERT must be refused (doc/03 §28.1)
+        for bad in ["r-skip", "r-repl", "r-canc", "r-queue"] {
+            assert!(
+                insert_exec(&format!("e-bad-{bad}"), bad).is_err(),
+                "executions must not reference the {bad} request"
+            );
+        }
+        // started receipts and dequeued (queued → started) requests do
+        insert_exec("e-start", "r-start").unwrap();
+        insert_exec("e-deq", "r-deq").unwrap();
+
+        // re-pointing request_id follows the same rule …
+        assert!(
+            conn.execute(
+                "UPDATE executions SET request_id = 'r-skip' WHERE id = 'e-start'",
+                [],
+            )
+            .is_err(),
+            "re-pointing to a skipped request must be refused"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE executions SET request_id = 'r-queue' WHERE id = 'e-start'",
+                [],
+            )
+            .is_err(),
+            "re-pointing to a queued request must be refused"
+        );
+        // … the execution keeps its original request …
+        let owner: String = conn
+            .query_row(
+                "SELECT request_id FROM executions WHERE id = 'e-start'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "r-start");
+        // … while another started request is a valid target, and re-linking
+        // the same row stays an idempotent no-op
+        conn.execute(
+            "UPDATE executions SET request_id = 'r-start2' WHERE id = 'e-start'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE executions SET request_id = 'r-start2' WHERE id = 'e-start'",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn linked_request_status_cannot_invalidate_the_execution_association() {
+        let db = db();
+        let conn = db.lock().unwrap();
+        insert_script(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup").unwrap();
+        insert_task(&conn, "t1", "s1").unwrap();
+
+        // legal order: request (queued receipt) → dequeued to started →
+        // execution → backfill of the reverse link
+        insert_request(&conn, "r-deq", "s1", "queued", None).unwrap();
+        conn.execute(
+            "UPDATE task_requests SET status = 'started' WHERE id = 'r-deq'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO executions (id, task_id, request_id, state, created_at, updated_at)
+             VALUES ('e-deq', 't1', 'r-deq', 'running', ?1, ?1)",
+            [TS],
+        )
+        .unwrap();
+
+        // once the execution exists the status must stay `started` — no
+        // move may invalidate the association (doc/03 §28.1)
+        for status in ["replaced", "cancelled", "queued", "skipped"] {
+            assert!(
+                conn.execute(
+                    &format!("UPDATE task_requests SET status = '{status}' WHERE id = 'r-deq'"),
+                    [],
+                )
+                .is_err(),
+                "linked request must not move away from started (→ {status})"
+            );
+        }
+        let (status, execution_id): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, execution_id FROM task_requests WHERE id = 'r-deq'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "started", "status unchanged after rejection");
+        assert_eq!(execution_id, None, "backfill not written yet");
+
+        // the backfill half of the legal order still works
+        conn.execute(
+            "UPDATE task_requests SET execution_id = 'e-deq' WHERE id = 'r-deq'",
+            [],
+        )
+        .unwrap();
+
+        // same guarantee once the reverse link is written (the receipt that
+        // started as `queued` is the interesting case: its outcome CHECK
+        // alone would still allow a status move)
+        insert_request(&conn, "r-deq2", "s1", "queued", None).unwrap();
+        conn.execute(
+            "UPDATE task_requests SET status = 'started' WHERE id = 'r-deq2'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO executions (id, task_id, request_id, state, created_at, updated_at)
+             VALUES ('e-deq2', 't1', 'r-deq2', 'running', ?1, ?1)",
+            [TS],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_requests SET execution_id = 'e-deq2' WHERE id = 'r-deq2'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "UPDATE task_requests SET status = 'cancelled' WHERE id = 'r-deq2'",
+                [],
+            )
+            .is_err(),
+            "backfilled request must not move away from started"
+        );
+
+        // control: a request without an execution still moves freely
+        insert_request(&conn, "r-free", "s1", "queued", None).unwrap();
+        conn.execute(
+            "UPDATE task_requests SET status = 'started' WHERE id = 'r-free'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_requests SET status = 'replaced' WHERE id = 'r-free'",
+            [],
+        )
+        .unwrap();
+
+        // delete cleanup: removing the execution clears the reverse link
+        // (ON DELETE SET NULL) and the freed request may move again
+        conn.execute("DELETE FROM executions WHERE id = 'e-deq'", []).unwrap();
+        let execution_id: Option<String> = conn
+            .query_row(
+                "SELECT execution_id FROM task_requests WHERE id = 'r-deq'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(execution_id, None, "link cleared by the delete");
+        conn.execute(
+            "UPDATE task_requests SET status = 'replaced' WHERE id = 'r-deq'",
+            [],
+        )
+        .unwrap();
+    }
+
     // -- policy range CHECK constraints (doc/01 §6.2 / §6.3 / §11) ----------
 
     #[test]
