@@ -21,11 +21,11 @@ uuid = { version = "1", features = ["v4", "v7"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 tracing = "0.1"
+jsonschema = { version = "0.61", default-features = false }
+url = "2"
+regex = "1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
-
-[dev-dependencies]
-jsonschema = { version = "0.61", default-features = false }
