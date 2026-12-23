@@ -12,6 +12,10 @@
 //!   once after the caller's closure succeeds, so a state change, its
 //!   Activity projection and the revision commit in the same transaction
 //!   (doc/02 §13.1 关键约束: 每次写事务递增全局 read-model revision).
+//! - Reads go through [`Database::read_json`] — a restricted, read-only
+//!   entry point that hands out JSON rows instead of the connection, never
+//!   starts a write transaction and therefore never bumps the revision
+//!   (plan 0.6).
 //!
 //! The database stores log paths and summaries only — never log or
 //! artifact file contents.
@@ -70,6 +74,11 @@ impl From<std::io::Error> for DbError {
         DbError::Io(e)
     }
 }
+
+/// One row produced by [`Database::read_json`]: column name → JSON value.
+/// Rows are plain owned JSON — no [`Connection`], no statement handles and
+/// therefore no way to smuggle a write through a read.
+pub type ReadRow = serde_json::Map<String, serde_json::Value>;
 
 /// Application database handle: one SQLite connection behind a mutex.
 pub struct Database {
@@ -165,6 +174,45 @@ impl Database {
     pub fn current_revision(&self) -> Result<i64, DbError> {
         let conn = self.lock()?;
         read_revision(&conn)
+    }
+
+    /// Restricted **read-only** query entry point (plan 0.6; doc/02 §13.1
+    /// 为只读查询提供不递增 revision 的受限入口).
+    ///
+    /// It is the counterpart of [`Self::with_write_txn`] for reads: no
+    /// transaction is opened, no revision is bumped — before **and** after a
+    /// successful or a failed read the revision stays exactly where it was.
+    ///
+    /// The API never exposes the [`Connection`] and never accepts writable
+    /// SQL:
+    /// - exactly one statement — a `;` may only be the statement's terminator,
+    ///   so multi-statement batches are rejected;
+    /// - the statement must start with `SELECT` (or `WITH … SELECT`); write,
+    ///   schema and session keywords (`INSERT`, `UPDATE`, `DELETE`, `CREATE`,
+    ///   `DROP`, `ALTER`, `ATTACH`, `VACUUM`, `RETURNING`, …) are rejected
+    ///   anywhere in it, which is what keeps `UPDATE … RETURNING` from
+    ///   passing as a "read";
+    /// - `PRAGMA` is accepted only for the read-only allowlist
+    ///   (metadata such as `table_info` / `foreign_key_check`) and never with
+    ///   an assignment — `PRAGMA journal_mode = WAL` and friends are
+    ///   modifications and are refused;
+    /// - string literals, quoted identifiers and comments are masked before
+    ///   those checks, so `SELECT ';'` remains a read while `SELECT 1; DROP
+    ///   TABLE t` is rejected.
+    ///
+    /// Bind values through `params` instead of interpolating them into `sql`.
+    ///
+    /// A rejected or failing read leaves the connection untouched (no
+    /// transaction is ever open), so it can never break the next normal
+    /// write transaction.
+    pub fn read_json(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<ReadRow>, DbError> {
+        validate_read_only_sql(sql)?;
+        let conn = self.lock()?;
+        read_rows_json(&conn, sql, params)
     }
 
     /// Internal access to the underlying connection (in-module helpers
@@ -376,6 +424,231 @@ pub fn read_revision(conn: &Connection) -> Result<i64, DbError> {
         .optional()?
         .unwrap_or(0);
     Ok(revision)
+}
+
+// ---------------------------------------------------------------------------
+// Restricted read-only query API (plan 0.6).
+// ---------------------------------------------------------------------------
+
+/// Keywords that write to the database, change its schema or the session.
+/// Rejected anywhere in a [`Database::read_json`] statement — together with
+/// the "must start with SELECT / WITH" rule this is what refuses
+/// `UPDATE … RETURNING`, `WITH … DELETE`, DDL, `ATTACH`, `VACUUM`, and
+/// `load_extension` callables.
+const FORBIDDEN_READ_KEYWORDS: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "ATTACH",
+    "DETACH",
+    "VACUUM",
+    "REINDEX",
+    "ANALYZE",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "RETURNING",
+    "TRUNCATE",
+    "LOAD_EXTENSION",
+];
+
+/// `PRAGMA`s that only report metadata: they can neither change the
+/// database file nor the connection's behaviour. Any other pragma —
+/// `journal_mode`, `foreign_keys`, `user_version`, `writable_schema`,
+/// `optimize`, … — is a modification and is rejected, as is any pragma
+/// written in assignment form (`PRAGMA x = y`).
+const READ_ONLY_PRAGMAS: &[&str] = &[
+    "TABLE_INFO",
+    "TABLE_LIST",
+    "INDEX_LIST",
+    "INDEX_INFO",
+    "FOREIGN_KEY_CHECK",
+    "DATABASE_LIST",
+    "COMPILE_OPTIONS",
+    "PRAGMA_LIST",
+    "FUNCTION_LIST",
+    "MODULE_LIST",
+    "COLLATION_LIST",
+    "FREELIST_COUNT",
+    "PAGE_COUNT",
+    "PAGE_SIZE",
+];
+
+/// Replace string literals, quoted identifiers and comments with spaces so
+/// keyword checks never look *inside* data: `SELECT ';'` is a read,
+/// `SELECT 1; DROP TABLE t` is not, and a quoted `"delete"` column name is
+/// just an identifier. The **original** SQL is what eventually executes —
+/// masking is validation-only.
+fn mask_sql_literals_and_comments(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            // 'single-quoted' literal — '' escapes a quote
+            '\'' => {
+                out.push(' ');
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                            out.push_str("  ");
+                            i += 2;
+                            continue;
+                        }
+                        out.push(' ');
+                        i += 1;
+                        break;
+                    }
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            // "double-quoted" identifier or literal — "" escapes a quote
+            '"' | '`' => {
+                let quote = c;
+                out.push(' ');
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == quote {
+                        if i + 1 < chars.len() && chars[i + 1] == quote {
+                            out.push_str("  ");
+                            i += 2;
+                            continue;
+                        }
+                        out.push(' ');
+                        i += 1;
+                        break;
+                    }
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            // -- line comment
+            '-' if i + 1 < chars.len() && chars[i + 1] == '-' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            // /* block comment */
+            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                out.push_str("  ");
+                i += 2;
+                while i < chars.len() {
+                    if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                        out.push_str("  ");
+                        i += 2;
+                        break;
+                    }
+                    out.push(if chars[i] == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Enforce the read-only contract of [`Database::read_json`] *before* the
+/// statement is prepared. Validation is purely static, so a rejected query
+/// never touches the connection at all.
+fn validate_read_only_sql(sql: &str) -> Result<(), DbError> {
+    let masked = mask_sql_literals_and_comments(sql);
+    let trimmed = masked.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::Msg("read-only query must not be empty".into()));
+    }
+    // Exactly one statement: ';' may only terminate the whole statement.
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed);
+    if body.contains(';') {
+        return Err(DbError::Msg(
+            "read-only query must be a single statement (extra ';' found)".into(),
+        ));
+    }
+    let tokens: Vec<String> = body
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_uppercase())
+        .collect();
+    match tokens.first().map(String::as_str).unwrap_or_default() {
+        "SELECT" | "WITH" => {
+            for token in &tokens {
+                if FORBIDDEN_READ_KEYWORDS.contains(&token.as_str()) {
+                    return Err(DbError::Msg(format!(
+                        "read-only query must not contain {token}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        "PRAGMA" => {
+            let name = tokens.get(1).map(String::as_str).unwrap_or_default();
+            if name.is_empty() {
+                return Err(DbError::Msg("PRAGMA without a name".into()));
+            }
+            if !READ_ONLY_PRAGMAS.contains(&name) {
+                return Err(DbError::Msg(format!(
+                    "PRAGMA {name} is not on the read-only list; modifications are rejected"
+                )));
+            }
+            if body.contains('=') {
+                return Err(DbError::Msg(format!(
+                    "PRAGMA {name} assignment is rejected; queries must stay read-only"
+                )));
+            }
+            Ok(())
+        }
+        other => Err(DbError::Msg(format!(
+            "read-only query must start with SELECT or WITH, got {other:?}"
+        ))),
+    }
+}
+
+/// Execute an already-validated read statement and map every row to
+/// [`ReadRow`] JSON values. No transaction is opened: a failing prepare or
+/// step leaves the shared connection exactly as it was, so a broken read can
+/// never poison the next [`Database::with_write_txn`] call.
+fn read_rows_json(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<ReadRow>, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    let mut rows = stmt.query(params)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut obj = ReadRow::new();
+        for (idx, name) in columns.iter().enumerate() {
+            let value = match row.get_ref(idx)? {
+                rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                rusqlite::types::ValueRef::Integer(v) => serde_json::Value::from(v),
+                rusqlite::types::ValueRef::Real(v) => serde_json::Number::from_f64(v)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null),
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+                }
+                rusqlite::types::ValueRef::Blob(bytes) => serde_json::Value::Array(
+                    bytes.iter().map(|b| serde_json::Value::from(*b)).collect(),
+                ),
+            };
+            obj.insert(name.clone(), value);
+        }
+        out.push(obj);
+    }
+    Ok(out)
 }
 
 /// RFC 3339 UTC timestamp with milliseconds, e.g.
@@ -1312,17 +1585,26 @@ mod tests {
         let db = db();
         let res: Result<(), DbError> = db.with_write_txn(|tx| {
             tx.execute(
-                "INSERT INTO settings (key, value_json) VALUES ('theme', ?1)",
-                ["\"dark\""],
+                "INSERT INTO settings (key, value_json) VALUES ('logRetentionDays', ?1)",
+                ["30"],
             )?;
             Err(DbError::Msg("boom".into()))
         });
         assert!(res.is_err());
         let conn = db.lock().unwrap();
         let settings: i64 = conn
-            .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key = 'logRetentionDays'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(settings, 0, "settings insert must be rolled back");
+        // the migration-seeded first-start defaults are untouched by the rollback
+        let seeded: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seeded, 4, "seeded defaults must survive the rolled-back write");
         drop(conn);
         assert_eq!(
             db.current_revision().unwrap(),
@@ -2417,7 +2699,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO settings (key, value_json) VALUES ('theme', '\"system\"')",
+            "INSERT OR IGNORE INTO settings (key, value_json) VALUES ('theme', '\"system\"')",
             [],
         )
         .unwrap();
@@ -2438,3 +2720,10 @@ mod tests {
         );
     }
 }
+
+// Plan 0.6 suite (settings defaults, policy columns, restricted read-only
+// query API) — split into its own file under `db/`; still part of
+// `infrastructure::db` so the same cargo test filter covers both.
+#[cfg(test)]
+#[path = "db/settings_tests.rs"]
+mod settings_tests;

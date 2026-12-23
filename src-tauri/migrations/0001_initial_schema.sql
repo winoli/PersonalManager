@@ -84,7 +84,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_registered_scripts_manifest_id_active
 -- maxRetries 0..10 (default 0 = retries off),
 -- retryIntervalSeconds 1..86400,
 -- stopGraceSeconds 1..300 (default 10, doc/01 §11),
--- overlapPolicy skip|queue_one|parallel (default skip, doc/01 §6.2).
+-- overlapPolicy skip|queue_one|parallel (default skip, doc/01 §6.2),
+-- maxParallelExecutions 1..16 (default 4, doc/01 §6.2 — the cap applied when
+-- the overlap policy is `parallel`; reaching it skips the new trigger as
+-- 并发受限 and records the history).
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS task_definitions (
     id                      TEXT PRIMARY KEY,
@@ -101,6 +104,9 @@ CREATE TABLE IF NOT EXISTS task_definitions (
         CHECK (stop_grace_seconds BETWEEN 1 AND 300),
     overlap_policy          TEXT NOT NULL DEFAULT 'skip'
         CHECK (overlap_policy IN ('skip', 'queue_one', 'parallel')),
+    max_parallel_executions INTEGER NOT NULL DEFAULT 4
+        CHECK (typeof(max_parallel_executions) = 'integer'
+               AND max_parallel_executions BETWEEN 1 AND 16),
     created_at              TEXT NOT NULL,
     updated_at              TEXT NOT NULL
 );
@@ -217,6 +223,10 @@ CREATE INDEX IF NOT EXISTS ix_request_dedup_expires
 -- restartBackoffSeconds[] as JSON (default [5,15,30]),
 -- stableResetSeconds 60..86400 (default 300), stopGraceSeconds 1..300
 -- (default 10) — defaults per doc/01 §11.
+-- autoRestartEnabled is the independent on/off switch for the optional
+-- auto-restart (doc/01 §6.3 支持可选自动重启，默认关闭): it defaults to 0 and
+-- is deliberately NOT coupled to max_restarts — the switch and the budget
+-- are two separate policy fields.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS service_definitions (
     id                           TEXT PRIMARY KEY,
@@ -227,6 +237,8 @@ CREATE TABLE IF NOT EXISTS service_definitions (
         CHECK (ready_timeout_seconds BETWEEN 1 AND 3600),
     max_restarts                 INTEGER NOT NULL DEFAULT 3
         CHECK (max_restarts BETWEEN 0 AND 10),
+    auto_restart_enabled         INTEGER NOT NULL DEFAULT 0
+        CHECK (auto_restart_enabled IN (0, 1)),
     restart_backoff_seconds_json TEXT NOT NULL DEFAULT '[5,15,30]'
         CHECK (json_valid(restart_backoff_seconds_json)),
     stable_reset_seconds         INTEGER NOT NULL DEFAULT 300
@@ -469,10 +481,38 @@ CREATE INDEX IF NOT EXISTS ix_activities_entity
     ON activities (entity_type, entity_id);
 
 -- ---------------------------------------------------------------------------
--- Application settings (doc/01 §6.10): key → JSON value; export treats this
--- table separately from registrations (doc/01 §6.9).
+-- Application settings (doc/01 §6.10, doc/02 §13.1): key → JSON value;
+-- export treats this table separately from registrations (doc/01 §6.9).
+--
+-- The appearance keys are constrained to their doc/02 §13.1 legal value
+-- sets, every other key keeps the generic JSON KV behaviour. Legacy
+-- prototype values (theme `tokyo-night`) are converted during config
+-- import only (plan 4.1 owns that conversion) — the storage layer never
+-- receives them raw.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
+        CHECK (json_valid(value_json)),
+    -- theme: system | built-in pair | plugin:<manifestId>:<themeId>
+    CHECK (key <> 'theme'
+           OR value_json IN ('"system"', '"notion-linear"', '"cyberpunk-2077"')
+           OR value_json GLOB '"plugin:*"'),
+    -- preferred light/dark theme: built-in pair or plugin theme — a
+    -- concrete theme, never `system` (doc/04 §3/§15.1 下拉项)
+    CHECK ((key <> 'preferred_light_theme' AND key <> 'preferred_dark_theme')
+           OR value_json IN ('"notion-linear"', '"cyberpunk-2077"')
+           OR value_json GLOB '"plugin:*"'),
+    -- density: comfortable | compact (doc/04 §15.1: :root[data-density])
+    CHECK (key <> 'density'
+           OR value_json IN ('"comfortable"', '"compact"'))
 );
+
+-- First-start defaults (doc/02 §13.1 首启缺省, doc/04 §3): a fresh database
+-- resolves theme / preferred themes / density with no application-side
+-- fallback, and re-running the migration never overwrites stored choices.
+INSERT OR IGNORE INTO settings (key, value_json) VALUES
+    ('theme',                 '"system"'),
+    ('preferred_light_theme', '"notion-linear"'),
+    ('preferred_dark_theme',  '"cyberpunk-2077"'),
+    ('density',               '"comfortable"');
