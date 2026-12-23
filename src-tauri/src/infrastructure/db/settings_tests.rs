@@ -598,3 +598,89 @@ fn settings_and_revision_survive_reopen() {
     drop(db); // close before cleaning the temp dir
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// -- review regression: `WITH … REPLACE` slipped past the keyword filter ----
+
+/// SQLite really accepts `WITH <cte> REPLACE INTO …` (verified: it writes),
+/// and `REPLACE` used to be missing from the keyword list because
+/// `replace()` is a legitimate read function. The read entry point must
+/// refuse it *and* leave data, revision and the next write untouched.
+#[test]
+fn with_cte_replace_is_rejected_and_data_revision_and_next_write_stay_intact() {
+    let db = db();
+
+    // 1. the read is refused
+    let err = db.read_json(
+        "WITH pad AS (SELECT 1)
+         REPLACE INTO settings (key, value_json) VALUES ('evil', '\"system\"')",
+        &[],
+    );
+    assert!(err.is_err(), "WITH … REPLACE must be rejected by read_json");
+
+    // 2. no data changed (checked on the raw connection, not through the API)
+    let (count, evil, theme): (i64, i64, String) = {
+        let conn = db.lock().unwrap();
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM settings),
+                    (SELECT COUNT(*) FROM settings WHERE key = 'evil'),
+                    (SELECT value_json FROM settings WHERE key = 'theme')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(count, 4, "settings rows must be unchanged by the rejected read");
+    assert_eq!(evil, 0, "no row may be written through the read API");
+    assert_eq!(theme, r#""system""#, "existing settings must be unchanged");
+
+    // 3. the revision is untouched
+    assert_eq!(
+        db.current_revision().unwrap(),
+        0,
+        "a rejected read must not bump the revision"
+    );
+
+    // 4. a normal write transaction still works afterwards and bumps once
+    db.with_write_txn(|tx| {
+        tx.execute(
+            "INSERT INTO activities (entity_type, entity_id, kind, message, created_at)
+             VALUES ('task', 't1', 'started', 'ok', ?1)",
+            [TS],
+        )?;
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("a legitimate write must still work after a rejected read: {e}"));
+    assert_eq!(db.current_revision().unwrap(), 1);
+}
+
+/// The read surface keeps what it is supposed to keep: parameterised
+/// values, an ordinary CTE and the `replace()` read function.
+#[test]
+fn read_api_keeps_parameterised_queries_plain_ctes_and_replace_function() {
+    let db = db();
+    let rows = db
+        .read_json(
+            "WITH preferred AS (
+                 SELECT key, value_json FROM settings WHERE value_json = ?1
+             )
+             SELECT key, replace(value_json, 'lin', 'LIN') AS rewritten
+             FROM preferred",
+            &[&r#""notion-linear""#],
+        )
+        .expect("parameterised CTE with replace() must stay allowed");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get("key").and_then(|v| v.as_str()),
+        Some("preferred_light_theme")
+    );
+    assert_eq!(
+        rows[0].get("rewritten").and_then(|v| v.as_str()),
+        Some(r#""notion-LINear""#),
+        "the replace() read function must keep working"
+    );
+    assert_eq!(
+        db.current_revision().unwrap(),
+        0,
+        "these reads must not bump the revision either"
+    );
+}

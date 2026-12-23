@@ -21,9 +21,10 @@
 //! artifact file contents.
 #![allow(dead_code)]
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Busy timeout applied to every connection, in milliseconds.
 pub const BUSY_TIMEOUT_MS: i64 = 5_000;
@@ -183,36 +184,49 @@ impl Database {
     /// transaction is opened, no revision is bumped — before **and** after a
     /// successful or a failed read the revision stays exactly where it was.
     ///
-    /// The API never exposes the [`Connection`] and never accepts writable
-    /// SQL:
-    /// - exactly one statement — a `;` may only be the statement's terminator,
-    ///   so multi-statement batches are rejected;
-    /// - the statement must start with `SELECT` (or `WITH … SELECT`); write,
-    ///   schema and session keywords (`INSERT`, `UPDATE`, `DELETE`, `CREATE`,
-    ///   `DROP`, `ALTER`, `ATTACH`, `VACUUM`, `RETURNING`, …) are rejected
-    ///   anywhere in it, which is what keeps `UPDATE … RETURNING` from
-    ///   passing as a "read";
-    /// - `PRAGMA` is accepted only for the read-only allowlist
-    ///   (metadata such as `table_info` / `foreign_key_check`) and never with
-    ///   an assignment — `PRAGMA journal_mode = WAL` and friends are
-    ///   modifications and are refused;
-    /// - string literals, quoted identifiers and comments are masked before
-    ///   those checks, so `SELECT ';'` remains a read while `SELECT 1; DROP
-    ///   TABLE t` is rejected.
+    /// The API never exposes the [`Connection`] and refuses anything that is
+    /// not a single query. Three independent gates enforce that, in order:
+    ///
+    /// 1. **Static shape check** ([`validate_read_only_sql`]): the statement
+    ///    must be non-empty, contain at most one terminating `;` (no
+    ///    multi-statement batch) and start with `SELECT` / `WITH` (or be one
+    ///    of the allow-listed metadata `PRAGMA`s, never in assignment form).
+    ///    String literals, quoted identifiers and comments are masked first,
+    ///    so `SELECT ';'` stays a read while `SELECT 1; DROP TABLE t` does not.
+    /// 2. **SQLite authorizer** ([`QueryOnlyScope`]), installed *before*
+    ///    `prepare` so preparing itself has no side effect: only query
+    ///    actions (`SELECT` / `READ` / `FUNCTION` / allow-listed `PRAGMA`)
+    ///    are authorized, every write, DDL, transaction, attach or
+    ///    state-changing pragma is denied by SQLite itself — this is what
+    ///    catches `WITH … REPLACE INTO …`, which no keyword list spots
+    ///    because `replace()` is a read function. The authorizer is removed
+    ///    again on every exit path (success and failure alike).
+    /// 3. **`Statement::readonly()`** — SQLite's own verdict is re-checked
+    ///    immediately before the statement is executed.
     ///
     /// Bind values through `params` instead of interpolating them into `sql`.
+    /// Ordinary CTEs, bound parameters and read functions such as
+    /// `replace()` keep working.
     ///
     /// A rejected or failing read leaves the connection untouched (no
-    /// transaction is ever open), so it can never break the next normal
-    /// write transaction.
+    /// transaction is ever open, the authorizer is gone), so it can never
+    /// break the next normal write transaction.
     pub fn read_json(
         &self,
         sql: &str,
         params: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<ReadRow>, DbError> {
         validate_read_only_sql(sql)?;
-        let conn = self.lock()?;
-        read_rows_json(&conn, sql, params)
+        let mut conn = self.lock()?;
+        let (result, denials) = {
+            // scope drops at the end of this block — on success and on error
+            // — so the authorizer can never survive the read
+            let scope = QueryOnlyScope::install(&mut conn)?;
+            let rows = read_rows_json(scope.connection(), sql, params);
+            let log = Arc::clone(&scope.denials);
+            (rows, log)
+        };
+        result.map_err(|err| annotate_denial(err, &denials))
     }
 
     /// Internal access to the underlying connection (in-module helpers
@@ -430,32 +444,13 @@ pub fn read_revision(conn: &Connection) -> Result<i64, DbError> {
 // Restricted read-only query API (plan 0.6).
 // ---------------------------------------------------------------------------
 
-/// Keywords that write to the database, change its schema or the session.
-/// Rejected anywhere in a [`Database::read_json`] statement — together with
-/// the "must start with SELECT / WITH" rule this is what refuses
-/// `UPDATE … RETURNING`, `WITH … DELETE`, DDL, `ATTACH`, `VACUUM`, and
-/// `load_extension` callables.
-const FORBIDDEN_READ_KEYWORDS: &[&str] = &[
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "CREATE",
-    "DROP",
-    "ALTER",
-    "ATTACH",
-    "DETACH",
-    "VACUUM",
-    "REINDEX",
-    "ANALYZE",
-    "BEGIN",
-    "COMMIT",
-    "ROLLBACK",
-    "SAVEPOINT",
-    "RELEASE",
-    "RETURNING",
-    "TRUNCATE",
-    "LOAD_EXTENSION",
-];
+/// SQL functions the query-only authorizer refuses even though they are
+/// reached from a `SELECT`: they have side effects outside the database
+/// (dynamic extension loading, file writes) or expose legacy pointer
+/// interfaces. Everything else stays available — `replace()`, `json_*()`,
+/// aggregates, … — because [`Database::read_json`] authorizes SQLite
+/// *actions*, not keywords.
+const DENIED_FUNCTIONS: &[&str] = &["load_extension", "writefile", "fts3_tokenizer"];
 
 /// `PRAGMA`s that only report metadata: they can neither change the
 /// database file nor the connection's behaviour. Any other pragma —
@@ -478,6 +473,124 @@ const READ_ONLY_PRAGMAS: &[&str] = &[
     "PAGE_COUNT",
     "PAGE_SIZE",
 ];
+
+/// Shared log of the first action the query-only authorizer refused. SQLite
+/// itself only reports a bare "not authorized", so the scope remembers what
+/// was actually denied and [`annotate_denial`] turns it into a precise
+/// [`DbError::Msg`].
+type DenialLog = Arc<Mutex<Option<String>>>;
+
+/// Decide what the query-only authorizer may do: only actions that read
+/// data (or report metadata) are allowed — **every** write, DDL, transaction,
+/// savepoint, attach/detach, reindex/analyze and non-allow-listed pragma is
+/// denied by SQLite itself, before the statement exists as bytecode. This is
+/// what refuses `WITH … REPLACE INTO …` regardless of how the statement's
+/// keywords are spelled.
+fn query_only_action(action: &AuthAction<'_>) -> Authorization {
+    match action {
+        AuthAction::Read { .. } | AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Function { function_name } if !DENIED_FUNCTIONS.contains(function_name) => {
+            Authorization::Allow
+        }
+        AuthAction::Pragma { pragma_name, .. }
+            if READ_ONLY_PRAGMAS.contains(&pragma_name.to_ascii_uppercase().as_str()) =>
+        {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
+}
+
+/// Human-readable name of a refused action, for the error message.
+fn describe_action(action: &AuthAction<'_>) -> String {
+    match action {
+        AuthAction::Insert { table_name } => format!("INSERT INTO {table_name}"),
+        AuthAction::Update { table_name, .. } => format!("UPDATE {table_name}"),
+        AuthAction::Delete { table_name } => format!("DELETE FROM {table_name}"),
+        AuthAction::CreateTable { table_name } => format!("CREATE TABLE {table_name}"),
+        AuthAction::DropTable { table_name } => format!("DROP TABLE {table_name}"),
+        AuthAction::AlterTable { table_name, .. } => format!("ALTER TABLE {table_name}"),
+        AuthAction::Attach { filename } => format!("ATTACH {filename}"),
+        AuthAction::Detach { database_name } => format!("DETACH {database_name}"),
+        AuthAction::Pragma { pragma_name, .. } => format!("PRAGMA {pragma_name}"),
+        AuthAction::Function { function_name } => format!("function {function_name}()"),
+        AuthAction::Transaction { operation } => format!("TRANSACTION {operation:?}"),
+        AuthAction::Savepoint {
+            operation,
+            savepoint_name,
+        } => format!("SAVEPOINT {savepoint_name} ({operation:?})"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Replaces a prepare/query error with a precise message when — and only
+/// when — the authorizer actually refused an action. Otherwise the original
+/// error (e.g. "no such table") is passed through untouched, so ordinary
+/// SQL failures keep their `DbError::Sqlite` shape.
+fn annotate_denial(err: DbError, denials: &DenialLog) -> DbError {
+    let reason = denials
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    match reason {
+        Some(reason) => DbError::Msg(format!(
+            "read-only query refused by the SQLite authorizer: {reason}"
+        )),
+        None => err,
+    }
+}
+
+/// Installs the query-only [`authorizer`](Connection::authorizer) on the
+/// shared connection for exactly one [`Database::read_json`] call.
+///
+/// - It is installed **before** `prepare`, so preparing a write statement
+///   has no side effect either (SQLite consults the authorizer during
+///   preparation, and denies it before any bytecode exists).
+/// - [`Drop`] removes it unconditionally — on success, on a rejected
+///   statement and on a SQLite error alike — so a failed read can never
+///   leave the connection restricted and break a later write.
+/// - Installation is all-or-nothing: if SQLite refuses the hook, a
+///   best-effort removal runs before the error propagates.
+struct QueryOnlyScope<'c> {
+    conn: &'c mut Connection,
+    denials: DenialLog,
+}
+
+impl<'c> QueryOnlyScope<'c> {
+    fn install(conn: &'c mut Connection) -> Result<Self, DbError> {
+        let denials = DenialLog::default();
+        let log = Arc::clone(&denials);
+        let installed = conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            let decision = query_only_action(&ctx.action);
+            if decision == Authorization::Deny {
+                let mut slot = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slot.is_none() {
+                    *slot = Some(describe_action(&ctx.action));
+                }
+            }
+            decision
+        }));
+        if let Err(e) = installed {
+            // never leave a half-installed authorizer behind
+            let _ = conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            return Err(DbError::Sqlite(e));
+        }
+        Ok(Self { conn, denials })
+    }
+
+    fn connection(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for QueryOnlyScope<'_> {
+    fn drop(&mut self) {
+        // A read must never leave the connection restricted; removal errors
+        // are swallowed because the authorizer has no further job once the
+        // statement is prepared and the read result matters more.
+        let _ = self.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
 
 /// Replace string literals, quoted identifiers and comments with spaces so
 /// keyword checks never look *inside* data: `SELECT ';'` is a read,
@@ -560,9 +673,19 @@ fn mask_sql_literals_and_comments(sql: &str) -> String {
     out
 }
 
-/// Enforce the read-only contract of [`Database::read_json`] *before* the
-/// statement is prepared. Validation is purely static, so a rejected query
-/// never touches the connection at all.
+/// Static *shape* checks for [`Database::read_json`], run before the
+/// connection is touched at all: non-empty, exactly one statement, and a
+/// statement kind that can only read (`SELECT` / `WITH`, or an allow-listed
+/// metadata `PRAGMA` without an assignment).
+///
+/// This deliberately does **not** scan the statement body for "write
+/// keywords": keyword lists cannot distinguish the `REPLACE` statement from
+/// the `replace()` function, which is exactly how `WITH … REPLACE INTO …`
+/// used to slip through. Anything past the first keyword is judged by
+/// SQLite's own authorizer ([`QueryOnlyScope`]) and
+/// [`Statement::readonly()`](rusqlite::Statement::readonly) instead.
+///
+/// [`Statement::readonly()`]: rusqlite::Statement::readonly
 fn validate_read_only_sql(sql: &str) -> Result<(), DbError> {
     let masked = mask_sql_literals_and_comments(sql);
     let trimmed = masked.trim();
@@ -582,16 +705,7 @@ fn validate_read_only_sql(sql: &str) -> Result<(), DbError> {
         .map(|t| t.to_ascii_uppercase())
         .collect();
     match tokens.first().map(String::as_str).unwrap_or_default() {
-        "SELECT" | "WITH" => {
-            for token in &tokens {
-                if FORBIDDEN_READ_KEYWORDS.contains(&token.as_str()) {
-                    return Err(DbError::Msg(format!(
-                        "read-only query must not contain {token}"
-                    )));
-                }
-            }
-            Ok(())
-        }
+        "SELECT" | "WITH" => Ok(()),
         "PRAGMA" => {
             let name = tokens.get(1).map(String::as_str).unwrap_or_default();
             if name.is_empty() {
@@ -625,6 +739,15 @@ fn read_rows_json(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<ReadRow>, DbError> {
     let mut stmt = conn.prepare(sql)?;
+    // Third gate: SQLite's own read-only verdict on the *prepared* statement
+    // (`sqlite3_stmt_readonly`), re-checked immediately before execution.
+    // The authorizer already refused every write action during `prepare`;
+    // this catches anything that would still touch the database file.
+    if !stmt.readonly() {
+        return Err(DbError::Msg(
+            "read-only query refused: the prepared statement would modify the database".into(),
+        ));
+    }
     let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let mut rows = stmt.query(params)?;
     let mut out = Vec::new();
