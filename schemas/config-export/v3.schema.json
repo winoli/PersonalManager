@@ -1,0 +1,488 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Personal Manager config export v3",
+  "description": "Configuration export file formatVersion 3 (doc/01 §6.9, doc/02 §16, doc/04 theme/import rules). Exports domain configuration only: global settings (policies, appearance theme/density, quiet hours, redacted notification channel/provider/external-caller skeletons, model routes, local loopback gateway config) and registrations (task/service/plugin metadata, ordering, policies, non-sensitive scheduledInputs, path allowlists, plugin slots/permissions/targets, ScriptAiPolicy and principal-normalized CapabilityGrants). Credentials are never exported: stripped objects must set credentialsRedacted: true and plaintext secrets, DPAPI ciphertext or token_hash are rejected. devUiUrl, plugin KV, history, logs, gateway ledger and artifacts are not part of this schema. Unknown future fields are ignored, except inside settings where unknown keys remain simple scalars. Import must still route formatVersion 1/2 through their legacy schemas and perform semantic validation (manifest re-validation, path existence/relocation, reference pruning, forced disable of redacted credential objects).",
+  "type": "object",
+  "required": ["formatVersion", "exportedAt", "settings", "registrations"],
+  "allOf": [
+    { "$ref": "#/$defs/credentialFree" }
+  ],
+  "properties": {
+    "formatVersion": {
+      "const": 3,
+      "description": "Export format structure version. Format 3 is the v1.2 export; legacy format 1 and 2 files remain readable through their own versioned schemas."
+    },
+    "exportedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "settings": {
+      "$ref": "#/$defs/settings"
+    },
+    "registrations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/registration" }
+    },
+    "logs": false,
+    "history": false,
+    "gatewayAuditLedger": false,
+    "artifacts": false,
+    "devUiUrl": false
+  },
+  "$defs": {
+    "credentialFree": {
+      "description": "Forbids plaintext credentials, DPAPI ciphertext and external-token hashes anywhere in a redacted object.",
+      "not": {
+        "anyOf": [
+          { "required": ["token"] },
+          { "required": ["secret"] },
+          { "required": ["token_hash"] },
+          { "required": ["tokenHash"] },
+          { "required": ["apiKey"] },
+          { "required": ["api_key"] },
+          { "required": ["password"] },
+          { "required": ["dpapiCiphertext"] },
+          { "required": ["encryptedSecret"] },
+          { "required": ["credential"] },
+          { "required": ["credentials"] }
+        ]
+      }
+    },
+    "manifestId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "slotId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+    },
+    "localAbsolutePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32767,
+      "pattern": "^[A-Za-z]:[\\\\/]",
+      "description": "Local drive absolute path; UNC/device paths are rejected."
+    },
+    "permission": {
+      "type": "string",
+      "enum": [
+        "actions",
+        "storage",
+        "notify",
+        "media.read",
+        "ai.gateway",
+        "capabilities",
+        "host.open"
+      ]
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "manifestIds": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/manifestId" }
+        },
+        "kinds": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "enum": ["task", "service"] }
+        }
+      },
+      "anyOf": [
+        { "required": ["manifestIds"] },
+        { "required": ["kinds"] }
+      ]
+    },
+    "settings": {
+      "type": "object",
+      "properties": {
+        "theme": {
+          "type": "string",
+          "pattern": "^(?:system|notion-linear|cyberpunk-2077|plugin:[a-z0-9][a-z0-9._-]{2,127}:[a-z0-9_-]{1,64})$",
+          "description": "system (default), built-in Notion/Linear light or Cyberpunk 2077 dark, or an enabled plugin theme id plugin:<manifestId>:<themeId>. Legacy prototype values such as tokyo-night are migrated before export."
+        },
+        "preferredLightTheme": {
+          "type": "string",
+          "pattern": "^(?:notion-linear|cyberpunk-2077|plugin:[a-z0-9][a-z0-9._-]{2,127}:[a-z0-9_-]{1,64})$",
+          "description": "Preferred theme while theme is system and OS is light; default notion-linear."
+        },
+        "preferredDarkTheme": {
+          "type": "string",
+          "pattern": "^(?:notion-linear|cyberpunk-2077|plugin:[a-z0-9][a-z0-9._-]{2,127}:[a-z0-9_-]{1,64})$",
+          "description": "Preferred theme while theme is system and OS is dark; default cyberpunk-2077."
+        },
+        "density": {
+          "type": "string",
+          "enum": ["comfortable", "compact"]
+        },
+        "logRetentionDays": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "logTotalCapacityBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "defaultStopGraceSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "defaultTaskTimeoutSeconds": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 604800,
+          "description": "null means no timeout."
+        },
+        "defaultTaskMaxRetries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "defaultTaskRetryIntervalSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        },
+        "defaultServiceReadyTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "defaultServiceMaxRestarts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "windowsNotifications": {
+          "type": "boolean"
+        },
+        "quietHours": {
+          "type": "object",
+          "required": ["start", "end"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "start": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+            "end": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+            "allowError": { "type": "boolean" }
+          }
+        },
+        "gateway": {
+          "type": "object",
+          "required": ["port", "autoStart"],
+          "properties": {
+            "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+            "autoStart": { "type": "boolean" },
+            "listenHost": {
+              "const": "127.0.0.1",
+              "description": "Gateway listening address is always locked to loopback."
+            }
+          }
+        },
+        "notificationChannels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/notificationChannel" }
+        },
+        "notificationRoutes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/notificationRoute" }
+        },
+        "aiProviders": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/aiProvider" }
+        },
+        "modelRoutes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/modelRoute" }
+        },
+        "externalCallers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/externalCaller" }
+        }
+      },
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null"]
+      },
+      "description": "Known settings keys are strongly typed (including nested redacted skeletons); unknown future settings keys remain simple scalars only."
+    },
+    "notificationChannel": {
+      "type": "object",
+      "required": ["name", "type", "enabled", "credentialsRedacted"],
+      "allOf": [
+        { "$ref": "#/$defs/credentialFree" }
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "type": {
+          "enum": ["windows_native", "webhook", "onebot_v11", "bark", "feishu_bot", "dingtalk_bot"]
+        },
+        "enabled": { "type": "boolean" },
+        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 300 },
+        "rateLimitPerMinute": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "followQuietHours": { "type": "boolean" },
+        "params": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "number", "boolean", "null"] },
+          "allOf": [{ "$ref": "#/$defs/credentialFree" }],
+          "description": "Non-sensitive channel parameters only; credentials are stripped and the channel is disabled on import."
+        },
+        "credentialsRedacted": { "const": true }
+      }
+    },
+    "notificationRoute": {
+      "type": "object",
+      "required": ["name", "channelNames"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "enabled": { "type": "boolean" },
+        "minLevel": { "enum": ["info", "warning", "error"] },
+        "eventTypes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 100 }
+        },
+        "channelNames": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1, "maxLength": 100 }
+        }
+      }
+    },
+    "aiProvider": {
+      "type": "object",
+      "required": ["name", "baseUrl", "credentialsRedacted"],
+      "allOf": [
+        { "$ref": "#/$defs/credentialFree" }
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "baseUrl": { "type": "string", "minLength": 1, "maxLength": 2048, "format": "uri" },
+        "enabled": { "type": "boolean" },
+        "models": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+        },
+        "credentialsRedacted": { "const": true }
+      },
+      "description": "Upstream AI provider skeleton without API keys; forced disabled after import pending credential re-entry."
+    },
+    "modelRoute": {
+      "type": "object",
+      "required": ["alias", "targets"],
+      "properties": {
+        "alias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9._-]{0,63}$"
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["providerName", "model"],
+            "properties": {
+              "providerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "model": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "priority": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "externalCaller": {
+      "type": "object",
+      "required": ["name", "credentialsRedacted"],
+      "allOf": [
+        { "$ref": "#/$defs/credentialFree" }
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "enabled": { "type": "boolean" },
+        "controlRpmLimit": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "tokenPrefix": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "credentialsRedacted": { "const": true }
+      },
+      "description": "External caller skeleton without Bearer token hash; forced disabled and pending credential re-issuance after import."
+    },
+    "aiPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "defaultModel": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "allowedModels": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+        },
+        "maxConcurrentStreams": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "rpmLimit": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "dailyRequestLimit": { "type": "integer", "minimum": 0 },
+        "dailyTokenLimit": { "type": "integer", "minimum": 0 },
+        "maxTokensPerRequest": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+      },
+      "description": "Script/plugin-level ScriptAiPolicy quota and model whitelist."
+    },
+    "schedule": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "enum": ["daily", "weekly", "interval", "cron"]
+        },
+        "timeZone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "dayOfWeek": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "anchorAt": { "type": "string", "format": "date-time" },
+        "intervalSeconds": { "type": "integer", "minimum": 60 },
+        "expression": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "taskPolicy": {
+      "type": "object",
+      "properties": {
+        "timeoutSeconds": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 604800
+        },
+        "maxRetries": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "retryIntervalSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "stopGraceSeconds": { "type": "integer", "minimum": 1, "maximum": 300 },
+        "overlapPolicy": { "enum": ["skip", "queue_one", "parallel"] },
+        "maxParallelExecutions": { "type": "integer", "minimum": 1, "maximum": 16 }
+      }
+    },
+    "servicePolicy": {
+      "type": "object",
+      "properties": {
+        "autoStart": { "type": "boolean" },
+        "readyTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
+        "maxRestarts": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "restartBackoffSeconds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": { "type": "integer", "minimum": 1, "maximum": 3600 }
+        },
+        "stableResetSeconds": { "type": "integer", "minimum": 60, "maximum": 86400 },
+        "stopGraceSeconds": { "type": "integer", "minimum": 1, "maximum": 300 },
+        "autoRestart": { "type": "boolean" }
+      }
+    },
+    "grant": {
+      "type": "object",
+      "required": ["principalType", "grants"],
+      "properties": {
+        "principalType": { "enum": ["external_caller", "plugin"] },
+        "principalManifestId": { "$ref": "#/$defs/manifestId" },
+        "externalCallerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "grants": {
+          "type": "object",
+          "required": ["read", "trigger", "stop"],
+          "properties": {
+            "read": { "type": "boolean" },
+            "trigger": { "type": "boolean" },
+            "stop": { "type": "boolean" }
+          }
+        },
+        "principalId": false
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "principalType": { "const": "plugin" } },
+            "required": ["principalType"]
+          },
+          "then": {
+            "required": ["principalManifestId"],
+            "properties": { "externalCallerName": false }
+          },
+          "else": {
+            "required": ["externalCallerName"],
+            "properties": { "principalManifestId": false }
+          }
+        }
+      ],
+      "description": "CapabilityGrant snapshot: external callers use externalCallerName; plugin principals serialize as principalManifestId even when a plugin with forked/shared code exists, never internal UUIDs."
+    },
+    "registration": {
+      "type": "object",
+      "required": ["manifestId", "directory", "displayName", "kind"],
+      "properties": {
+        "manifestId": { "$ref": "#/$defs/manifestId" },
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute local package directory; existence and relocation are checked at import time."
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "kind": { "enum": ["task", "service", "plugin"] },
+        "sortOrder": { "type": "integer" },
+        "enabledSchedule": { "type": "boolean" },
+        "schedule": { "$ref": "#/$defs/schedule" },
+        "scheduledInputs": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "number", "boolean"] },
+          "description": "Non-sensitive task input preset; secret fields must never be written here."
+        },
+        "allowedInputRoots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/localAbsolutePath" }
+        },
+        "allowedMediaRoots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/localAbsolutePath" }
+        },
+        "taskPolicy": { "$ref": "#/$defs/taskPolicy" },
+        "servicePolicy": { "$ref": "#/$defs/servicePolicy" },
+        "aiPolicy": { "$ref": "#/$defs/aiPolicy" },
+        "widgetOrder": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/slotId" }
+        },
+        "enabledSlots": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:sidebarPage|dashboardWidget|detailTab|detailAction|theme):[A-Za-z0-9_-]{1,64}$"
+          }
+        },
+        "grantedPermissions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/permission" }
+        },
+        "authorizedTargets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["slotType", "slotId", "target"],
+            "properties": {
+              "slotType": { "enum": ["detailTab", "detailAction"] },
+              "slotId": { "$ref": "#/$defs/slotId" },
+              "target": { "$ref": "#/$defs/target" }
+            }
+          }
+        },
+        "notificationRouteRefs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 100 }
+        },
+        "grants": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/grant" },
+          "description": "CapabilityGrant list pointing at this registration from external callers and plugin principals."
+        },
+        "devUiUrl": false,
+        "kv": false,
+        "pluginKv": false
+      }
+    }
+  }
+}

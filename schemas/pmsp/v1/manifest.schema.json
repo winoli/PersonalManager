@@ -1,18 +1,45 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "PMSP v1.0 manifest",
-  "description": "manifest.json for a script package (doc/03 §4). Unknown top-level fields in the same manifest version are ignored, so additionalProperties stays unrestricted.",
+  "title": "PMSP v1 manifest (structure 1 and 2)",
+  "description": "manifest.json for a task, service or plugin package (doc/03 §4, §23, §26-30). manifestVersion distinguishes declaration structure (1 or 2) independently from protocolVersion (Core target) and the package's own version. Unknown top-level fields within the same structure version are ignored and preserved by the loader, so additionalProperties stays unrestricted. Semantic checks that JSON Schema cannot express (version ordering, same-major minProtocolVersion, capability total <= 64 and uniqueness across tables, keys/options uniqueness, min <= max, linear regex subset, canonicalized path containment, actionId/theme references, host/port/bridge rules) are performed by the loader.",
   "type": "object",
-  "required": ["manifestVersion", "protocolVersion", "id", "name", "version", "kind", "entry"],
+  "required": ["manifestVersion", "protocolVersion", "id", "name", "version", "kind"],
   "properties": {
     "manifestVersion": {
-      "const": 1,
-      "description": "Manifest structure version; first version is integer 1."
+      "enum": [1, 2],
+      "description": "Manifest structure version: 1 original structure, 2 allows negotiated lower bounds, capability arrays, serviceDependencies and versioned KV fields. Unknown structure versions are rejected."
     },
     "protocolVersion": {
       "type": "string",
       "pattern": "^\\d+\\.\\d+$",
-      "description": "Target protocol version declared by the script, e.g. \"1.0\"."
+      "description": "Core target version declared by the package, e.g. \"1.0\". Compare major/minor as non-negative integers, never as strings or decimals. Major mismatch is rejected by the host."
+    },
+    "minProtocolVersion": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+$",
+      "description": "Structure 2 only: minimum Core version. Must share the target major and be <= protocolVersion; default 1.0 (semantic check)."
+    },
+    "requiredCapabilities": {
+      "$ref": "#/$defs/capabilities",
+      "description": "Structure 2 only: required capabilities (name@major.minor). Missing entries reject registration/activation."
+    },
+    "optionalCapabilities": {
+      "$ref": "#/$defs/capabilities",
+      "description": "Structure 2 only: optional capabilities. Missing entries are reported in negotiated.missingOptional and do not block."
+    },
+    "serviceDependencies": {
+      "$ref": "#/$defs/serviceDependencies",
+      "description": "Structure 2 plugin only: optional associated services; requires permissions containing capabilities."
+    },
+    "storageVersion": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Structure 2 only, requires permissions containing storage. Defaults to 1 when omitted."
+    },
+    "storageMigrations": {
+      "$ref": "#/$defs/storageMigrations",
+      "description": "Structure 2 only, requires permissions containing storage. Host KV rename-only migrations, max 32 steps."
     },
     "id": {
       "type": "string",
@@ -29,43 +56,20 @@
     "version": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 100,
-      "description": "Package's own version, recommended to be semantic versioning."
+      "maxLength": 64,
+      "description": "Package's own version, independent of protocolVersion and recommended to be semantic versioning."
     },
     "kind": {
       "type": "string",
-      "enum": ["task", "service"]
+      "enum": ["task", "service", "plugin"]
     },
     "description": {
       "type": "string",
       "maxLength": 500
     },
     "entry": {
-      "type": "object",
-      "required": ["executable"],
-      "properties": {
-        "executable": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 32767
-        },
-        "args": {
-          "type": "array",
-          "maxItems": 128,
-          "items": {
-            "type": "string",
-            "maxLength": 8192
-          },
-          "default": [],
-          "description": "At most 128 items; each item is at most 8192 UTF-8 bytes (approximated as characters here)."
-        },
-        "workingDirectory": {
-          "type": "string",
-          "minLength": 1,
-          "default": ".",
-          "description": "Path relative to the package root."
-        }
-      }
+      "$ref": "#/$defs/entry",
+      "description": "Required for task/service; forbidden for plugin (plugin backend actions are declared under actions)."
     },
     "configFiles": {
       "type": "array",
@@ -79,6 +83,958 @@
       "type": "string",
       "minLength": 1,
       "description": "Relative path to an image inside the package."
+    },
+    "inputs": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/inputField"
+      },
+      "description": "Task only, protocolVersion >= 1.1. Omit the key entirely when no inputs are needed; an empty array is rejected."
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/actionDefinition"
+      },
+      "description": "Plugin only, protocolVersion >= 1.2. Short-lived managed backend processes; task/service must not declare actions."
+    },
+    "permissions": {
+      "$ref": "#/$defs/permissions",
+      "description": "Protocol >= 1.2. Deduplicated controlled capability permission names. task/service must not declare actions permission."
+    },
+    "contributions": {
+      "type": "object",
+      "description": "Protocol >= 1.2 UI slot declaration. Required for plugin with at least one slot; optional for task/service and limited to iframe views and open_view detail actions."
+    }
+  },
+  "allOf": [
+    {
+      "description": "Structure 1 rejects all structure-2-only top-level fields.",
+      "if": {
+        "properties": { "manifestVersion": { "const": 1 } },
+        "required": ["manifestVersion"]
+      },
+      "then": {
+        "properties": {
+          "minProtocolVersion": false,
+          "requiredCapabilities": false,
+          "optionalCapabilities": false,
+          "serviceDependencies": false,
+          "storageVersion": false,
+          "storageMigrations": false
+        }
+      }
+    },
+    {
+      "description": "Versioned KV fields require structure 2 and storage permission.",
+      "if": {
+        "anyOf": [
+          { "required": ["storageVersion"] },
+          { "required": ["storageMigrations"] }
+        ]
+      },
+      "then": {
+        "required": ["permissions"],
+        "properties": {
+          "manifestVersion": { "const": 2 },
+          "permissions": { "contains": { "const": "storage" } }
+        }
+      }
+    },
+    {
+      "description": "serviceDependencies require structure 2 and capabilities permission.",
+      "if": { "required": ["serviceDependencies"] },
+      "then": {
+        "required": ["permissions"],
+        "properties": {
+          "manifestVersion": { "const": 2 },
+          "permissions": { "contains": { "const": "capabilities" } }
+        }
+      }
+    },
+    {
+      "description": "Declaring inputs requires protocolVersion >= 1.1.",
+      "if": { "required": ["inputs"] },
+      "then": {
+        "properties": {
+          "protocolVersion": { "$ref": "#/$defs/protocolGe11" }
+        }
+      }
+    },
+    {
+      "description": "Declaring permissions or contributions requires protocolVersion >= 1.2.",
+      "if": {
+        "anyOf": [
+          { "required": ["permissions"] },
+          { "required": ["contributions"] }
+        ]
+      },
+      "then": {
+        "properties": {
+          "protocolVersion": { "$ref": "#/$defs/protocolGe12" }
+        }
+      }
+    },
+    {
+      "description": "Task branch: requires entry, forbids actions/serviceDependencies, forbids actions permission, inputs >= 1.1, task contribution restrictions apply.",
+      "if": {
+        "properties": { "kind": { "const": "task" } },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["entry"],
+        "properties": {
+          "entry": { "$ref": "#/$defs/entry" },
+          "actions": false,
+          "serviceDependencies": false,
+          "permissions": { "not": { "contains": { "const": "actions" } } },
+          "contributions": { "$ref": "#/$defs/taskContributions" }
+        }
+      }
+    },
+    {
+      "description": "Service branch: requires entry, forbids inputs/actions/serviceDependencies, forbids actions permission, service contribution restrictions apply.",
+      "if": {
+        "properties": { "kind": { "const": "service" } },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["entry"],
+        "properties": {
+          "entry": { "$ref": "#/$defs/entry" },
+          "inputs": false,
+          "actions": false,
+          "serviceDependencies": false,
+          "permissions": { "not": { "contains": { "const": "actions" } } },
+          "contributions": { "$ref": "#/$defs/serviceContributions" }
+        }
+      }
+    },
+    {
+      "description": "Plugin branch: no process entry or task inputs, requires protocolVersion >= 1.2 and at least one contribution slot; actions/permissions/contributions restricted to plugin semantics.",
+      "if": {
+        "properties": { "kind": { "const": "plugin" } },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["contributions"],
+        "properties": {
+          "entry": false,
+          "inputs": false,
+          "protocolVersion": { "$ref": "#/$defs/protocolGe12" },
+          "contributions": { "$ref": "#/$defs/pluginContributions" },
+          "actions": { "$ref": "#/$defs/pluginActions" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "protocolGe11": {
+      "type": "string",
+      "pattern": "^(?:1\\.0*(?:[1-9]|[1-9]\\d+)|(?:[2-9]|[1-9]\\d+)\\.\\d+)$",
+      "description": "Protocol version >= 1.1 when parsed as non-negative integers."
+    },
+    "protocolGe12": {
+      "type": "string",
+      "pattern": "^(?:1\\.0*(?:[2-9]|[1-9]\\d+)|(?:[2-9]|[1-9]\\d+)\\.\\d+)$",
+      "description": "Protocol version >= 1.2 when parsed as non-negative integers."
+    },
+    "capabilities": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "maxLength": 96,
+        "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)+@[0-9]+\\.[0-9]+$"
+      },
+      "description": "Combined required+optional count <= 64 and unique names across both tables are semantic checks."
+    },
+    "serviceDependencies": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "required": ["manifestId"],
+        "properties": {
+          "manifestId": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9._-]*$"
+          },
+          "minVersion": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+          },
+          "maxVersionExclusive": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "description": "Uniqueness by manifestId and minVersion < maxVersionExclusive are semantic checks."
+      }
+    },
+    "storageMigrations": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["from", "rename"],
+        "properties": {
+          "from": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "rename": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 64,
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "description": "Unique positive from < storageVersion and rename key-set disjointness are semantic checks."
+      }
+    },
+    "entry": {
+      "type": "object",
+      "required": ["executable"],
+      "properties": {
+        "executable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32767,
+          "not": { "pattern": "^[\\\\/]" },
+          "description": "Bare program name (searched only via PATH/PATHEXT), local drive absolute path, or package-relative path. UNC/device paths are rejected; canonical containment is semantic."
+        },
+        "args": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "default": [],
+          "description": "At most 128 items, each <= 8192 characters; UTF-8 byte length and the resolved Windows 32767 UTF-16 code unit command-line limit are loader checks."
+        },
+        "workingDirectory": {
+          "type": "string",
+          "minLength": 1,
+          "default": ".",
+          "not": { "pattern": "^(?:[A-Za-z]:|[\\\\/])" },
+          "description": "Path relative to the package root; canonical containment is checked by the loader."
+        }
+      }
+    },
+    "inputField": {
+      "type": "object",
+      "required": ["key", "label", "type"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "type": {
+          "type": "string",
+          "enum": ["string", "text", "number", "boolean", "select", "file", "directory"]
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "secret": {
+          "type": "boolean"
+        },
+        "default": {},
+        "minLength": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxLength": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pattern": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Rust regex compatible linear subset; backreferences/lookaround are rejected by semantic validation."
+        },
+        "placeholder": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "integer": {
+          "type": "boolean"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["label", "value"],
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60
+              },
+              "value": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        "mustExist": {
+          "type": "boolean"
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 16,
+            "pattern": "^\\.[A-Za-z0-9]+$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "enum": ["string", "text"] } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": { "type": "string" },
+              "secret": { "type": "boolean" },
+              "minLength": { "type": "integer", "minimum": 0, "maximum": 32768 },
+              "maxLength": { "type": "integer", "minimum": 0, "maximum": 32768 }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": { "secret": { "const": true } },
+                  "required": ["secret"]
+                },
+                "then": { "not": { "required": ["default"] } }
+              }
+            ]
+          },
+          "else": {
+            "properties": { "secret": { "const": false } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "string" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "maxLength": { "type": "integer", "minimum": 0, "maximum": 4096 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "text" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "maxLength": { "type": "integer", "minimum": 0, "maximum": 32768 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "number" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": { "type": "number" },
+              "integer": { "type": "boolean" },
+              "min": { "type": "number" },
+              "max": { "type": "number" },
+              "step": { "type": "number", "exclusiveMinimum": 0 },
+              "unit": { "type": "string", "maxLength": 16 }
+            },
+            "description": "min <= max and integer/integer-default coherence are semantic checks."
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "boolean" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": { "type": "boolean" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "select" } },
+            "required": ["type"]
+          },
+          "then": {
+            "required": ["options"],
+            "properties": {
+              "default": { "type": "string" },
+              "options": { "type": "array", "minItems": 1, "maxItems": 50 }
+            },
+            "description": "Option value uniqueness and default membership are semantic checks."
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "file" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32767,
+                "pattern": "^[A-Za-z]:[\\\\/]"
+              },
+              "mustExist": { "type": "boolean" },
+              "extensions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 16,
+                  "pattern": "^\\.[A-Za-z0-9]+$"
+                }
+              }
+            },
+            "description": "Only local drive absolute defaults pass the schema; existence and allowed roots are runtime checks."
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "directory" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32767,
+                "pattern": "^[A-Za-z]:[\\\\/]"
+              },
+              "mustExist": { "type": "boolean" }
+            },
+            "description": "Only local drive absolute defaults pass the schema; existence and allowed roots are runtime checks."
+          }
+        }
+      ]
+    },
+    "actionDefinition": {
+      "type": "object",
+      "required": ["id", "label", "executable"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "executable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32767,
+          "not": { "pattern": "^[\\\\/]" }
+        },
+        "args": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "maxLength": 8192
+          }
+        },
+        "workingDirectory": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "pattern": "^(?:[A-Za-z]:|[\\\\/])" }
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 300
+        },
+        "detachOnUnmount": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "pluginActions": {
+      "type": "array",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/actionDefinition" },
+      "description": "A pure UI plugin may omit actions; action id uniqueness is a semantic check."
+    },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 7,
+      "items": {
+        "type": "string",
+        "enum": [
+          "actions",
+          "storage",
+          "notify",
+          "media.read",
+          "ai.gateway",
+          "capabilities",
+          "host.open"
+        ]
+      }
+    },
+    "slotId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+    },
+    "title40": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "manifestIds": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9._-]*$"
+          }
+        },
+        "kinds": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["task", "service"]
+          }
+        }
+      },
+      "anyOf": [
+        { "required": ["manifestIds"] },
+        { "required": ["kinds"] }
+      ]
+    },
+    "theme": {
+      "type": "object",
+      "required": ["id", "name", "appearance", "extends", "file"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "name": { "$ref": "#/$defs/title40" },
+        "appearance": {
+          "type": "string",
+          "enum": ["light", "dark"]
+        },
+        "extends": {
+          "type": "string",
+          "enum": ["notion-linear", "cyberpunk-2077"]
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "pluginSidebarPage": {
+      "type": "object",
+      "required": ["id", "title", "renderer"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "icon": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer" },
+        "renderer": { "enum": ["declarative", "iframe"] }
+      },
+      "oneOf": [
+        {
+          "required": ["entry"],
+          "properties": {
+            "renderer": { "const": "iframe" },
+            "source": { "enum": ["package"] },
+            "entry": { "type": "string", "minLength": 1 },
+            "actionId": false,
+            "refreshSeconds": false,
+            "path": false
+          }
+        },
+        {
+          "required": ["actionId"],
+          "properties": {
+            "renderer": { "const": "declarative" },
+            "actionId": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$" },
+            "refreshSeconds": { "type": "integer", "minimum": 10, "maximum": 86400 },
+            "source": false,
+            "entry": false,
+            "path": false
+          }
+        }
+      ]
+    },
+    "pluginDashboardWidget": {
+      "type": "object",
+      "required": ["id", "title", "size", "renderer"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "size": { "enum": ["sm", "md", "lg"] },
+        "renderer": { "enum": ["declarative", "iframe"] }
+      },
+      "oneOf": [
+        {
+          "required": ["entry"],
+          "properties": {
+            "renderer": { "const": "iframe" },
+            "source": { "enum": ["package"] },
+            "entry": { "type": "string", "minLength": 1 },
+            "actionId": false,
+            "refreshSeconds": false,
+            "path": false
+          }
+        },
+        {
+          "required": ["actionId"],
+          "properties": {
+            "renderer": { "const": "declarative" },
+            "actionId": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$" },
+            "refreshSeconds": { "type": "integer", "minimum": 10, "maximum": 86400 },
+            "source": false,
+            "entry": false,
+            "path": false
+          }
+        }
+      ]
+    },
+    "pluginDetailTab": {
+      "type": "object",
+      "required": ["id", "title", "renderer", "target"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "renderer": { "enum": ["declarative", "iframe"] },
+        "target": { "$ref": "#/$defs/target" }
+      },
+      "oneOf": [
+        {
+          "required": ["entry"],
+          "properties": {
+            "renderer": { "const": "iframe" },
+            "source": { "enum": ["package"] },
+            "entry": { "type": "string", "minLength": 1 },
+            "actionId": false,
+            "refreshSeconds": false,
+            "path": false
+          }
+        },
+        {
+          "required": ["actionId"],
+          "properties": {
+            "renderer": { "const": "declarative" },
+            "actionId": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$" },
+            "refreshSeconds": { "type": "integer", "minimum": 10, "maximum": 86400 },
+            "source": false,
+            "entry": false,
+            "path": false
+          }
+        }
+      ]
+    },
+    "pluginDetailAction": {
+      "type": "object",
+      "required": ["id", "label", "kind", "target"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "label": { "$ref": "#/$defs/title40" },
+        "kind": { "enum": ["invoke_action", "open_view"] },
+        "target": { "$ref": "#/$defs/target" }
+      },
+      "oneOf": [
+        {
+          "required": ["actionId"],
+          "properties": {
+            "kind": { "const": "invoke_action" },
+            "actionId": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$" },
+            "viewId": false
+          }
+        },
+        {
+          "required": ["viewId"],
+          "properties": {
+            "kind": { "const": "open_view" },
+            "viewId": { "$ref": "#/$defs/slotId" },
+            "actionId": false
+          }
+        }
+      ]
+    },
+    "pluginContributions": {
+      "type": "object",
+      "properties": {
+        "uiRoot": { "type": "string", "minLength": 1 },
+        "sidebarPages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/pluginSidebarPage" }
+        },
+        "dashboardWidgets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/pluginDashboardWidget" }
+        },
+        "detailTabs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/pluginDetailTab" }
+        },
+        "detailActions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": { "$ref": "#/$defs/pluginDetailAction" }
+        },
+        "themes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/theme" }
+        }
+      },
+      "anyOf": [
+        { "required": ["sidebarPages"] },
+        { "required": ["dashboardWidgets"] },
+        { "required": ["detailTabs"] },
+        { "required": ["detailActions"] },
+        { "required": ["themes"] }
+      ],
+      "description": "Plugin must declare at least one non-empty slot. Declarative views reference one of this plugin's actions and require the actions permission (semantic check)."
+    },
+    "packageSidebarPage": {
+      "type": "object",
+      "required": ["id", "title", "renderer", "entry"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "icon": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer" },
+        "renderer": { "const": "iframe" },
+        "source": { "enum": ["package"] },
+        "entry": { "type": "string", "minLength": 1 },
+        "actionId": false,
+        "refreshSeconds": false,
+        "path": false
+      }
+    },
+    "serviceReadySidebarPage": {
+      "type": "object",
+      "required": ["id", "title", "renderer", "source"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "icon": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer" },
+        "renderer": { "const": "iframe" },
+        "source": { "const": "service_ready_url" },
+        "path": { "type": "string", "pattern": "^/", "maxLength": 2048 },
+        "entry": false,
+        "actionId": false,
+        "refreshSeconds": false
+      }
+    },
+    "packageDashboardWidget": {
+      "type": "object",
+      "required": ["id", "title", "size", "renderer", "entry"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "size": { "enum": ["sm", "md", "lg"] },
+        "renderer": { "const": "iframe" },
+        "source": { "enum": ["package"] },
+        "entry": { "type": "string", "minLength": 1 },
+        "actionId": false,
+        "refreshSeconds": false,
+        "path": false
+      }
+    },
+    "packageDetailTab": {
+      "type": "object",
+      "required": ["id", "title", "renderer", "entry"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "renderer": { "const": "iframe" },
+        "source": { "enum": ["package"] },
+        "entry": { "type": "string", "minLength": 1 },
+        "actionId": false,
+        "refreshSeconds": false,
+        "path": false,
+        "target": false
+      }
+    },
+    "serviceReadyDetailTab": {
+      "type": "object",
+      "required": ["id", "title", "renderer", "source"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "title": { "$ref": "#/$defs/title40" },
+        "renderer": { "const": "iframe" },
+        "source": { "const": "service_ready_url" },
+        "path": { "type": "string", "pattern": "^/", "maxLength": 2048 },
+        "entry": false,
+        "actionId": false,
+        "refreshSeconds": false,
+        "target": false
+      }
+    },
+    "scriptDetailAction": {
+      "type": "object",
+      "required": ["id", "label", "kind", "viewId"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slotId" },
+        "label": { "$ref": "#/$defs/title40" },
+        "kind": { "const": "open_view" },
+        "viewId": { "$ref": "#/$defs/slotId" },
+        "actionId": false,
+        "target": false
+      }
+    },
+    "taskContributions": {
+      "type": "object",
+      "properties": {
+        "uiRoot": { "type": "string", "minLength": 1 },
+        "sidebarPages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/packageSidebarPage" }
+        },
+        "dashboardWidgets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/packageDashboardWidget" }
+        },
+        "detailTabs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/packageDetailTab" }
+        },
+        "detailActions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": { "$ref": "#/$defs/scriptDetailAction" }
+        },
+        "themes": false
+      },
+      "description": "Task contributions only allow package iframe views and open_view detail actions; declarative, invoke_action, themes and cross-registration target are forbidden."
+    },
+    "serviceContributions": {
+      "type": "object",
+      "properties": {
+        "uiRoot": { "type": "string", "minLength": 1 },
+        "sidebarPages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/packageSidebarPage" },
+              { "$ref": "#/$defs/serviceReadySidebarPage" }
+            ]
+          }
+        },
+        "dashboardWidgets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/packageDashboardWidget" }
+        },
+        "detailTabs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/packageDetailTab" },
+              { "$ref": "#/$defs/serviceReadyDetailTab" }
+            ]
+          }
+        },
+        "detailActions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": { "$ref": "#/$defs/scriptDetailAction" }
+        },
+        "themes": false
+      },
+      "description": "Service contributions allow package iframe views, service_ready_url on sidebarPages/detailTabs only, and open_view detail actions; declarative, invoke_action, themes and target are forbidden."
     }
   }
 }
