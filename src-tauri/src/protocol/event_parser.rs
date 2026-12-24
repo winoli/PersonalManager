@@ -623,12 +623,7 @@ fn ui_block_schema_validator() -> &'static jsonschema::Validator {
 }
 
 fn schema_first_error(validator: &jsonschema::Validator, value: &Value) -> Option<String> {
-    let mut first = None;
-    for error in validator.iter_errors(value) {
-        first = Some(error.to_string());
-        break;
-    }
-    first
+    validator.iter_errors(value).next().map(|error| error.to_string())
 }
 
 fn validate_schema(

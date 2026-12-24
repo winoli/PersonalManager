@@ -412,7 +412,7 @@ mod tests {
         let ascii_len = MAX_LINE_BYTES - TRUNCATION_MARKER.len() - 1;
         let mut raw = vec![b'a'; ascii_len];
         raw.extend_from_slice("中文".as_bytes());
-        raw.extend(std::iter::repeat(b'z').take(64));
+        raw.extend_from_slice(&[b'z'; 64]);
         let mut framer = LineFramer::new();
         let lines = collect(&mut framer, Stream::Stdout, &raw);
         assert_eq!(lines.len(), 1);
