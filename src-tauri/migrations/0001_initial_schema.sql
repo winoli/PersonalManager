@@ -40,8 +40,8 @@ INSERT OR IGNORE INTO read_model_revisions (id, revision) VALUES (1, 0);
 -- ---------------------------------------------------------------------------
 -- Script registrations (doc/01 §5.2, §6.1).
 -- path holds the normalized/absolute form; manifest_id is the package ID;
--- kind is task|service; available marks a lost directory; removed_at is the
--- soft delete (doc/01 §7). v1.3 (doc/02 §13.1): the committed package
+-- kind is task|service|plugin; available marks a lost directory; removed_at
+-- is the soft delete (doc/01 §7). v1.3 (doc/02 §13.1): the committed package
 -- generation, content fingerprint, protocol negotiation digest, grant
 -- revision and plugin KV structure version are stored with the registration;
 -- path and manifest id are unique only among live rows (partial unique
@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS registered_scripts (
     manifest_id           TEXT NOT NULL,
     name                  TEXT NOT NULL,
     version               TEXT,
-    kind                  TEXT NOT NULL CHECK (kind IN ('task', 'service')),
+    kind                  TEXT NOT NULL CHECK (kind IN ('task', 'service', 'plugin')),
     protocol_version      INTEGER,
     manifest_json         TEXT,
     trusted               INTEGER NOT NULL DEFAULT 0 CHECK (trusted IN (0, 1)),

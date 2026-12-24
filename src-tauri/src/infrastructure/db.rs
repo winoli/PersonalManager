@@ -2104,7 +2104,9 @@ mod tests {
         let conn = db.lock().unwrap();
         insert_script_kind(&conn, "s1", "C:\\Scripts\\backup", "home.example.backup", "task").unwrap();
         insert_script_kind(&conn, "s2", "C:\\Scripts\\web", "home.example.web", "service").unwrap();
-        let bad = insert_script_kind(&conn, "s3", "C:\\Scripts\\job", "home.example.job", "job");
+        insert_script_kind(&conn, "s3", "C:\\Plugins\\theme", "home.example.theme", "plugin")
+            .expect("plugin registration kind must be accepted (doc/02 §13.1)");
+        let bad = insert_script_kind(&conn, "s4", "C:\\Scripts\\job", "home.example.job", "job");
         assert!(bad.is_err(), "bogus registration kind must be rejected");
     }
 
