@@ -13,6 +13,7 @@ use crate::domain::types::{
     AttemptState, ExecutionState, FailureReason, OverlapPolicy,
 };
 use crate::infrastructure::db::{Database, DbError, ReadRow};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1361,4 +1362,76 @@ pub fn insert_activity_tx(
         params![entity_type, entity_id, kind, message, payload_json, created_at],
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Schedules (doc/01 §6.2.1, doc/02 §10.2/§13.1, doc/03 §28)
+// ---------------------------------------------------------------------------
+
+fn parse_schedule_timestamp(raw: &str) -> Result<DateTime<Utc>, DbError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|error| DbError::Msg(format!("invalid schedule timestamp `{raw}`: {error}")))
+}
+
+/// Atomically accept one scheduled occurrence: verify the schedule is still
+/// enabled with the expected spec and that its UTC high-water mark is
+/// strictly before `scheduled_at`, then advance `last_scheduled_at`,
+/// `last_occurrence_utc` and `next_occurrence_utc`. Returns `false` when the
+/// occurrence was already handled/changed so the caller's transaction rolls
+/// back without creating a duplicate request.
+pub fn accept_schedule_occurrence_tx(
+    conn: &Connection,
+    schedule_id: &str,
+    expected_spec_json: &str,
+    scheduled_at: &str,
+    next_occurrence_utc: &str,
+    updated_at: &str,
+) -> Result<bool, DbError> {
+    let row: Option<(String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT spec_json, enabled, last_scheduled_at FROM schedules WHERE id = ?1",
+            params![schedule_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((spec_json, enabled, last_scheduled_at)) = row else {
+        return Ok(false);
+    };
+    if enabled == 0 || spec_json != expected_spec_json {
+        return Ok(false);
+    }
+    let scheduled = parse_schedule_timestamp(scheduled_at)?;
+    if let Some(previous) = last_scheduled_at {
+        if scheduled <= parse_schedule_timestamp(&previous)? {
+            return Ok(false);
+        }
+    }
+    let changed = conn.execute(
+        "UPDATE schedules
+         SET last_scheduled_at = ?2, last_occurrence_utc = ?2,
+             next_occurrence_utc = ?3, updated_at = ?4
+         WHERE id = ?1",
+        params![schedule_id, scheduled_at, next_occurrence_utc, updated_at],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Persist the recomputed next occurrence without touching the high-water
+/// mark. The spec is re-checked so an edited plan cannot be overwritten by a
+/// stale computation.
+pub fn update_schedule_next_tx(
+    conn: &Connection,
+    schedule_id: &str,
+    expected_spec_json: &str,
+    next_occurrence_utc: Option<&str>,
+    updated_at: &str,
+) -> Result<bool, DbError> {
+    let changed = conn.execute(
+        "UPDATE schedules
+         SET next_occurrence_utc = ?3, updated_at = ?4
+         WHERE id = ?1 AND spec_json = ?2",
+        params![schedule_id, expected_spec_json, next_occurrence_utc, updated_at],
+    )?;
+    Ok(changed == 1)
 }

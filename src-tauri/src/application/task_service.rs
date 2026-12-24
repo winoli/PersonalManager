@@ -18,7 +18,10 @@ use crate::domain::types::{
     resolve_trigger, AttemptState, ExecutionState, FailureReason, RetryDecision, TaskRetryPolicy,
     TriggerAction,
 };
-use crate::protocol::event_parser::ScriptKind;
+use crate::protocol::event_parser::{
+    EventContext, EventKind, EventParser, LineOutcome, ScriptKind,
+};
+use crate::protocol::framer::FramedLine;
 use crate::infrastructure::db::{Database, DbError};
 use crate::platform::windows::credentials::RequestKeyStore;
 use crate::protocol::context_builder::{
@@ -45,7 +48,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
@@ -209,10 +212,30 @@ impl TaskAuthorizer for AllowAllAuthorizer {
     }
 }
 
-/// Cancellation state shared between the service and a running attempt.
-#[derive(Debug, Default)]
+type TaskEventSink = Arc<dyn Fn(EventKind) + Send + Sync>;
+
+/// Cancellation and runtime event state shared between the service and a
+/// running attempt.
 pub struct RunControl {
     reason: AtomicU8,
+    event_sink: Mutex<Option<TaskEventSink>>,
+}
+
+impl fmt::Debug for RunControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunControl")
+            .field("reason", &self.reason.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+impl Default for RunControl {
+    fn default() -> Self {
+        Self {
+            reason: AtomicU8::new(Self::NONE),
+            event_sink: Mutex::new(None),
+        }
+    }
 }
 
 impl RunControl {
@@ -255,6 +278,32 @@ impl RunControl {
 
     pub fn is_cancelled(&self) -> bool {
         self.reason.load(Ordering::SeqCst) != Self::NONE
+    }
+
+    pub fn set_event_sink(&self, sink: TaskEventSink) {
+        *self
+            .event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
+    }
+
+    pub fn clear_event_sink(&self) {
+        *self
+            .event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Forward one parsed protocol event to the service-side runtime sink.
+    pub fn emit_event(&self, kind: EventKind) {
+        let sink = self
+            .event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(kind);
+        }
     }
 }
 
@@ -360,7 +409,18 @@ impl ScriptExecutor for ProcessExecutor {
         let log = LogWriter::open(&job.log_file, LogQuota::default())
             .ok()
             .map(|writer| Arc::new(Mutex::new(writer)));
-        let mut process = match process_supervisor::spawn(spec, log, None) {
+        let parser = EventParser::new(EventContext::new(
+            job.negotiated.core,
+            ScriptKind::Task,
+        ));
+        let control_events = control.clone();
+        let observer: process_supervisor::LineObserver = Arc::new(move |line: FramedLine| {
+            let parsed = parser.parse_line(&line);
+            if let LineOutcome::Event(event) = parsed.outcome {
+                control_events.emit_event(event.kind);
+            }
+        });
+        let mut process = match process_supervisor::spawn(spec, log, Some(observer)) {
             Ok(process) => process,
             Err(error) => {
                 return Ok(ExecutorOutcome::SpawnFailed {
@@ -440,6 +500,15 @@ impl ScriptExecutor for ProcessExecutor {
 // Public request / snapshot types
 // ---------------------------------------------------------------------------
 
+/// Schedule high-water commit accompanying a scheduled request admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleAcceptance {
+    pub schedule_id: String,
+    pub expected_spec_json: String,
+    pub scheduled_at: String,
+    pub next_occurrence_utc: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SubmitRequest {
     pub registration_id: String,
@@ -504,6 +573,37 @@ pub struct ProgressInfo {
     pub total: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// Runtime stage/progress update derived from one protocol event
+/// (doc/03 §11–§12, §28.3).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExecutionUpdate {
+    pub stage: Option<StageInfo>,
+    pub progress: Option<ProgressInfo>,
+}
+
+impl ExecutionUpdate {
+    pub fn from_event(kind: &EventKind) -> Option<Self> {
+        match kind {
+            EventKind::Status(event) => Some(Self {
+                stage: Some(StageInfo {
+                    phase: event.phase.clone(),
+                    message: Some(event.message.clone()),
+                }),
+                progress: None,
+            }),
+            EventKind::Progress(event) => Some(Self {
+                stage: None,
+                progress: Some(ProgressInfo {
+                    current: event.current,
+                    total: Some(event.total),
+                    message: event.message.clone(),
+                }),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// `getExecution` snapshot (doc/03 §28.3). Stage/progress are populated by
@@ -616,6 +716,14 @@ struct QueuedSnapshot {
     authorization_revision: i64,
 }
 
+#[derive(Debug, Clone)]
+struct AttemptUpdateState {
+    attempt_no: u32,
+    stage: Option<StageInfo>,
+    progress: Option<ProgressInfo>,
+    closed: bool,
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
@@ -637,6 +745,9 @@ struct TaskServiceInner {
     queued: Mutex<HashMap<String, QueuedSnapshot>>,
     runtimes: Mutex<HashMap<String, Arc<RunControl>>>,
     revisions: Mutex<HashMap<String, u64>>,
+    attempt_updates: Mutex<HashMap<String, AttemptUpdateState>>,
+    listeners: Mutex<Vec<(u64, Arc<dyn Fn(&str) + Send + Sync>)>>,
+    next_listener_id: AtomicU64,
     #[cfg(test)]
     hooks: TestHooks,
 }
@@ -686,6 +797,9 @@ impl TaskService {
                 queued: Mutex::new(HashMap::new()),
                 runtimes: Mutex::new(HashMap::new()),
                 revisions: Mutex::new(HashMap::new()),
+                attempt_updates: Mutex::new(HashMap::new()),
+                listeners: Mutex::new(Vec::new()),
+                next_listener_id: AtomicU64::new(1),
                 #[cfg(test)]
                 hooks: TestHooks::default(),
             }),
@@ -693,7 +807,87 @@ impl TaskService {
     }
 
     pub fn submit(&self, request: SubmitRequest) -> Result<RequestReceipt, TaskError> {
-        self.inner.submit(request)
+        self.inner.submit(request, None)
+    }
+
+    /// Admit a scheduled trigger and persist the schedule high-water mark in
+    /// the same write transaction (doc/01 §6.2.1, doc/02 §10.2/§13.1).
+    pub fn submit_scheduled(
+        &self,
+        request: SubmitRequest,
+        schedule: ScheduleAcceptance,
+    ) -> Result<RequestReceipt, TaskError> {
+        if request.trigger_type != TriggerType::Schedule {
+            return Err(TaskError::invalid_argument(
+                "scheduled admission requires trigger_type schedule",
+            ));
+        }
+        if request.scheduled_at.as_deref() != Some(schedule.scheduled_at.as_str()) {
+            return Err(TaskError::invalid_argument(
+                "scheduled admission requires matching scheduledAt",
+            ));
+        }
+        if request.idempotency_key.is_some() {
+            return Err(TaskError::invalid_argument(
+                "scheduled admission does not accept an idempotency key",
+            ));
+        }
+        self.inner.submit(request, Some(schedule))
+    }
+
+    /// Immutable principal that originally submitted a request.
+    pub fn request_principal(&self, request_id: &str) -> Result<Option<Principal>, TaskError> {
+        Ok(repo::load_request(&self.inner.db, request_id)
+            .map_err(TaskError::from)?
+            .map(|record| Principal::new(record.principal_type, record.principal_id)))
+    }
+
+    /// Apply one parsed protocol event to the current attempt's stage or
+    /// progress. Stale attempts and terminal executions are ignored.
+    pub fn record_attempt_event(
+        &self,
+        execution_id: &str,
+        attempt_no: u32,
+        kind: &EventKind,
+    ) -> Result<bool, TaskError> {
+        match ExecutionUpdate::from_event(kind) {
+            Some(update) => self
+                .inner
+                .apply_execution_update(execution_id, attempt_no, update),
+            None => Ok(false),
+        }
+    }
+
+    pub fn database(&self) -> Arc<Database> {
+        self.inner.db.clone()
+    }
+
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.inner.clock.clone()
+    }
+
+    /// Subscribe to execution snapshot changes. Notifications happen after
+    /// the revision is bumped and without holding any database lock; the
+    /// listener should only buffer/signal work.
+    pub fn add_execution_listener(
+        &self,
+        listener: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> u64 {
+        let id = self.inner.next_listener_id.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((id, listener));
+        id
+    }
+
+    pub fn remove_execution_listener(&self, id: u64) {
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(listener_id, _)| *listener_id != id);
     }
 
     pub fn get_request(&self, request_id: &str) -> Result<Option<RequestView>, TaskError> {
@@ -746,6 +940,30 @@ impl TaskService {
 
 fn format_ts(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn accept_schedule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    schedule: Option<&ScheduleAcceptance>,
+    updated_at: &str,
+) -> Result<(), DbError> {
+    let Some(schedule) = schedule else {
+        return Ok(());
+    };
+    let accepted = repo::accept_schedule_occurrence_tx(
+        tx,
+        &schedule.schedule_id,
+        &schedule.expected_spec_json,
+        &schedule.scheduled_at,
+        &schedule.next_occurrence_utc,
+        updated_at,
+    )?;
+    if !accepted {
+        return Err(task_error_to_db(TaskError::conflict(
+            "scheduled occurrence was already handled or the plan changed",
+        )));
+    }
+    Ok(())
 }
 
 fn validate_idempotency_key(key: &str) -> Result<(), TaskError> {
@@ -1236,13 +1454,121 @@ impl TaskServiceInner {
     }
 
     fn bump_execution_revision(&self, execution_id: &str) -> u64 {
-        let mut map = self
-            .revisions
+        let value = {
+            let mut map = self
+                .revisions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let value = map.entry(execution_id.to_string()).or_insert(0);
+            *value += 1;
+            *value
+        };
+        let listeners: Vec<Arc<dyn Fn(&str) + Send + Sync>> = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(_, listener)| listener.clone())
+            .collect();
+        for listener in listeners {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(execution_id);
+            }));
+        }
+        value
+    }
+
+    fn begin_attempt_update(&self, execution_id: &str, attempt_no: u32) {
+        self.attempt_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                execution_id.to_string(),
+                AttemptUpdateState {
+                    attempt_no,
+                    stage: None,
+                    progress: None,
+                    closed: false,
+                },
+            );
+    }
+
+    fn close_attempt_update(&self, execution_id: &str, attempt_no: u32) {
+        let mut updates = self
+            .attempt_updates
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let value = map.entry(execution_id.to_string()).or_insert(0);
-        *value += 1;
-        *value
+        if let Some(state) = updates.get_mut(execution_id) {
+            if state.attempt_no == attempt_no {
+                state.closed = true;
+            }
+        }
+    }
+
+    fn attempt_stage_progress(
+        &self,
+        execution_id: &str,
+        attempt_no: u32,
+    ) -> (Option<StageInfo>, Option<ProgressInfo>) {
+        if attempt_no == 0 {
+            return (None, None);
+        }
+        let updates = self
+            .attempt_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match updates.get(execution_id) {
+            Some(state) if state.attempt_no == attempt_no => {
+                (state.stage.clone(), state.progress.clone())
+            }
+            _ => (None, None),
+        }
+    }
+
+    fn apply_execution_update(
+        &self,
+        execution_id: &str,
+        attempt_no: u32,
+        update: ExecutionUpdate,
+    ) -> Result<bool, TaskError> {
+        let Some(execution) = repo::load_execution(&self.db, execution_id)
+            .map_err(TaskError::from)?
+        else {
+            return Ok(false);
+        };
+        if execution.state.is_terminal() || execution.attempt_count != attempt_no {
+            return Ok(false);
+        }
+        let changed = {
+            let mut updates = self
+                .attempt_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(state) = updates.get_mut(execution_id) else {
+                return Ok(false);
+            };
+            if state.attempt_no != attempt_no || state.closed {
+                return Ok(false);
+            }
+            let mut changed = false;
+            if let Some(stage) = update.stage {
+                if state.stage.as_ref() != Some(&stage) {
+                    state.stage = Some(stage);
+                    changed = true;
+                }
+            }
+            if let Some(progress) = update.progress {
+                if state.progress.as_ref() != Some(&progress) {
+                    state.progress = Some(progress);
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.bump_execution_revision(execution_id);
+        }
+        Ok(changed)
     }
 
     fn clear_frozen(&self, owner_id: &str) {
@@ -1268,7 +1594,11 @@ impl TaskServiceInner {
             .len()
     }
 
-    fn submit(self: &Arc<Self>, request: SubmitRequest) -> Result<RequestReceipt, TaskError> {
+    fn submit(
+        self: &Arc<Self>,
+        request: SubmitRequest,
+        schedule: Option<ScheduleAcceptance>,
+    ) -> Result<RequestReceipt, TaskError> {
         if let Some(key) = &request.idempotency_key {
             validate_idempotency_key(key)?;
         }
@@ -1512,6 +1842,7 @@ impl TaskServiceInner {
                                 &expires_at,
                             )?;
                         }
+                        accept_schedule_tx(tx, schedule.as_ref(), updated_at)?;
                         Ok(SubmitTxnResult::Started {
                             receipt,
                             frozen: FrozenInput::from_resolved(
@@ -1574,6 +1905,7 @@ impl TaskServiceInner {
                                 &expires_at,
                             )?;
                         }
+                        accept_schedule_tx(tx, schedule.as_ref(), updated_at)?;
                         Ok(SubmitTxnResult::Skipped { receipt })
                     }
                     TriggerAction::Enqueue { replaces } => {
@@ -1653,6 +1985,7 @@ impl TaskServiceInner {
                                 &expires_at,
                             )?;
                         }
+                        accept_schedule_tx(tx, schedule.as_ref(), updated_at)?;
                         Ok(SubmitTxnResult::Enqueued {
                             receipt,
                             frozen: FrozenInput::from_resolved(
@@ -1785,6 +2118,7 @@ impl TaskServiceInner {
             .and_then(Value::as_i64)
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or(0);
+        let (stage, progress) = self.attempt_stage_progress(execution_id, attempt);
         Ok(Some(ExecutionSnapshot {
             request_id: text("request_id")?,
             execution_id: text("execution_id")?,
@@ -1797,8 +2131,8 @@ impl TaskServiceInner {
             finished_at: opt_text("finished_at"),
             next_retry_at: opt_text("next_retry_at"),
             exit_code: row.get("exit_code").and_then(Value::as_i64),
-            stage: None,
-            progress: None,
+            stage,
+            progress,
             failure_reason,
         }))
     }
@@ -2548,8 +2882,25 @@ impl TaskServiceInner {
                 return false;
             }
         };
+        self.begin_attempt_update(&pending_attempt.execution_id, pending_attempt.attempt_no);
         self.bump_execution_revision(&pending_attempt.execution_id);
         let control = Arc::new(RunControl::default());
+        {
+            let weak = Arc::downgrade(self);
+            let sink_execution = pending_attempt.execution_id.clone();
+            let sink_attempt = pending_attempt.attempt_no;
+            control.set_event_sink(Arc::new(move |kind: EventKind| {
+                if let Some(inner) = weak.upgrade() {
+                    if let Some(update) = ExecutionUpdate::from_event(&kind) {
+                        if let Err(error) =
+                            inner.apply_execution_update(&sink_execution, sink_attempt, update)
+                        {
+                            tracing::error!(%error, "failed to apply execution event");
+                        }
+                    }
+                }
+            }));
+        }
         self.runtimes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2814,6 +3165,7 @@ impl TaskServiceInner {
         control: &Arc<RunControl>,
         outcome: ExecutorOutcome,
     ) {
+        control.clear_event_sink();
         let lock = self.exec_lock(&pending.execution_id);
         let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = self.clock.now();
@@ -3034,6 +3386,7 @@ impl TaskServiceInner {
         match result {
             Ok(FinishTxn::Gone) => {}
             Ok(FinishTxn::WaitingRetry) => {
+                self.close_attempt_update(&execution_id, pending.attempt_no);
                 self.bump_execution_revision(&execution_id);
                 self.runtimes
                     .lock()
@@ -3041,6 +3394,7 @@ impl TaskServiceInner {
                     .remove(&execution_id);
             }
             Ok(FinishTxn::Terminal { registration_id }) => {
+                self.close_attempt_update(&execution_id, pending.attempt_no);
                 self.bump_execution_revision(&execution_id);
                 self.runtimes
                     .lock()
