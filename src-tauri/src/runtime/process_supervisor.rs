@@ -25,9 +25,9 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -50,6 +50,11 @@ pub const JOB_TERMINATED_EXIT_CODE: u32 = 0xC000_013A;
 /// Exit code used when a still-suspended process is torn down after a failed
 /// job assignment or resume; it never executes script code.
 pub const LAUNCH_FAILURE_EXIT_CODE: u32 = 1;
+/// After a natural main-process exit, the output drainers wait at most this
+/// long for descendants to close the inherited stdout/stderr pipes before the
+/// owned Job Object is terminated and the readers are joined. The window must
+/// stay comfortably above the 600 ms late-output fixture.
+pub const NATURAL_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MAX_COMMAND_LINE_UTF16: usize = 32_767;
 const MAX_LAUNCH_ARGS: usize = 128;
@@ -581,15 +586,80 @@ fn build_environment_block(
     Ok(block)
 }
 
+/// Coordinates bounded waiting for the two drain threads without busy polling.
+struct ReaderTracker {
+    finished: Mutex<usize>,
+    done: Condvar,
+    total: usize,
+}
+
+impl ReaderTracker {
+    fn new(total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            finished: Mutex::new(0),
+            done: Condvar::new(),
+            total,
+        })
+    }
+
+    fn mark_finished(&self) {
+        let mut finished = self
+            .finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *finished += 1;
+        self.done.notify_all();
+    }
+
+    /// Block until every reader reached EOF or `deadline` elapses. Returns
+    /// `true` when all readers finished.
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let mut finished = self
+            .finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if *finished >= self.total {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, timeout) = self
+                .done
+                .wait_timeout(finished, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            finished = guard;
+            if timeout.timed_out() && *finished < self.total {
+                return false;
+            }
+        }
+    }
+}
+
+/// Marks the reader as finished even if its thread unwinds.
+struct ReaderDoneGuard(Arc<ReaderTracker>);
+
+impl Drop for ReaderDoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_finished();
+    }
+}
+
 fn spawn_reader(
     stream: Stream,
     file: File,
     log: Option<Arc<Mutex<LogWriter>>>,
     observer: Option<LineObserver>,
+    tracker: Arc<ReaderTracker>,
 ) -> io::Result<JoinHandle<DrainStats>> {
     std::thread::Builder::new()
         .name(format!("pm-drain-{stream}"))
-        .spawn(move || drain_stream(stream, file, log, observer))
+        .spawn(move || {
+            let _done = ReaderDoneGuard(tracker);
+            drain_stream(stream, file, log, observer)
+        })
 }
 
 fn drain_stream(
@@ -851,8 +921,14 @@ fn spawn_with_backend(
     let grace_period = spec.grace_period;
     let stdout_file = File::from(stdout_read);
     let stderr_file = File::from(stderr_read);
-    let stdout_thread = match spawn_reader(Stream::Stdout, stdout_file, log.clone(), observer.clone())
-    {
+    let reader_tracker = ReaderTracker::new(2);
+    let stdout_thread = match spawn_reader(
+        Stream::Stdout,
+        stdout_file,
+        log.clone(),
+        observer.clone(),
+        reader_tracker.clone(),
+    ) {
         Ok(thread) => thread,
         Err(error) => {
             let _ = job.terminate(LAUNCH_FAILURE_EXIT_CODE);
@@ -862,7 +938,13 @@ fn spawn_with_backend(
             return Err(LaunchError::ReaderThread(error));
         }
     };
-    let stderr_thread = match spawn_reader(Stream::Stderr, stderr_file, log.clone(), observer) {
+    let stderr_thread = match spawn_reader(
+        Stream::Stderr,
+        stderr_file,
+        log.clone(),
+        observer,
+        reader_tracker.clone(),
+    ) {
         Ok(thread) => thread,
         Err(error) => {
             let _ = job.terminate(LAUNCH_FAILURE_EXIT_CODE);
@@ -881,6 +963,8 @@ fn spawn_with_backend(
         cancel_file,
         grace_period,
         cancel_reason: None,
+        cancel_deadline: None,
+        reader_tracker,
         stdout_thread: Some(stdout_thread),
         stderr_thread: Some(stderr_thread),
         log,
@@ -896,6 +980,10 @@ pub struct ManagedProcess {
     cancel_file: PathBuf,
     grace_period: Duration,
     cancel_reason: Option<CancelReason>,
+    /// Set when the cancel marker is created; the single deadline covers the
+    /// main process and the whole managed tree (including output drain).
+    cancel_deadline: Option<Instant>,
+    reader_tracker: Arc<ReaderTracker>,
     stdout_thread: Option<JoinHandle<DrainStats>>,
     stderr_thread: Option<JoinHandle<DrainStats>>,
     log: Option<Arc<Mutex<LogWriter>>>,
@@ -914,13 +1002,15 @@ impl ManagedProcess {
         self.grace_period
     }
 
-    /// Create the UTF-8 JSON cancel marker atomically (first request wins).
+    /// Create the UTF-8 JSON cancel marker atomically (first request wins) and
+    /// start the grace deadline that covers the whole managed tree.
     pub fn request_cancel(&mut self, reason: CancelReason) -> io::Result<CancelRequest> {
         if let Some(existing) = self.cancel_reason {
             return Ok(CancelRequest::AlreadyRequested(existing));
         }
         write_cancel_file(&self.cancel_file, reason)?;
         self.cancel_reason = Some(reason);
+        self.cancel_deadline = Some(Instant::now() + self.grace_period);
         Ok(CancelRequest::Created(reason))
     }
 
@@ -948,40 +1038,94 @@ impl ManagedProcess {
         Ok(code)
     }
 
-    /// Wait for natural exit, then for reader EOF, and report the outcome.
+    /// Wait for the main process to exit and for output to reach EOF, then
+    /// report the outcome. A natural exit waits for drainers only up to
+    /// [`NATURAL_EXIT_DRAIN_TIMEOUT`] before terminating lingering descendants;
+    /// a wait after [`request_cancel`](Self::request_cancel) is bounded by the
+    /// same grace deadline as [`stop`](Self::stop).
     pub fn wait(self) -> io::Result<ProcessOutcome> {
+        if let Some(deadline) = self.cancel_deadline {
+            return self.finish_cancelled(deadline);
+        }
         let result = unsafe { WaitForSingleObject(raw_handle(&self.process), INFINITE) };
         if result != WAIT_OBJECT_0 {
             return Err(io::Error::last_os_error());
         }
-        let mode = if self.cancel_reason.is_some() {
-            StopMode::Graceful
-        } else {
-            StopMode::Natural
-        };
-        self.finish(mode)
+        let exit_code = self.exit_code()?;
+        // Bounded cleanup: descendants may keep the inherited pipes open after
+        // the main process exited. Wait for EOF within the window; if they are
+        // still alive, terminate only this job's tree, then join the readers.
+        let drain_deadline = Instant::now() + NATURAL_EXIT_DRAIN_TIMEOUT;
+        let _forced = self.drain_or_terminate(drain_deadline)?;
+        self.finish_with_exit_code(exit_code, StopMode::Natural)
     }
 
-    /// Ask the script to stop, wait the grace period, then terminate the owned
-    /// Job Object if the script did not exit in time.
+    /// Ask the script to stop, wait the grace period for the whole managed tree
+    /// (main process plus descendants holding the output pipes), then terminate
+    /// only the owned Job Object if the deadline elapsed.
     pub fn stop(mut self, reason: CancelReason) -> io::Result<ProcessOutcome> {
         self.request_cancel(reason)?;
-        let grace = self.grace_period;
-        if self.wait_for_exit(grace)?.is_some() {
-            return self.finish(StopMode::Graceful);
+        let deadline = match self.cancel_deadline {
+            Some(deadline) => deadline,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "cancel deadline missing after request_cancel",
+                ))
+            }
+        };
+        self.finish_cancelled(deadline)
+    }
+
+    /// Wait for process exit and reader EOF until `deadline`. When the main
+    /// process is still alive at the deadline, or readers have not reached EOF
+    /// because a descendant holds the pipes, terminate the owned Job Object and
+    /// then join both readers. The main process exit code is preserved whenever
+    /// it exited before termination.
+    fn finish_cancelled(self, deadline: Instant) -> io::Result<ProcessOutcome> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (exit_code, forced) = match self.wait_for_exit(remaining)? {
+            Some(code) => {
+                // Parent exited within grace; the same deadline still covers
+                // draining the rest of the managed tree.
+                let forced = self.drain_or_terminate(deadline)?;
+                (code, forced)
+            }
+            None => {
+                // Grace elapsed: terminate only this job, then reap main.
+                self.job.terminate(JOB_TERMINATED_EXIT_CODE)?;
+                let result = unsafe { WaitForSingleObject(raw_handle(&self.process), INFINITE) };
+                if result != WAIT_OBJECT_0 {
+                    return Err(io::Error::last_os_error());
+                }
+                (self.exit_code()?, true)
+            }
+        };
+        let stop_mode = if forced {
+            StopMode::Terminated
+        } else {
+            StopMode::Graceful
+        };
+        self.finish_with_exit_code(exit_code, stop_mode)
+    }
+
+    /// Block (no busy polling) until both readers reach EOF or `deadline`.
+    /// When the deadline elapses first, terminate only the owned Job Object and
+    /// return `true`; pipes then close so the caller's join cannot hang.
+    fn drain_or_terminate(&self, deadline: Instant) -> io::Result<bool> {
+        if self.reader_tracker.wait_until(deadline) {
+            return Ok(false);
         }
-        // doc/02 §9.4 step 4: only the owned Job Object is terminated.
         self.job.terminate(JOB_TERMINATED_EXIT_CODE)?;
-        let result = unsafe { WaitForSingleObject(raw_handle(&self.process), INFINITE) };
-        if result != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
-        }
-        self.finish(StopMode::Terminated)
+        Ok(true)
     }
 
     /// Wait for both readers to reach EOF, flush the log, and build the outcome.
-    fn finish(mut self, stop_mode: StopMode) -> io::Result<ProcessOutcome> {
-        let exit_code = self.exit_code()?;
+    fn finish_with_exit_code(
+        mut self,
+        exit_code: u32,
+        stop_mode: StopMode,
+    ) -> io::Result<ProcessOutcome> {
         let stdout_thread = self.stdout_thread.take();
         let stderr_thread = self.stderr_thread.take();
         let stdout = join_reader(stdout_thread, "stdout")?;
@@ -1730,6 +1874,10 @@ mod tests {
             "wait must block until stdout/stderr reach EOF: {elapsed:?}"
         );
         assert!(
+            elapsed < NATURAL_EXIT_DRAIN_TIMEOUT,
+            "600 ms late output must finish inside the natural drain window: {elapsed:?}"
+        );
+        assert!(
             collector
                 .snapshot()
                 .iter()
@@ -1879,6 +2027,280 @@ mod tests {
         let outcome_b = process_b.stop(CancelReason::User).unwrap();
         assert_eq!(outcome_b.stop_mode, StopMode::Graceful);
         assert_eq!(outcome_b.exit_code, 23);
+    }
+
+    #[test]
+    fn natural_wait_is_bounded_when_descendant_holds_pipes_open() {
+        let _lock = lock_process_tests();
+        let root = TempRoot::new("natural-lingering");
+        let decoy_root = TempRoot::new("natural-lingering-decoy");
+        let ready = root.path().join("ready.txt");
+        let pid_file = root.path().join("grandchild.pid");
+        let decoy_ready = decoy_root.path().join("ready.txt");
+        let spec = fixture_launch(
+            root.path(),
+            "exit_with_lingering_descendant",
+            Duration::from_secs(2),
+            &[
+                ("PM_FIXTURE_READY_FILE", ready.to_string_lossy().into_owned()),
+                ("PM_FIXTURE_PID_FILE", pid_file.to_string_lossy().into_owned()),
+            ],
+        );
+        let decoy_spec = fixture_launch(
+            decoy_root.path(),
+            "cooperate",
+            Duration::from_secs(5),
+            &[(
+                "PM_FIXTURE_READY_FILE",
+                decoy_ready.to_string_lossy().into_owned(),
+            )],
+        );
+        let decoy = spawn(decoy_spec, None, None).unwrap();
+        assert!(wait_until(|| decoy_ready.exists(), Duration::from_secs(10)));
+        let decoy_pid = decoy.pid();
+        assert!(process_alive(decoy_pid));
+        let baseline = current_handle_count();
+
+        let process = spawn(spec, None, None).unwrap();
+        let parent_pid = process.pid();
+        assert!(wait_until(|| pid_file.exists(), Duration::from_secs(10)));
+        let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(process_alive(grandchild_pid));
+        assert!(
+            wait_until(|| !process_alive(parent_pid), Duration::from_secs(5)),
+            "parent should exit on its own before the drain window closes"
+        );
+        let started = Instant::now();
+        let outcome = process.wait().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.stop_mode, StopMode::Natural);
+        assert_eq!(outcome.exit_code, 0, "main exit code must be preserved");
+        assert!(
+            elapsed >= NATURAL_EXIT_DRAIN_TIMEOUT - Duration::from_millis(250),
+            "natural drain window must still allow late output: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "natural wait must be bounded by the drain timeout: {elapsed:?}"
+        );
+        assert!(
+            wait_until(|| !process_alive(grandchild_pid), Duration::from_secs(3)),
+            "lingering descendant must be terminated when the drain window expires"
+        );
+        assert!(process_alive(decoy_pid), "another job must not be terminated");
+        let after = current_handle_count();
+        assert!(
+            after <= baseline + 8,
+            "handles should be released after bounded cleanup: baseline {baseline}, after {after}"
+        );
+        let decoy_outcome = decoy.stop(CancelReason::User).unwrap();
+        assert_eq!(decoy_outcome.stop_mode, StopMode::Graceful);
+    }
+
+    #[test]
+    fn stop_grace_deadline_covers_whole_tree_when_parent_exits_first() {
+        let _lock = lock_process_tests();
+        let root = TempRoot::new("stop-lingering");
+        let decoy_root = TempRoot::new("stop-lingering-decoy");
+        let ready = root.path().join("ready.txt");
+        let pid_file = root.path().join("grandchild.pid");
+        let cleanup_marker = root.path().join("cleanup.json");
+        let decoy_ready = decoy_root.path().join("ready.txt");
+        let grace = Duration::from_millis(600);
+        let spec = fixture_launch(
+            root.path(),
+            "cancel_with_lingering_descendant",
+            grace,
+            &[
+                ("PM_FIXTURE_READY_FILE", ready.to_string_lossy().into_owned()),
+                ("PM_FIXTURE_PID_FILE", pid_file.to_string_lossy().into_owned()),
+                (
+                    "PM_FIXTURE_MARKER",
+                    cleanup_marker.to_string_lossy().into_owned(),
+                ),
+            ],
+        );
+        let cancel_path = spec.cancel_file().to_path_buf();
+        let decoy_spec = fixture_launch(
+            decoy_root.path(),
+            "cooperate",
+            Duration::from_secs(5),
+            &[(
+                "PM_FIXTURE_READY_FILE",
+                decoy_ready.to_string_lossy().into_owned(),
+            )],
+        );
+        let decoy = spawn(decoy_spec, None, None).unwrap();
+        assert!(wait_until(|| decoy_ready.exists(), Duration::from_secs(10)));
+        let decoy_pid = decoy.pid();
+        assert!(process_alive(decoy_pid));
+        let baseline = current_handle_count();
+
+        let process = spawn(spec, None, None).unwrap();
+        assert!(wait_until(
+            || ready.exists() && pid_file.exists(),
+            Duration::from_secs(10)
+        ));
+        let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(process_alive(grandchild_pid));
+        let started = Instant::now();
+        let outcome = process.stop(CancelReason::User).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            outcome.stop_mode,
+            StopMode::Terminated,
+            "the tree exceeded the grace period even though the parent exited"
+        );
+        assert_eq!(outcome.exit_code, 23, "main exit code must be preserved");
+        assert_eq!(outcome.cancel_reason, Some(CancelReason::User));
+        assert!(
+            elapsed >= grace - Duration::from_millis(150),
+            "grace deadline must cover the whole tree: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stop must not wait for a lingering descendant: {elapsed:?}"
+        );
+        let marker: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cleanup_marker).unwrap()).unwrap();
+        assert_eq!(marker["reason"], "user");
+        assert!(cancel_path.exists());
+        assert!(
+            wait_until(|| !process_alive(grandchild_pid), Duration::from_secs(3)),
+            "lingering descendant must be terminated when grace expires"
+        );
+        assert!(process_alive(decoy_pid), "another job must not be terminated");
+        let after = current_handle_count();
+        assert!(
+            after <= baseline + 8,
+            "handles should be released: baseline {baseline}, after {after}"
+        );
+        let decoy_outcome = decoy.stop(CancelReason::User).unwrap();
+        assert_eq!(decoy_outcome.stop_mode, StopMode::Graceful);
+    }
+
+    #[test]
+    fn wait_after_cancel_is_bounded_for_lingering_descendant_and_ignoring_parent() {
+        let _lock = lock_process_tests();
+        let baseline = current_handle_count();
+        let grace = Duration::from_millis(600);
+
+        // (a) Parent exits cooperatively after cancel, but its descendant keeps
+        // the inherited stdout/stderr pipes open past the deadline.
+        {
+            let root = TempRoot::new("wait-cancel-lingering");
+            let ready = root.path().join("ready.txt");
+            let pid_file = root.path().join("grandchild.pid");
+            let cleanup_marker = root.path().join("cleanup.json");
+            let spec = fixture_launch(
+                root.path(),
+                "cancel_with_lingering_descendant",
+                grace,
+                &[
+                    ("PM_FIXTURE_READY_FILE", ready.to_string_lossy().into_owned()),
+                    ("PM_FIXTURE_PID_FILE", pid_file.to_string_lossy().into_owned()),
+                    (
+                        "PM_FIXTURE_MARKER",
+                        cleanup_marker.to_string_lossy().into_owned(),
+                    ),
+                ],
+            );
+            let mut process = spawn(spec, None, None).unwrap();
+            assert!(wait_until(
+                || ready.exists() && pid_file.exists(),
+                Duration::from_secs(10)
+            ));
+            let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(process_alive(grandchild_pid));
+            let started = Instant::now();
+            assert_eq!(
+                process.request_cancel(CancelReason::User).unwrap(),
+                CancelRequest::Created(CancelReason::User)
+            );
+            let outcome = process.wait().unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(outcome.stop_mode, StopMode::Terminated);
+            assert_eq!(outcome.exit_code, 23);
+            assert_eq!(outcome.cancel_reason, Some(CancelReason::User));
+            assert!(
+                cleanup_marker.exists(),
+                "parent must have exited cooperatively before the deadline"
+            );
+            assert!(elapsed >= grace - Duration::from_millis(150), "{elapsed:?}");
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "wait after cancel must be bounded: {elapsed:?}"
+            );
+            assert!(wait_until(
+                || !process_alive(grandchild_pid),
+                Duration::from_secs(3)
+            ));
+        }
+
+        // (b) Parent ignores cancel and keeps the pipes open itself.
+        {
+            let root = TempRoot::new("wait-cancel-ignore");
+            let ready = root.path().join("ready.txt");
+            let pid_file = root.path().join("grandchild.pid");
+            let spec = fixture_launch(
+                root.path(),
+                "ignore_cancel_with_lingering_descendant",
+                grace,
+                &[
+                    ("PM_FIXTURE_READY_FILE", ready.to_string_lossy().into_owned()),
+                    ("PM_FIXTURE_PID_FILE", pid_file.to_string_lossy().into_owned()),
+                ],
+            );
+            let mut process = spawn(spec, None, None).unwrap();
+            let parent_pid = process.pid();
+            assert!(wait_until(
+                || ready.exists() && pid_file.exists(),
+                Duration::from_secs(10)
+            ));
+            let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let started = Instant::now();
+            assert_eq!(
+                process.request_cancel(CancelReason::Timeout).unwrap(),
+                CancelRequest::Created(CancelReason::Timeout)
+            );
+            let outcome = process.wait().unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(outcome.stop_mode, StopMode::Terminated);
+            assert_eq!(outcome.exit_code, JOB_TERMINATED_EXIT_CODE);
+            assert_eq!(outcome.cancel_reason, Some(CancelReason::Timeout));
+            assert!(elapsed >= grace - Duration::from_millis(150), "{elapsed:?}");
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "wait after cancel must not block on an ignoring parent: {elapsed:?}"
+            );
+            assert!(!process_alive(parent_pid));
+            assert!(wait_until(
+                || !process_alive(grandchild_pid),
+                Duration::from_secs(3)
+            ));
+        }
+
+        let after = current_handle_count();
+        assert!(
+            after <= baseline + 8,
+            "handles should be released after bounded waits: baseline {baseline}, after {after}"
+        );
     }
 
     #[test]
@@ -2214,6 +2636,70 @@ mod tests {
                 let _ = grandchild.kill();
                 let _ = grandchild.wait();
                 fixture_exit(94);
+            }
+            "linger" => {
+                // Bounded self-exit (7 s) so buggy supervision cannot hang the suite.
+                let pid_file = required_env("PM_FIXTURE_PID_FILE");
+                fs::write(&pid_file, std::process::id().to_string()).expect("write pid");
+                if let Ok(ready) = std::env::var("PM_FIXTURE_READY_FILE") {
+                    let _ = fs::write(&ready, b"ready");
+                }
+                fixture_write(&mut std::io::stdout(), "out:linger\n");
+                let lifetime = std::env::var("PM_FIXTURE_LINGER_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(7_000);
+                std::thread::sleep(Duration::from_millis(lifetime));
+                fixture_exit(0);
+            }
+            "exit_with_lingering_descendant" => {
+                let pid_file = required_env("PM_FIXTURE_PID_FILE");
+                let ready = required_env("PM_FIXTURE_READY_FILE");
+                let _grandchild =
+                    spawn_grandchild("linger", &[("PM_FIXTURE_PID_FILE", &pid_file)]);
+                wait_until(|| Path::new(&pid_file).exists(), Duration::from_secs(5));
+                fs::write(&ready, b"ready").expect("write ready");
+                fixture_write(&mut std::io::stdout(), "out:parent\n");
+                fixture_exit(0);
+            }
+            "cancel_with_lingering_descendant" => {
+                let cancel = required_env("PM_CANCEL_FILE");
+                let ready = required_env("PM_FIXTURE_READY_FILE");
+                let pid_file = required_env("PM_FIXTURE_PID_FILE");
+                let _grandchild =
+                    spawn_grandchild("linger", &[("PM_FIXTURE_PID_FILE", &pid_file)]);
+                wait_until(|| Path::new(&pid_file).exists(), Duration::from_secs(5));
+                fs::write(&ready, b"ready").expect("write ready");
+                fixture_write(&mut std::io::stdout(), "out:ready\n");
+                let start = Instant::now();
+                loop {
+                    if Path::new(&cancel).exists() {
+                        let content = fs::read_to_string(&cancel).unwrap_or_default();
+                        if let Ok(marker) = std::env::var("PM_FIXTURE_MARKER") {
+                            fs::write(&marker, content.as_bytes())
+                                .expect("write cleanup marker");
+                        }
+                        fixture_write(&mut std::io::stdout(), "out:cleanup\n");
+                        fixture_exit(23);
+                    }
+                    if start.elapsed() > Duration::from_secs(30) {
+                        fixture_exit(99);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            "ignore_cancel_with_lingering_descendant" => {
+                let ready = required_env("PM_FIXTURE_READY_FILE");
+                let pid_file = required_env("PM_FIXTURE_PID_FILE");
+                let mut grandchild =
+                    spawn_grandchild("linger", &[("PM_FIXTURE_PID_FILE", &pid_file)]);
+                wait_until(|| Path::new(&pid_file).exists(), Duration::from_secs(5));
+                fs::write(&ready, b"ready").expect("write ready");
+                fixture_write(&mut std::io::stdout(), "out:ready\n");
+                std::thread::sleep(Duration::from_millis(7_000));
+                let _ = grandchild.kill();
+                let _ = grandchild.wait();
+                fixture_exit(90);
             }
             "late_parent" => {
                 let _grandchild = spawn_grandchild("late", &[]);
