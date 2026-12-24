@@ -173,8 +173,10 @@ struct Subscription {
     execution_id: String,
     request_id: String,
     callback: WatchCallback,
+    /// True once the authoritative initial read was authorized and merged.
+    initialized: bool,
     activated: bool,
-    last_offered_revision: u64,
+    last_offered_revision: Option<u64>,
     last_delivered: Option<ExecutionSnapshot>,
     pending: Option<ExecutionSnapshot>,
     in_flight: bool,
@@ -187,6 +189,8 @@ struct RequestWatchInner {
     authorizer: Arc<dyn WatchAuthorizer>,
     clock: Arc<dyn Clock>,
     listener_id: AtomicU64,
+    #[cfg(test)]
+    subscribe_after_read_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Drop for RequestWatchInner {
@@ -284,6 +288,8 @@ impl RequestWatch {
             authorizer,
             clock,
             listener_id: AtomicU64::new(0),
+            #[cfg(test)]
+            subscribe_after_read_hook: Mutex::new(None),
         });
         let weak = Arc::downgrade(&inner);
         let listener_id = tasks.add_execution_listener(Arc::new(move |execution_id: &str| {
@@ -302,6 +308,11 @@ impl RequestWatch {
 
     /// Register and buffer a subscription. The first snapshot is delivered
     /// only after [`RequestWatch::activate`] (handle hand-off barrier).
+    ///
+    /// A placeholder is registered and reserved *before* the authoritative
+    /// snapshot read, so an update (including a terminal snapshot) committed
+    /// between the read and activation is buffered and merged by revision.
+    /// The placeholder is released on any read/authorization/setup failure.
     pub fn subscribe(
         &self,
         caller: WatchCaller,
@@ -313,21 +324,6 @@ impl RequestWatch {
                 "executionId must be a non-empty string",
             ));
         }
-        let snapshot = match self.inner.tasks.get_execution(execution_id) {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
-                return Err(WatchError::not_found(format!(
-                    "execution `{execution_id}` was not found"
-                )))
-            }
-            Err(error) => {
-                return Err(WatchError::new(
-                    WatchErrorCode::InternalError,
-                    error.to_string(),
-                ))
-            }
-        };
-        self.inner.authorize_initial(&caller, &snapshot)?;
         let handle = {
             let mut state = self
                 .inner
@@ -353,13 +349,14 @@ impl RequestWatch {
             let subscription = Subscription {
                 id,
                 caller: caller.clone(),
-                execution_id: snapshot.execution_id.clone(),
-                request_id: snapshot.request_id.clone(),
+                execution_id: execution_id.to_string(),
+                request_id: String::new(),
                 callback,
+                initialized: false,
                 activated: false,
-                last_offered_revision: snapshot.revision,
+                last_offered_revision: None,
                 last_delivered: None,
-                pending: Some(snapshot),
+                pending: None,
                 in_flight: false,
                 last_progress_emit_at: None,
             };
@@ -367,7 +364,7 @@ impl RequestWatch {
             WatchHandle { id, caller }
         };
         self.inner.shared.cv.notify_all();
-        Ok(handle)
+        self.inner.complete_subscription(&handle, execution_id)
     }
 
     pub fn activate(&self, handle: &WatchHandle) -> Result<bool, WatchError> {
@@ -437,6 +434,7 @@ impl RequestWatch {
             state
                 .subs
                 .values()
+                .filter(|sub| sub.initialized)
                 .map(|sub| {
                     (
                         sub.id,
@@ -460,7 +458,10 @@ impl RequestWatch {
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.subs.remove(&id).map(|sub| sub.callback)
+                    state
+                        .subs
+                        .remove(&id)
+                        .and_then(|sub| sub.activated.then_some(sub.callback))
                 };
                 if let Some(callback) = callback {
                     removals.push((callback, code));
@@ -503,7 +504,7 @@ impl RequestWatch {
 
     /// Disconnected transport: send a `cancelled` error frame then release.
     pub fn cancel_mount(&self, mount_id: &str, message: &str) -> usize {
-        let callbacks: Vec<WatchCallback> = {
+        let (count, callbacks): (usize, Vec<WatchCallback>) = {
             let mut state = self
                 .inner
                 .shared
@@ -516,11 +517,19 @@ impl RequestWatch {
                 .filter(|sub| sub.caller.mount_id == mount_id)
                 .map(|sub| sub.id)
                 .collect();
-            ids.into_iter()
-                .filter_map(|id| state.subs.remove(&id).map(|sub| sub.callback))
-                .collect()
+            let mut callbacks = Vec::new();
+            for id in &ids {
+                if let Some(sub) = state.subs.remove(id) {
+                    // No callback may fire before the handle is delivered and
+                    // activated; unactivated setup placeholders are dropped
+                    // silently and quota is released.
+                    if sub.activated {
+                        callbacks.push(sub.callback);
+                    }
+                }
+            }
+            (ids.len(), callbacks)
         };
-        let count = callbacks.len();
         if count > 0 {
             self.inner.shared.cv.notify_all();
             for callback in callbacks {
@@ -564,9 +573,131 @@ impl RequestWatch {
             .filter(|sub| sub.caller.mount_id == mount_id)
             .count()
     }
+
+    #[cfg(test)]
+    fn set_subscribe_after_read_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .inner
+            .subscribe_after_read_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
 }
 
 impl RequestWatchInner {
+    #[cfg(test)]
+    fn run_subscribe_after_read_hook(&self) {
+        let hook = self
+            .subscribe_after_read_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn release_setup_placeholder(&self, handle: &WatchHandle) {
+        let removed = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match state.subs.get(&handle.id) {
+                Some(sub) if sub.caller == handle.caller && !sub.initialized => {
+                    state.subs.remove(&handle.id).is_some()
+                }
+                _ => false,
+            }
+        };
+        if removed {
+            self.shared.cv.notify_all();
+        }
+    }
+
+    fn complete_subscription(
+        &self,
+        handle: &WatchHandle,
+        execution_id: &str,
+    ) -> Result<WatchHandle, WatchError> {
+        let snapshot = match self.tasks.get_execution(execution_id) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                self.release_setup_placeholder(handle);
+                return Err(WatchError::not_found(format!(
+                    "execution `{execution_id}` was not found"
+                )));
+            }
+            Err(error) => {
+                self.release_setup_placeholder(handle);
+                return Err(WatchError::new(
+                    WatchErrorCode::InternalError,
+                    error.to_string(),
+                ));
+            }
+        };
+        #[cfg(test)]
+        self.run_subscribe_after_read_hook();
+        if let Err(error) = self.authorize_initial(&handle.caller, &snapshot) {
+            self.release_setup_placeholder(handle);
+            return Err(error);
+        }
+
+        let outcome = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mismatch = match state.subs.get(&handle.id) {
+                Some(sub) if sub.caller == handle.caller && !sub.initialized => sub
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id != snapshot.request_id),
+                _ => {
+                    return Err(WatchError::new(
+                        WatchErrorCode::Cancelled,
+                        "subscription setup was cancelled",
+                    ))
+                }
+            };
+            if mismatch {
+                state.subs.remove(&handle.id);
+                Err(WatchError::new(
+                    WatchErrorCode::Cancelled,
+                    "subscription setup observed a mismatched execution",
+                ))
+            } else {
+                let sub = state
+                    .subs
+                    .get_mut(&handle.id)
+                    .expect("placeholder checked above");
+                // Merge the authoritative read with anything buffered while
+                // it was in flight; keep the highest revision (including 0)
+                // so a stale read never overwrites a newer terminal update.
+                let keep_pending = sub
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.revision >= snapshot.revision);
+                if !keep_pending {
+                    sub.pending = Some(snapshot.clone());
+                }
+                sub.last_offered_revision = match (sub.last_offered_revision, snapshot.revision) {
+                    (Some(last), revision) => Some(last.max(revision)),
+                    (None, revision) => Some(revision),
+                };
+                sub.request_id = snapshot.request_id.clone();
+                sub.initialized = true;
+                Ok(handle.clone())
+            }
+        };
+        if outcome.is_ok() {
+            self.shared.cv.notify_all();
+        }
+        outcome
+    }
+
     fn authorize_initial(
         &self,
         caller: &WatchCaller,
@@ -645,15 +776,18 @@ impl RequestWatchInner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for sub in state.subs.values_mut() {
-                if sub.execution_id != snapshot.execution_id
-                    || sub.request_id != snapshot.request_id
-                {
+                if sub.execution_id != snapshot.execution_id {
                     continue;
                 }
-                if snapshot.revision <= sub.last_offered_revision {
+                if sub.initialized && sub.request_id != snapshot.request_id {
                     continue;
                 }
-                sub.last_offered_revision = snapshot.revision;
+                if let Some(last) = sub.last_offered_revision {
+                    if snapshot.revision <= last {
+                        continue;
+                    }
+                }
+                sub.last_offered_revision = Some(snapshot.revision);
                 sub.pending = Some(snapshot.clone());
             }
         }
@@ -666,7 +800,7 @@ impl RequestWatchInner {
         code: WatchErrorCode,
         message: &str,
     ) -> usize {
-        let callbacks: Vec<WatchCallback> = {
+        let (count, callbacks): (usize, Vec<WatchCallback>) = {
             let mut state = self
                 .shared
                 .state
@@ -678,11 +812,18 @@ impl RequestWatchInner {
                 .filter(|sub| sub.execution_id == execution_id)
                 .map(|sub| sub.id)
                 .collect();
-            ids.into_iter()
-                .filter_map(|id| state.subs.remove(&id).map(|sub| sub.callback))
-                .collect()
+            let mut callbacks = Vec::new();
+            for id in &ids {
+                if let Some(sub) = state.subs.remove(id) {
+                    // Unactivated setup placeholders must not receive any
+                    // callback before the handle is activated.
+                    if sub.activated {
+                        callbacks.push(sub.callback);
+                    }
+                }
+            }
+            (ids.len(), callbacks)
         };
-        let count = callbacks.len();
         if count > 0 {
             self.shared.cv.notify_all();
             for callback in callbacks {
@@ -703,7 +844,7 @@ impl RequestWatchInner {
                 let mut selected: Option<SelectedDelivery> = None;
                 let mut next_due: Option<DateTime<Utc>> = None;
                 for sub in state.subs.values_mut() {
-                    if !sub.activated || sub.in_flight {
+                    if !sub.initialized || !sub.activated || sub.in_flight {
                         continue;
                     }
                     let Some(snapshot) = sub.pending.clone() else {
@@ -1824,6 +1965,309 @@ mod tests {
         let value = serde_json::to_value(&error).unwrap();
         assert_eq!(value["type"], "error");
         assert_eq!(value["code"], "acl_denied");
+        cleanup(&f, &[exec]);
+    }
+
+    #[test]
+    fn terminal_committed_between_initial_read_and_activation_is_delivered_once() {
+        let f = fixture("b1-read-race");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let hook = {
+            let executor = f.executor.clone();
+            let service = f.service.clone();
+            let exec = exec.clone();
+            Arc::new(move || {
+                executor.release(&exec, ExecutorOutcome::Exited { exit_code: 0 });
+                wait_for_execution(&service, &exec, |s| s.status.is_terminal());
+            })
+        };
+        f.watch.set_subscribe_after_read_hook(Some(hook));
+        let (cb, rx) = channel_callback();
+        let result = f.watch.subscribe(caller.clone(), &exec, cb);
+        f.watch.set_subscribe_after_read_hook(None);
+        let handle = result.unwrap();
+
+        assert!(
+            rx.try_recv().is_err(),
+            "no callback may fire before the handle is delivered and activated"
+        );
+        assert!(f.watch.activate(&handle).unwrap());
+        let frame = snapshot_of(expect_frame(&rx));
+        assert_eq!(frame.execution_id, exec);
+        assert_eq!(frame.status, ExecutionState::Succeeded);
+        assert!(frame.status.is_terminal());
+        assert!(frame.finished_at.is_some());
+        assert!(
+            rx.recv_timeout(StdDuration::from_millis(80)).is_err(),
+            "the terminal snapshot must be delivered exactly once"
+        );
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        assert!(!f.watch.unsubscribe(&handle));
+    }
+
+    struct BlockingAuth {
+        entered: Mutex<bool>,
+        entered_cv: Condvar,
+        released: Mutex<bool>,
+        released_cv: Condvar,
+    }
+
+    impl BlockingAuth {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Mutex::new(false),
+                entered_cv: Condvar::new(),
+                released: Mutex::new(false),
+                released_cv: Condvar::new(),
+            })
+        }
+
+        fn wait_entered(&self) {
+            let deadline = Instant::now() + StdDuration::from_secs(3);
+            let mut entered = self.entered.lock().unwrap();
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!("authorizer was not entered");
+                }
+                let (guard, _) = self
+                    .entered_cv
+                    .wait_timeout(entered, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                entered = guard;
+            }
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.released_cv.notify_all();
+        }
+    }
+
+    impl WatchAuthorizer for BlockingAuth {
+        fn access(
+            &self,
+            _caller: &WatchCaller,
+            _registration_id: &str,
+        ) -> Result<WatchAccess, WatchError> {
+            {
+                let mut entered = self.entered.lock().unwrap();
+                *entered = true;
+                self.entered_cv.notify_all();
+            }
+            let mut released = self.released.lock().unwrap();
+            while !*released {
+                released = self
+                    .released_cv
+                    .wait(released)
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+            Ok(WatchAccess::Read)
+        }
+    }
+
+    #[test]
+    fn subscribe_holds_no_state_lock_across_authorizer_or_db() {
+        let f = fixture("no-lock");
+        let caller = plugin_caller("m1", "plugin-a");
+        let (_req, exec) = submit_running(&f, &caller);
+        let auth = BlockingAuth::new();
+        let watch = RequestWatch::new(f.service.clone(), auth.clone(), f.clock.clone());
+        let (cb, rx) = channel_callback();
+        let subscribe_watch = watch.clone();
+        let subscribe_caller = caller.clone();
+        let subscribe_exec = exec.clone();
+        let subscriber = std::thread::spawn(move || {
+            subscribe_watch.subscribe(subscribe_caller, &subscribe_exec, cb)
+        });
+        auth.wait_entered();
+
+        // While the authorizer is blocked, the placeholder is reserved and
+        // observable without waiting on any subscription lock.
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let probe_watch = watch.clone();
+        std::thread::spawn(move || {
+            let _ = probe_tx.send(probe_watch.active_subscription_count());
+        });
+        let while_blocked = probe_rx.recv_timeout(StdDuration::from_millis(200)).ok();
+        auth.release();
+        let handle = subscriber.join().unwrap().unwrap();
+        assert_eq!(
+            while_blocked,
+            Some(1),
+            "subscription state lock must not be held across authorizer/DB calls"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no callback may fire before activate"
+        );
+        assert!(watch.activate(&handle).unwrap());
+        let frame = snapshot_of(expect_frame(&rx));
+        assert_eq!(frame.execution_id, exec);
+        watch.release_mount(&caller.mount_id);
+        cleanup(&f, &[exec]);
+    }
+
+    #[test]
+    fn initial_revision_zero_is_accepted_merged_and_delivered() {
+        let f = fixture("rev0");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let components = TaskComponents::new()
+            .with_clock(f.clock.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer))
+            .with_executor(f.executor.clone());
+        let restarted = f._env.service(components);
+        let watch = RequestWatch::new(restarted, f.auth.clone(), f.clock.clone());
+        let (cb, rx) = channel_callback();
+        let handle = watch.subscribe(caller.clone(), &exec, cb).unwrap();
+        assert!(watch.activate(&handle).unwrap());
+        let first = snapshot_of(expect_frame(&rx));
+        assert_eq!(first.execution_id, exec);
+        assert_eq!(
+            first.revision, 0,
+            "initial revision 0 must not be treated as a missing sentinel"
+        );
+        assert_eq!(first.status, ExecutionState::Running);
+
+        let mut next = first.clone();
+        next.revision = 1;
+        next.stage = Some(StageInfo {
+            phase: Some("phase".into()),
+            message: Some("next".into()),
+        });
+        watch.offer_snapshot(next.clone());
+        watch.pump();
+        let received = snapshot_of(expect_frame(&rx));
+        assert_eq!(received.revision, 1);
+        assert_eq!(received.stage, next.stage);
+
+        watch.offer_snapshot(first);
+        watch.pump();
+        assert!(
+            rx.recv_timeout(StdDuration::from_millis(80)).is_err(),
+            "revision 0 must not overwrite a newer revision"
+        );
+        watch.release_mount(&caller.mount_id);
+        assert_eq!(watch.active_subscription_count(), 0);
+        cleanup(&f, &[exec]);
+    }
+
+    #[test]
+    fn setup_failures_release_reservation_and_quota_without_callbacks() {
+        let f = fixture("setup-fail");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let noop: WatchCallback = Arc::new(|_| {});
+
+        for _ in 0..40 {
+            let err = f
+                .watch
+                .subscribe(caller.clone(), "missing-exec", noop.clone())
+                .unwrap_err();
+            assert_eq!(err.code, WatchErrorCode::NotFound);
+            assert_eq!(f.watch.active_subscription_count(), 0);
+            assert_eq!(f.watch.active_subscriptions_for_mount("m1"), 0);
+        }
+
+        for _ in 0..(MAX_SUBSCRIPTIONS_PER_MOUNT - 1) {
+            f.watch
+                .subscribe(caller.clone(), &exec, noop.clone())
+                .unwrap();
+        }
+        assert_eq!(
+            f.watch.active_subscriptions_for_mount("m1"),
+            MAX_SUBSCRIPTIONS_PER_MOUNT - 1
+        );
+        let err = f
+            .watch
+            .subscribe(caller.clone(), "missing-exec", noop.clone())
+            .unwrap_err();
+        assert_eq!(err.code, WatchErrorCode::NotFound);
+        assert_eq!(
+            f.watch.active_subscriptions_for_mount("m1"),
+            MAX_SUBSCRIPTIONS_PER_MOUNT - 1,
+            "failed read must release the reserved slot"
+        );
+        let other = plugin_caller("m1", "plugin-b");
+        f.auth.grant(&other, &f.reg, WatchAccess::TriggerOwned);
+        let err = f.watch.subscribe(other, &exec, noop.clone()).unwrap_err();
+        assert_eq!(err.code, WatchErrorCode::NotFound);
+        assert_eq!(
+            f.watch.active_subscriptions_for_mount("m1"),
+            MAX_SUBSCRIPTIONS_PER_MOUNT - 1,
+            "failed authorization must release the reserved slot"
+        );
+        let last = f.watch.subscribe(caller.clone(), &exec, noop.clone()).unwrap();
+        assert_eq!(
+            f.watch.active_subscriptions_for_mount("m1"),
+            MAX_SUBSCRIPTIONS_PER_MOUNT
+        );
+        assert!(f.watch.unsubscribe(&last));
+        assert_eq!(
+            f.watch.release_mount(&caller.mount_id),
+            MAX_SUBSCRIPTIONS_PER_MOUNT - 1
+        );
+        assert_eq!(f.watch.active_subscription_count(), 0);
+
+        let mount = caller.mount_id.clone();
+        let watch = f.watch.clone();
+        f.watch.set_subscribe_after_read_hook(Some(Arc::new(move || {
+            watch.release_mount(&mount);
+        })));
+        let (cb, rx) = channel_callback();
+        let result = f.watch.subscribe(caller.clone(), &exec, cb);
+        f.watch.set_subscribe_after_read_hook(None);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, WatchErrorCode::Cancelled);
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        assert!(rx.try_recv().is_err());
+
+        let watch = f.watch.clone();
+        let exec_hook = exec.clone();
+        f.watch.set_subscribe_after_read_hook(Some(Arc::new(move || {
+            watch.history_cleaned(&exec_hook);
+        })));
+        let (cb, rx) = channel_callback();
+        let result = f.watch.subscribe(caller.clone(), &exec, cb);
+        f.watch.set_subscribe_after_read_hook(None);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, WatchErrorCode::Cancelled);
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        assert!(rx.try_recv().is_err());
+
+        let mount = caller.mount_id.clone();
+        let watch = f.watch.clone();
+        f.watch.set_subscribe_after_read_hook(Some(Arc::new(move || {
+            watch.cancel_mount(&mount, "disconnected");
+        })));
+        let (cb, rx) = channel_callback();
+        let result = f.watch.subscribe(caller.clone(), &exec, cb);
+        f.watch.set_subscribe_after_read_hook(None);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, WatchErrorCode::Cancelled);
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        assert!(rx.try_recv().is_err());
+
+        let caller2 = plugin_caller("m2", "plugin-a");
+        f.auth.grant(&caller2, &f.reg, WatchAccess::Read);
+        let auth = f.auth.clone();
+        let hook_caller = caller2.clone();
+        let reg = f.reg.clone();
+        f.watch.set_subscribe_after_read_hook(Some(Arc::new(move || {
+            auth.revoke(&hook_caller, &reg);
+        })));
+        let (cb, rx) = channel_callback();
+        let result = f.watch.subscribe(caller2, &exec, cb);
+        f.watch.set_subscribe_after_read_hook(None);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, WatchErrorCode::AclDenied);
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        assert!(rx.try_recv().is_err());
         cleanup(&f, &[exec]);
     }
 }
