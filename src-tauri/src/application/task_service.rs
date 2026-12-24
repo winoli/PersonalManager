@@ -42,7 +42,8 @@ use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -283,6 +284,10 @@ pub struct AttemptJob {
     pub trigger_type: TriggerType,
     pub timeout_seconds: Option<u64>,
     pub stop_grace_seconds: u64,
+    /// Retained handle to the `context.json` created for this attempt; the
+    /// cleanup phase overwrites through this handle instead of following a
+    /// replaced path.
+    pub context: Arc<RunContextFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,14 +567,25 @@ impl Default for TaskComponents {
 #[derive(Clone)]
 struct FrozenInput {
     canonical: Zeroizing<Vec<u8>>,
+    /// Package generation frozen at admission; retries must not run a newer
+    /// package generation (doc/03 §30.2).
+    package_generation: i64,
+    /// Authorization revision frozen at admission; retries re-verify it.
+    authorization_revision: i64,
 }
 
 impl FrozenInput {
-    fn from_resolved(resolved: &Map<String, Value>) -> Result<Self, TaskError> {
+    fn from_resolved(
+        resolved: &Map<String, Value>,
+        package_generation: i64,
+        authorization_revision: i64,
+    ) -> Result<Self, TaskError> {
         let bytes = serde_json::to_vec(resolved)
             .map_err(|e| TaskError::new(TaskErrorCode::Internal, e.to_string()))?;
         Ok(Self {
             canonical: Zeroizing::new(bytes),
+            package_generation,
+            authorization_revision,
         })
     }
 
@@ -756,10 +772,290 @@ fn redacted_inputs_digest(resolved: &Map<String, Value>) -> String {
     json!({ "keys": resolved.keys().collect::<Vec<_>>() }).to_string()
 }
 
-fn cleanup_run_dir(run_dir: &Path) {
-    let _ = fs::remove_file(run_dir.join("context.json"));
-    let _ = fs::remove_file(run_dir.join("cancel.requested"));
-    let _ = fs::remove_dir_all(run_dir);
+/// Failure of a run-context scrub/delete step. Messages never contain
+/// context contents or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextCleanupError {
+    pub operation: &'static str,
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl fmt::Display for ContextCleanupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} `{}` failed: {}",
+            self.operation,
+            self.path.display(),
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for ContextCleanupError {}
+
+fn cleanup_error(operation: &'static str, path: &Path, error: impl fmt::Display) -> ContextCleanupError {
+    ContextCleanupError {
+        operation,
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    }
+}
+
+fn metadata_is_link(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (metadata.file_attributes() & 0x400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn remove_file_if_exists(path: &Path, operation: &'static str) -> Result<(), ContextCleanupError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(cleanup_error(operation, path, error)),
+    }
+}
+
+/// Overwrite exactly `length` bytes from the start with zeros and flush them
+/// to disk. Error messages contain only the operation, path and OS error.
+fn overwrite_file_with_zeros(
+    file: &mut File,
+    length: u64,
+    path: &Path,
+) -> Result<(), ContextCleanupError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| cleanup_error("seek context.json", path, error))?;
+    let zeros = [0u8; 8192];
+    let mut remaining = length;
+    while remaining > 0 {
+        let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
+        file.write_all(&zeros[..chunk])
+            .map_err(|error| cleanup_error("overwrite context.json", path, error))?;
+        remaining -= chunk as u64;
+    }
+    file.flush()
+        .map_err(|error| cleanup_error("flush context.json", path, error))?;
+    file.sync_all()
+        .map_err(|error| cleanup_error("sync context.json", path, error))?;
+    Ok(())
+}
+
+/// `context.json` created for one run, with its original handle retained so
+/// cleanup overwrites the exact file this run wrote even if the path was
+/// replaced by a link to another file.
+#[derive(Debug)]
+pub struct RunContextFile {
+    path: PathBuf,
+    original_len: u64,
+    file: Mutex<Option<File>>,
+}
+
+impl RunContextFile {
+    fn create(path: &Path, contents: &[u8]) -> Result<Arc<Self>, ContextCleanupError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| cleanup_error("create context.json", path, error))?;
+        let original_len = contents.len() as u64;
+        let write_result = file
+            .write_all(contents)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
+        if let Err(error) = write_result {
+            let mut rollback_failures = Vec::new();
+            if let Err(cleanup) = overwrite_file_with_zeros(&mut file, original_len, path) {
+                rollback_failures.push(format!("overwrite failed: {cleanup}"));
+            }
+            drop(file);
+            if let Err(cleanup) = remove_file_if_exists(path, "delete context.json after write failure") {
+                rollback_failures.push(format!("delete failed: {cleanup}"));
+            }
+            let suffix = if rollback_failures.is_empty() {
+                String::new()
+            } else {
+                format!("; rollback: {}", rollback_failures.join("; "))
+            };
+            return Err(cleanup_error(
+                "write context.json",
+                path,
+                format!("{error}{suffix}"),
+            ));
+        }
+        Ok(Arc::new(Self {
+            path: path.to_path_buf(),
+            original_len,
+            file: Mutex::new(Some(file)),
+        }))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn original_len(&self) -> u64 {
+        self.original_len
+    }
+
+    /// Unconditionally overwrite the original bytes at their original length,
+    /// sync, close the handle, then remove the path. Idempotent: a second call
+    /// after the handle was consumed only retries removing the path entry and
+    /// never opens a possibly replaced path for overwriting.
+    pub fn scrub_and_remove(&self) -> Result<(), ContextCleanupError> {
+        let mut first_error: Option<ContextCleanupError> = None;
+        let record = |result: Result<(), ContextCleanupError>,
+                          first: &mut Option<ContextCleanupError>| {
+            if let Err(error) = result {
+                if first.is_none() {
+                    *first = Some(error);
+                }
+            }
+        };
+
+        let handle = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut file) = handle {
+            record(
+                overwrite_file_with_zeros(&mut file, self.original_len, &self.path),
+                &mut first_error,
+            );
+            // Close our handle before deleting so the delete-pending state can
+            // complete while the path still refers to the original file.
+            drop(file);
+        }
+        record(
+            remove_file_if_exists(&self.path, "delete context.json"),
+            &mut first_error,
+        );
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Path-only fallback for orphan contexts found during shutdown/recovery.
+/// A path replaced by a symlink/reparse point is never opened or overwritten:
+/// only the link entry itself is removed.
+fn scrub_context_path(context_path: &Path) -> Result<(), ContextCleanupError> {
+    let metadata = match fs::symlink_metadata(context_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(cleanup_error("inspect context.json", context_path, error)),
+    };
+    if metadata_is_link(&metadata) {
+        return remove_file_if_exists(context_path, "delete context.json link");
+    }
+    let length = metadata.len();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(context_path)
+        .map_err(|error| cleanup_error("open context.json", context_path, error))?;
+    let overwrite = overwrite_file_with_zeros(&mut file, length, context_path);
+    drop(file);
+    match overwrite {
+        Ok(()) => remove_file_if_exists(context_path, "delete context.json"),
+        Err(overwrite_error) => match remove_file_if_exists(context_path, "delete context.json") {
+            Ok(()) => Err(overwrite_error),
+            Err(delete_error) => Err(cleanup_error(
+                "cleanup context.json",
+                context_path,
+                format!("{overwrite_error}; delete also failed: {delete_error}"),
+            )),
+        },
+    }
+}
+
+/// Scrub and delete `context.json` found at a known path (shutdown/orphan
+/// recovery). Prefer [`RunContextFile::scrub_and_remove`] when the original
+/// handle from this run is still available.
+pub fn scrub_and_remove_context_path(context_path: &Path) -> Result<(), ContextCleanupError> {
+    scrub_context_path(context_path)
+}
+
+/// Cleanup for one attempt's run directory: scrub the context through its
+/// retained handle, remove the cancel marker and the now-empty directory.
+fn cleanup_attempt_run(
+    context: &RunContextFile,
+    run_dir: &Path,
+) -> Result<(), ContextCleanupError> {
+    let mut first_error: Option<ContextCleanupError> = None;
+    let record =
+        |result: Result<(), ContextCleanupError>, first: &mut Option<ContextCleanupError>| {
+            if let Err(error) = result {
+                if first.is_none() {
+                    *first = Some(error);
+                }
+            }
+        };
+    record(context.scrub_and_remove(), &mut first_error);
+    record(
+        remove_file_if_exists(&run_dir.join("cancel.requested"), "delete cancel marker"),
+        &mut first_error,
+    );
+    match fs::remove_dir(run_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => record(
+            Err(cleanup_error("remove run directory", run_dir, error)),
+            &mut first_error,
+        ),
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Reusable cleanup entry point for shutdown/orphan recovery (Task 3.2):
+/// overwrite `context.json` with zeros at its length, sync, delete it and
+/// remove the run directory. Failures are returned, never silently ignored,
+/// and never contain context contents.
+pub fn scrub_and_remove_run_directory(run_dir: &Path) -> Result<(), ContextCleanupError> {
+    let mut first_error: Option<ContextCleanupError> = None;
+    let record =
+        |result: Result<(), ContextCleanupError>, first: &mut Option<ContextCleanupError>| {
+            if let Err(error) = result {
+                if first.is_none() {
+                    *first = Some(error);
+                }
+            }
+        };
+    record(
+        scrub_context_path(&run_dir.join("context.json")),
+        &mut first_error,
+    );
+    record(
+        remove_file_if_exists(&run_dir.join("cancel.requested"), "delete cancel marker"),
+        &mut first_error,
+    );
+    match fs::remove_dir(run_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => record(
+            Err(cleanup_error("remove run directory", run_dir, error)),
+            &mut first_error,
+        ),
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn trigger_input(request: &TaskRequestRecord) -> Result<TriggerInput, String> {
@@ -842,6 +1138,12 @@ enum DequeueTxn {
         pending: PendingLaunch,
         frozen: FrozenInput,
     },
+}
+
+enum BeginAttemptOutcome {
+    Start(PendingAttempt),
+    Noop,
+    InvalidRetry { registration_id: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,8 +1459,12 @@ impl TaskServiceInner {
                         }
                         Ok(SubmitTxnResult::Started {
                             receipt,
-                            frozen: FrozenInput::from_resolved(&resolved)
-                                .map_err(task_error_to_db)?,
+                            frozen: FrozenInput::from_resolved(
+                                &resolved,
+                                target.package_generation,
+                                target.authorization_revision,
+                            )
+                            .map_err(task_error_to_db)?,
                             pending: PendingLaunch {
                                 execution_id,
                                 request_id,
@@ -1294,8 +1600,12 @@ impl TaskServiceInner {
                         }
                         Ok(SubmitTxnResult::Enqueued {
                             receipt,
-                            frozen: FrozenInput::from_resolved(&resolved)
-                                .map_err(task_error_to_db)?,
+                            frozen: FrozenInput::from_resolved(
+                                &resolved,
+                                target.package_generation,
+                                target.authorization_revision,
+                            )
+                            .map_err(task_error_to_db)?,
                             snapshot: QueuedSnapshot {
                                 registration_id: request.registration_id.clone(),
                                 package_generation: target.package_generation,
@@ -1753,14 +2063,264 @@ impl TaskServiceInner {
         Ok(started)
     }
 
+    /// Re-verify manifest, frozen inputs, executable/working paths and
+    /// required capabilities outside the database lock. Used for both
+    /// dequeue and retry (doc/02 §9.2 step 4, §13.1 v1.3).
+    fn validate_manifest_inputs_and_paths(
+        &self,
+        target: &repo::TaskTarget,
+        frozen: &FrozenInput,
+    ) -> Result<(), RequestReason> {
+        let manifest_json = target
+            .manifest_json
+            .as_deref()
+            .ok_or(RequestReason::ValidationFailed)?;
+        let manifest = match parse_manifest_bytes(manifest_json.as_bytes()) {
+            Ok(manifest) if manifest.kind == ScriptKind::Task => manifest,
+            _ => return Err(RequestReason::ValidationFailed),
+        };
+        if manifest.negotiate(&self.host).is_err() {
+            return Err(RequestReason::ValidationFailed);
+        }
+        let resolved = frozen
+            .resolved()
+            .map_err(|_| RequestReason::ValidationFailed)?;
+        resolve_task_inputs(&manifest, &resolved)
+            .map_err(|_| RequestReason::ValidationFailed)?;
+        let entry = manifest
+            .entry
+            .as_ref()
+            .ok_or(RequestReason::ValidationFailed)?;
+        let package_dir = PathBuf::from(&target.package_path);
+        if !package_dir.is_dir() {
+            return Err(RequestReason::ValidationFailed);
+        }
+        resolve_executable(
+            &package_dir,
+            &entry.executable,
+            &WindowsPathEnv::from_current_process(),
+        )
+        .map_err(|_| RequestReason::ValidationFailed)?;
+        resolve_working_directory(&package_dir, &entry.working_directory)
+            .map_err(|_| RequestReason::ValidationFailed)?;
+        Ok(())
+    }
+
+    /// Retry precheck that runs without holding the database mutex, so the
+    /// authorizer may itself query the database (doc/03 §28.1: retries must
+    /// re-verify the original principal, frozen package generation,
+    /// authorization revision, availability/trust, paths and modules).
+    fn retry_invalid_precheck(
+        &self,
+        pending: &PendingLaunch,
+        frozen: Option<&FrozenInput>,
+    ) -> Result<Option<RequestReason>, DbError> {
+        let Some(request) = repo::load_request(&self.db, &pending.request_id)? else {
+            return Ok(Some(RequestReason::ValidationFailed));
+        };
+        if request.status != RequestStatus::Started
+            || request.execution_id.as_deref() != Some(pending.execution_id.as_str())
+        {
+            return Ok(Some(RequestReason::ValidationFailed));
+        }
+        let Some(target) = repo::load_target(&self.db, &pending.registration_id)? else {
+            return Ok(Some(RequestReason::PackageChanged));
+        };
+        if target.removed_at.is_some() || !target.available {
+            return Ok(Some(RequestReason::PackageChanged));
+        }
+        if !target.trusted {
+            return Ok(Some(RequestReason::AuthorizationChanged));
+        }
+        let Some(frozen) = frozen else {
+            return Ok(Some(RequestReason::ValidationFailed));
+        };
+        if target.package_generation != request.package_generation
+            || target.package_generation != frozen.package_generation
+        {
+            return Ok(Some(RequestReason::PackageChanged));
+        }
+        if target.authorization_revision != frozen.authorization_revision {
+            return Ok(Some(RequestReason::AuthorizationChanged));
+        }
+        let principal = Principal::new(request.principal_type, request.principal_id.clone());
+        if self
+            .authorizer
+            .authorize(&principal, &pending.registration_id)
+            .is_err()
+        {
+            return Ok(Some(RequestReason::AuthorizationChanged));
+        }
+        if let Err(reason) = self.validate_manifest_inputs_and_paths(&target, frozen) {
+            return Ok(Some(reason));
+        }
+        Ok(None)
+    }
+
+    /// Database-only retry recheck executed inside the Attempt-creation
+    /// transaction; never calls the authorizer or the filesystem.
+    fn retry_db_invalid_reason_tx(
+        tx: &rusqlite::Transaction<'_>,
+        pending: &PendingLaunch,
+        frozen: Option<&FrozenInput>,
+    ) -> Result<Option<RequestReason>, DbError> {
+        let Some(request) = repo::load_request_tx(tx, &pending.request_id)? else {
+            return Ok(Some(RequestReason::ValidationFailed));
+        };
+        if request.status != RequestStatus::Started
+            || request.execution_id.as_deref() != Some(pending.execution_id.as_str())
+        {
+            return Ok(Some(RequestReason::ValidationFailed));
+        }
+        let Some(target) = repo::load_target_tx(tx, &pending.registration_id)? else {
+            return Ok(Some(RequestReason::PackageChanged));
+        };
+        if target.removed_at.is_some() || !target.available {
+            return Ok(Some(RequestReason::PackageChanged));
+        }
+        if !target.trusted {
+            return Ok(Some(RequestReason::AuthorizationChanged));
+        }
+        let Some(frozen) = frozen else {
+            return Ok(Some(RequestReason::ValidationFailed));
+        };
+        if target.package_generation != request.package_generation
+            || target.package_generation != frozen.package_generation
+        {
+            return Ok(Some(RequestReason::PackageChanged));
+        }
+        if target.authorization_revision != frozen.authorization_revision {
+            return Ok(Some(RequestReason::AuthorizationChanged));
+        }
+        Ok(None)
+    }
+
+    fn cancel_execution_before_retry_tx(
+        tx: &rusqlite::Transaction<'_>,
+        execution: &mut repo::ExecutionRecord,
+        pending: &PendingLaunch,
+        reason: RequestReason,
+        now_ts: &str,
+    ) -> Result<(), DbError> {
+        let mut machine = ExecutionStateMachine::from_state(execution.state);
+        machine
+            .transition(ExecutionState::Cancelled)
+            .map_err(|error| DbError::Msg(error.to_string()))?;
+        execution.state = ExecutionState::Cancelled;
+        execution.finished_at = Some(now_ts.to_string());
+        execution.next_retry_at = None;
+        execution.failure_reason = Some(FailureReason::UserCancelled);
+        execution.updated_at = now_ts.to_string();
+        repo::update_execution_tx(tx, &pending.execution_id, execution)?;
+        repo::insert_activity_tx(
+            tx,
+            "execution",
+            &pending.execution_id,
+            "execution_cancelled",
+            "Execution cancelled before retry",
+            Some(&json!({
+                "requestId": pending.request_id,
+                "reason": reason.as_str(),
+                "failureReason": repo::failure_reason_str(FailureReason::UserCancelled),
+                "attempt": execution.attempt_count
+            })),
+            now_ts,
+        )?;
+        Ok(())
+    }
+
+    /// Atomically finalize a waiting_retry execution whose retry precheck
+    /// failed. Returns false when the execution is no longer waiting_retry
+    /// (terminal cancellation won or another tick already started it).
+    fn finalize_invalid_retry_locked(
+        &self,
+        pending: &PendingLaunch,
+        reason: RequestReason,
+    ) -> bool {
+        let now_ts = format_ts(self.clock.now());
+        match self.db.with_write_txn(|tx| {
+            let Some(mut execution) = repo::load_execution_tx(tx, &pending.execution_id)? else {
+                return Ok(false);
+            };
+            if execution.state != ExecutionState::WaitingRetry {
+                return Ok(false);
+            }
+            Self::cancel_execution_before_retry_tx(
+                tx,
+                &mut execution,
+                pending,
+                reason,
+                &now_ts,
+            )?;
+            Ok(true)
+        }) {
+            Ok(finalized) => finalized,
+            Err(error) => {
+                tracing::error!(%error, execution_id = %pending.execution_id, "failed to cancel invalid retry");
+                false
+            }
+        }
+    }
+
     fn launch_attempt(self: &Arc<Self>, pending: PendingLaunch) -> bool {
         let lock = self.exec_lock(&pending.execution_id);
         let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let current = match repo::load_execution(&self.db, &pending.execution_id) {
+            Ok(Some(execution)) => execution,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::error!(%error, execution_id = %pending.execution_id, "failed to inspect execution before attempt");
+                return false;
+            }
+        };
+        let first_attempt = match (current.state, current.attempt_count) {
+            (ExecutionState::Starting, 0) => true,
+            (ExecutionState::WaitingRetry, _) => false,
+            _ => return false,
+        };
+        let mut retry_frozen: Option<FrozenInput> = None;
+        if !first_attempt {
+            let frozen = self
+                .frozen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&pending.execution_id)
+                .cloned();
+            let precheck = match self.retry_invalid_precheck(&pending, frozen.as_ref()) {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(%error, execution_id = %pending.execution_id, "failed to re-verify retry");
+                    return false;
+                }
+            };
+            if let Some(reason) = precheck {
+                let finalized = self.finalize_invalid_retry_locked(&pending, reason);
+                if finalized {
+                    self.bump_execution_revision(&pending.execution_id);
+                    self.runtimes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&pending.execution_id);
+                    self.clear_frozen(&pending.execution_id);
+                }
+                drop(guard);
+                if finalized {
+                    if let Err(error) = self.try_dequeue_for_registration(&pending.registration_id) {
+                        tracing::error!(%error, "dequeue after invalid retry failed");
+                    }
+                }
+                return false;
+            }
+            retry_frozen = frozen;
+        }
+
         let now = self.clock.now();
         let now_ts = format_ts(now);
+        let retry_frozen_for_txn = retry_frozen.clone();
         let begin = self.db.with_write_txn(|tx| {
             let Some(mut execution) = repo::load_execution_tx(tx, &pending.execution_id)? else {
-                return Ok(None);
+                return Ok(BeginAttemptOutcome::Noop);
             };
             let attempt_no = match execution.state {
                 ExecutionState::Starting if execution.attempt_count == 0 => {
@@ -1771,13 +2331,29 @@ impl TaskServiceInner {
                     execution.attempt_count + 1
                 }
                 ExecutionState::WaitingRetry => {
+                    if let Some(reason) = Self::retry_db_invalid_reason_tx(
+                        tx,
+                        &pending,
+                        retry_frozen_for_txn.as_ref(),
+                    )? {
+                        Self::cancel_execution_before_retry_tx(
+                            tx,
+                            &mut execution,
+                            &pending,
+                            reason,
+                            &now_ts,
+                        )?;
+                        return Ok(BeginAttemptOutcome::InvalidRetry {
+                            registration_id: pending.registration_id.clone(),
+                        });
+                    }
                     let mut machine = ExecutionStateMachine::from_state(execution.state);
                     machine
                         .transition(ExecutionState::Running)
                         .map_err(|error| DbError::Msg(error.to_string()))?;
                     execution.attempt_count + 1
                 }
-                _ => return Ok(None),
+                _ => return Ok(BeginAttemptOutcome::Noop),
             };
             let run_id = Uuid::new_v4().to_string();
             let log_file = self
@@ -1830,7 +2406,7 @@ impl TaskServiceInner {
                 })),
                 &now_ts,
             )?;
-            Ok(Some(PendingAttempt {
+            Ok(BeginAttemptOutcome::Start(PendingAttempt {
                 execution_id: pending.execution_id.clone(),
                 request_id: pending.request_id.clone(),
                 task_id: pending.task_id.clone(),
@@ -1841,8 +2417,21 @@ impl TaskServiceInner {
             }))
         });
         let pending_attempt = match begin {
-            Ok(Some(attempt)) => attempt,
-            Ok(None) => return false,
+            Ok(BeginAttemptOutcome::Start(attempt)) => attempt,
+            Ok(BeginAttemptOutcome::Noop) => return false,
+            Ok(BeginAttemptOutcome::InvalidRetry { registration_id }) => {
+                self.bump_execution_revision(&pending.execution_id);
+                self.runtimes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&pending.execution_id);
+                self.clear_frozen(&pending.execution_id);
+                drop(guard);
+                if let Err(error) = self.try_dequeue_for_registration(&registration_id) {
+                    tracing::error!(%error, "dequeue after invalid retry failed");
+                }
+                return false;
+            }
             Err(error) => {
                 tracing::error!(%error, execution_id = %pending.execution_id, "failed to begin attempt");
                 return false;
@@ -1897,7 +2486,9 @@ impl TaskServiceInner {
             }
         };
         if control.is_cancelled() {
-            cleanup_run_dir(&job.run_dir);
+            if let Err(error) = cleanup_attempt_run(&job.context, &job.run_dir) {
+                tracing::error!(%error, execution_id = %pending.execution_id, "failed to scrub task run context");
+            }
             self.finish_attempt(
                 &pending,
                 &control,
@@ -1921,7 +2512,9 @@ impl TaskServiceInner {
                 message: "script executor panicked".to_string(),
             },
         };
-        cleanup_run_dir(&job.run_dir);
+        if let Err(error) = cleanup_attempt_run(&job.context, &job.run_dir) {
+            tracing::error!(%error, execution_id = %pending.execution_id, "failed to scrub task run context");
+        }
         self.finish_attempt(&pending, &control, outcome);
     }
 
@@ -2057,10 +2650,23 @@ impl TaskServiceInner {
         .map_err(|error| error.message)?;
         let context_json =
             serde_json::to_string_pretty(&context).map_err(|error| error.to_string())?;
-        if let Err(error) = fs::write(&context_file, context_json.as_bytes()) {
-            cleanup_run_dir(&run_dir);
-            return Err(format!("cannot write context.json: {error}"));
-        }
+        let context_handle = match RunContextFile::create(&context_file, context_json.as_bytes()) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let mut message = error.to_string();
+                match fs::remove_dir(&run_dir) {
+                    Ok(()) => {}
+                    Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(remove_error) => {
+                        message.push_str(&format!(
+                            "; {}",
+                            cleanup_error("remove run directory", &run_dir, remove_error)
+                        ));
+                    }
+                }
+                return Err(message);
+            }
+        };
         let environment =
             build_environment(&manifest, &negotiated, &base, &context_file.to_string_lossy());
         let args = entry.args.clone();
@@ -2087,6 +2693,7 @@ impl TaskServiceInner {
             trigger_type: request.trigger_type,
             timeout_seconds: target.timeout_seconds,
             stop_grace_seconds: target.stop_grace_seconds,
+            context: context_handle,
         })
     }
 
@@ -2357,12 +2964,86 @@ impl TaskServiceInner {
         registration_id: &str,
     ) -> Result<Option<PendingLaunch>, TaskError> {
         let now_ts = format_ts(self.clock.now());
+
+        // Precheck outside the database transaction/lock: the authorizer may
+        // itself query the database, and path/module revalidation does file
+        // system I/O (doc/02 §9.2 step 4).
+        let Some(queued_pre) = repo::queued_request(&self.db, registration_id)
+            .map_err(TaskError::from)?
+        else {
+            return Ok(None);
+        };
+        let target_pre = repo::load_target(&self.db, registration_id).map_err(TaskError::from)?;
+        let snapshot = self
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&queued_pre.id)
+            .cloned();
+        let frozen = self
+            .frozen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&queued_pre.id)
+            .cloned();
+        let precheck_reason = match target_pre.as_ref() {
+            None => Some(RequestReason::PackageChanged),
+            Some(target) => {
+                if target.package_generation != queued_pre.package_generation
+                    || target.removed_at.is_some()
+                    || !target.available
+                {
+                    Some(RequestReason::PackageChanged)
+                } else if !target.trusted {
+                    Some(RequestReason::AuthorizationChanged)
+                } else {
+                    let principal =
+                        Principal::new(queued_pre.principal_type, queued_pre.principal_id.clone());
+                    if self.authorizer.authorize(&principal, registration_id).is_err() {
+                        Some(RequestReason::AuthorizationChanged)
+                    } else {
+                        match snapshot.as_ref() {
+                            None => Some(RequestReason::ValidationFailed),
+                            Some(snapshot)
+                                if snapshot.registration_id != registration_id
+                                    || snapshot.package_generation
+                                        != target.package_generation
+                                    || snapshot.authorization_revision
+                                        != target.authorization_revision =>
+                            {
+                                Some(RequestReason::AuthorizationChanged)
+                            }
+                            Some(_) => match frozen.as_ref() {
+                                None => Some(RequestReason::ValidationFailed),
+                                Some(frozen)
+                                    if frozen.package_generation != target.package_generation
+                                        || frozen.authorization_revision
+                                            != target.authorization_revision =>
+                                {
+                                    Some(RequestReason::AuthorizationChanged)
+                                }
+                                Some(frozen) => self
+                                    .validate_manifest_inputs_and_paths(target, frozen)
+                                    .err(),
+                            },
+                        }
+                    }
+                }
+            }
+        };
+
+        let queued_id_pre = queued_pre.id.clone();
+        let snapshot_for_txn = snapshot;
+        let frozen_for_txn = frozen;
         let outcome = self
             .db
             .with_write_txn(|tx| {
                 let Some(queued) = repo::queued_request_tx(tx, registration_id)? else {
                     return Ok(DequeueTxn::None);
                 };
+                if queued.id != queued_id_pre {
+                    return Ok(DequeueTxn::None);
+                }
                 let cancel = |tx: &rusqlite::Transaction<'_>,
                               reason: RequestReason|
                  -> Result<DequeueTxn, DbError> {
@@ -2390,64 +3071,50 @@ impl TaskServiceInner {
                         request_id: queued.id.clone(),
                     })
                 };
+
+                // Database-only recheck under the transaction (no authorizer,
+                // no memory locks, no filesystem I/O).
+                let db_reason = (|| -> Result<Option<RequestReason>, DbError> {
+                    let Some(target) = repo::load_target_tx(tx, registration_id)? else {
+                        return Ok(Some(RequestReason::PackageChanged));
+                    };
+                    if target.package_generation != queued.package_generation
+                        || target.removed_at.is_some()
+                        || !target.available
+                    {
+                        return Ok(Some(RequestReason::PackageChanged));
+                    }
+                    if !target.trusted {
+                        return Ok(Some(RequestReason::AuthorizationChanged));
+                    }
+                    let Some(snapshot) = snapshot_for_txn.as_ref() else {
+                        return Ok(Some(RequestReason::ValidationFailed));
+                    };
+                    if snapshot.registration_id != registration_id
+                        || snapshot.package_generation != target.package_generation
+                        || snapshot.authorization_revision != target.authorization_revision
+                    {
+                        return Ok(Some(RequestReason::AuthorizationChanged));
+                    }
+                    let Some(frozen) = frozen_for_txn.as_ref() else {
+                        return Ok(Some(RequestReason::ValidationFailed));
+                    };
+                    if frozen.package_generation != target.package_generation
+                        || frozen.authorization_revision != target.authorization_revision
+                    {
+                        return Ok(Some(RequestReason::AuthorizationChanged));
+                    }
+                    Ok(None)
+                })()?;
+                if let Some(reason) = precheck_reason.or(db_reason) {
+                    return cancel(tx, reason);
+                }
                 let Some(target) = repo::load_target_tx(tx, registration_id)? else {
                     return cancel(tx, RequestReason::PackageChanged);
                 };
-                if target.package_generation != queued.package_generation
-                    || target.removed_at.is_some()
-                    || !target.available
-                {
-                    return cancel(tx, RequestReason::PackageChanged);
-                }
-                if !target.trusted {
-                    return cancel(tx, RequestReason::AuthorizationChanged);
-                }
-                let principal = Principal::new(queued.principal_type, queued.principal_id.clone());
-                if self.authorizer.authorize(&principal, registration_id).is_err() {
-                    return cancel(tx, RequestReason::AuthorizationChanged);
-                }
-                let snapshot = self
-                    .queued
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&queued.id)
-                    .cloned();
-                let Some(snapshot) = snapshot else {
+                let Some(frozen) = frozen_for_txn.clone() else {
                     return cancel(tx, RequestReason::ValidationFailed);
                 };
-                if snapshot.registration_id != registration_id
-                    || snapshot.package_generation != target.package_generation
-                    || snapshot.authorization_revision != target.authorization_revision
-                {
-                    return cancel(tx, RequestReason::AuthorizationChanged);
-                }
-                let frozen = self
-                    .frozen
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&queued.id)
-                    .cloned();
-                let Some(frozen) = frozen else {
-                    return cancel(tx, RequestReason::ValidationFailed);
-                };
-                let resolved = match frozen.resolved() {
-                    Ok(resolved) => resolved,
-                    Err(_) => return cancel(tx, RequestReason::ValidationFailed),
-                };
-                let manifest_json = match target.manifest_json.as_deref() {
-                    Some(json) => json,
-                    None => return cancel(tx, RequestReason::ValidationFailed),
-                };
-                let manifest = match parse_manifest_bytes(manifest_json.as_bytes()) {
-                    Ok(manifest) if manifest.kind == ScriptKind::Task => manifest,
-                    _ => return cancel(tx, RequestReason::ValidationFailed),
-                };
-                if manifest.negotiate(&self.host).is_err() {
-                    return cancel(tx, RequestReason::ValidationFailed);
-                }
-                if resolve_task_inputs(&manifest, &resolved).is_err() {
-                    return cancel(tx, RequestReason::ValidationFailed);
-                }
                 let execution_id = Uuid::new_v4().to_string();
                 if !repo::transition_request_status_tx(
                     tx,
@@ -2761,27 +3428,56 @@ mod tests {
 
     struct TestAuthorizer {
         allowed: AtomicBool,
+        allowed_principals: Mutex<Option<Vec<String>>>,
     }
 
     impl TestAuthorizer {
         fn new() -> Self {
             Self {
                 allowed: AtomicBool::new(true),
+                allowed_principals: Mutex::new(None),
             }
         }
 
         fn set_allowed(&self, allowed: bool) {
             self.allowed.store(allowed, Ordering::SeqCst);
         }
+
+        /// Restrict authorization to these principal IDs (others are denied).
+        fn allow_only(&self, principal_ids: &[&str]) {
+            *self
+                .allowed_principals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(principal_ids.iter().map(|id| (*id).to_string()).collect());
+        }
+
+        fn allow_all(&self) {
+            *self
+                .allowed_principals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
     }
 
     impl TaskAuthorizer for TestAuthorizer {
-        fn authorize(&self, _principal: &Principal, _registration_id: &str) -> Result<(), TaskError> {
-            if self.allowed.load(Ordering::SeqCst) {
-                Ok(())
-            } else {
-                Err(TaskError::forbidden("permission denied by test authorizer"))
+        fn authorize(&self, principal: &Principal, _registration_id: &str) -> Result<(), TaskError> {
+            if !self.allowed.load(Ordering::SeqCst) {
+                return Err(TaskError::forbidden("permission denied by test authorizer"));
             }
+            let guard = self
+                .allowed_principals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(allowed) = guard.as_ref() {
+                if !allowed.iter().any(|id| id == &principal.principal_id) {
+                    return Err(TaskError::forbidden(format!(
+                        "principal `{}` denied by test authorizer",
+                        principal.principal_id
+                    )));
+                }
+            }
+            Ok(())
         }
     }
 
@@ -4402,5 +5098,798 @@ mod tests {
         assert_eq!(count(&env.db, "attempts"), 1);
         assert_eq!(service.frozen_input_count(), 0);
         assert!(service.stop_all().unwrap().is_empty());
+    }
+
+    // -- Spec-review fixes B1: unconditional context scrub ------------------
+
+    enum FinishMode {
+        Release(ExecutorOutcome),
+        Stop,
+    }
+
+    fn assert_scrubbed(label: &str, step: Step, mode: FinishMode) {
+        let env = TempEnv::new(label);
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![step]));
+        let (_pkg, reg) = register_task(&env, label, TaskPolicy::default());
+        let service = env.service(components(clock, authorizer, executor.clone()));
+        let secret = format!("ScrubSecret-{label}-42");
+        let receipt = service
+            .submit(
+                SubmitRequest::new(&reg, Principal::user("alice"))
+                    .with_input("secretToken", json!(secret)),
+            )
+            .unwrap();
+        let exec_id = receipt.execution_id.clone().unwrap();
+        executor.wait_entered(1);
+        let job = executor.jobs().pop().unwrap();
+        let original_len = job.context_json.len() as u64;
+        assert!(original_len > secret.len() as u64);
+        assert!(job.context_file.exists());
+
+        // Observe the eventual overwrite through a hard link to the same file.
+        let observe = env.root.join(format!("observe-{label}.bin"));
+        fs::hard_link(&job.context_file, &observe).unwrap();
+
+        match mode {
+            FinishMode::Release(outcome) => executor.release(&exec_id, 1, outcome),
+            FinishMode::Stop => {
+                service.stop_execution(&exec_id).unwrap();
+            }
+        }
+        let snapshot = wait_for_execution(&service, &exec_id, |s| s.status.is_terminal());
+        assert!(snapshot.status.is_terminal());
+        let observed = fs::read(&observe).unwrap();
+        assert_eq!(
+            observed.len() as u64,
+            original_len,
+            "{label}: overwrite must keep the original length"
+        );
+        assert!(
+            observed.iter().all(|byte| *byte == 0),
+            "{label}: context file was not overwritten with zeros"
+        );
+        let _ = fs::remove_file(&observe);
+
+        assert!(!job.context_file.exists(), "{label}: context path must be deleted");
+        assert!(!job.run_dir.exists(), "{label}: run directory must be removed");
+        assert!(!service.has_frozen_input(&exec_id), "{label}: frozen snapshot cleared");
+        assert_eq!(service.frozen_input_count(), 0);
+        assert!(!db_contains(&env.db, &secret), "{label}: secret leaked to DB");
+    }
+
+    #[test]
+    fn context_file_is_overwritten_and_deleted_on_normal_drain() {
+        assert_scrubbed(
+            "scrub-normal",
+            Step::Block,
+            FinishMode::Release(ExecutorOutcome::Exited { exit_code: 0 }),
+        );
+    }
+
+    #[test]
+    fn context_file_is_overwritten_and_deleted_on_cancel() {
+        assert_scrubbed("scrub-cancel", Step::Block, FinishMode::Stop);
+    }
+
+    #[test]
+    fn context_file_is_overwritten_and_deleted_on_abnormal_exit_and_timeout() {
+        assert_scrubbed(
+            "scrub-failed",
+            Step::Block,
+            FinishMode::Release(ExecutorOutcome::Exited { exit_code: 7 }),
+        );
+        assert_scrubbed(
+            "scrub-timeout",
+            Step::Block,
+            FinishMode::Release(ExecutorOutcome::TimedOut),
+        );
+    }
+
+    #[test]
+    fn context_file_is_overwritten_and_deleted_on_spawn_failure_rollback() {
+        assert_scrubbed(
+            "scrub-spawn-fail",
+            Step::Block,
+            FinishMode::Release(ExecutorOutcome::SpawnFailed {
+                message: "spawn failed after context creation".into(),
+            }),
+        );
+    }
+
+    #[test]
+    fn context_scrub_uses_original_handle_and_never_overwrites_a_replaced_link_target() {
+        let env = TempEnv::new("scrub-link");
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![Step::Block]));
+        let (_pkg, reg) = register_task(&env, "scrub-link", TaskPolicy::default());
+        let service = env.service(components(clock, authorizer, executor.clone()));
+        let secret = "OriginalContextSecret-77";
+        let receipt = service
+            .submit(
+                SubmitRequest::new(&reg, Principal::user("alice"))
+                    .with_input("secretToken", json!(secret)),
+            )
+            .unwrap();
+        let exec_id = receipt.execution_id.clone().unwrap();
+        executor.wait_entered(1);
+        let job = executor.jobs().pop().unwrap();
+        let original_len = job.context_json.len() as u64;
+
+        // Observe the original file through a hard link, then replace the
+        // context path with a hard link to an unrelated victim file.
+        let observe = env.root.join("observe-original.bin");
+        fs::hard_link(&job.context_file, &observe).unwrap();
+        let victim = env.root.join("victim.txt");
+        let victim_content = b"VICTIM-DO-NOT-OVERWRITE";
+        fs::write(&victim, victim_content).unwrap();
+        fs::remove_file(&job.context_file).unwrap();
+        fs::hard_link(&victim, &job.context_file).unwrap();
+
+        executor.release(&exec_id, 1, ExecutorOutcome::Exited { exit_code: 0 });
+        wait_for_execution(&service, &exec_id, |s| s.status == ExecutionState::Succeeded);
+
+        // The original file was overwritten through the retained handle and
+        // the link at context.json was removed without touching the victim.
+        let observed = fs::read(&observe).unwrap();
+        assert_eq!(observed.len() as u64, original_len);
+        assert!(observed.iter().all(|byte| *byte == 0));
+        assert_eq!(fs::read(&victim).unwrap(), victim_content);
+        assert!(!job.context_file.exists());
+        assert!(!job.run_dir.exists());
+        let _ = fs::remove_file(&observe);
+        let _ = fs::remove_file(&victim);
+    }
+
+    #[test]
+    fn reusable_run_directory_cleanup_overwrites_context_and_reports_failures_without_secrets() {
+        let root = std::env::temp_dir().join(format!("pm-scrub-shutdown-{}", Uuid::new_v4()));
+        let run_dir = root.join("runs").join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&run_dir).unwrap();
+        let context_path = run_dir.join("context.json");
+        let secret = "ShutdownScrubSecret-9182";
+        let content = format!("{{\"token\":\"{secret}\",\"pad\":\"0123456789\"}}");
+        fs::write(&context_path, content.as_bytes()).unwrap();
+        fs::write(run_dir.join("cancel.requested"), b"{}").unwrap();
+        let observe = root.join("observe.bin");
+        fs::hard_link(&context_path, &observe).unwrap();
+
+        scrub_and_remove_run_directory(&run_dir).expect("scrub run directory");
+        let observed = fs::read(&observe).unwrap();
+        assert_eq!(observed.len(), content.len());
+        assert!(observed.iter().all(|byte| *byte == 0));
+        assert!(!context_path.exists());
+        assert!(!run_dir.exists());
+
+        // Uncleanable directory is reported, and the error carries no secret.
+        let bad_run = root.join("bad-run");
+        fs::create_dir_all(bad_run.join("context.json")).unwrap();
+        let error = scrub_and_remove_run_directory(&bad_run).unwrap_err();
+        assert!(!error.to_string().contains(secret));
+        assert!(!error.message.contains(secret));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // -- Spec-review fixes B2: re-verify before retry Attempt ----------------
+
+    struct RetryFixture {
+        env: TempEnv,
+        clock: Arc<TestClock>,
+        authorizer: Arc<TestAuthorizer>,
+        executor: Arc<ScriptedExecutor>,
+        service: TaskService,
+        pkg: TempPackage,
+        reg: String,
+        request_id: String,
+        exec_id: String,
+    }
+
+    fn retry_fixture(
+        label: &str,
+        manifest: Option<Value>,
+        policy: TaskPolicy,
+        inputs: Map<String, Value>,
+        idempotency_key: Option<&str>,
+    ) -> RetryFixture {
+        let env = TempEnv::new(label);
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![
+            Step::Immediate(ExecutorOutcome::Exited { exit_code: 2 }),
+            started_success(),
+            started_success(),
+        ]));
+        let (pkg, reg) = match manifest {
+            Some(manifest) => register_package(&env, label, manifest, policy),
+            None => register_task(&env, label, policy),
+        };
+        let service = env.service(components(clock.clone(), authorizer.clone(), executor.clone()));
+        let mut request = SubmitRequest::new(&reg, Principal::user("alice")).with_inputs(inputs);
+        if let Some(key) = idempotency_key {
+            request = request.with_idempotency_key(key);
+        }
+        let receipt = service.submit(request).unwrap();
+        let exec_id = receipt.execution_id.clone().unwrap();
+        wait_for_execution(&service, &exec_id, |s| {
+            s.status == ExecutionState::WaitingRetry && s.attempt == 1
+        });
+        assert!(service.has_frozen_input(&exec_id));
+        RetryFixture {
+            env,
+            clock,
+            authorizer,
+            executor,
+            service,
+            pkg,
+            reg,
+            request_id: receipt.request_id,
+            exec_id,
+        }
+    }
+
+    fn cancellation_reasons(db: &Database) -> Vec<String> {
+        db.read_json(
+            "SELECT payload_json FROM activities WHERE kind = 'execution_cancelled' ORDER BY id",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| {
+            row.get("payload_json")
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|payload| {
+                    payload
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+        })
+        .collect()
+    }
+
+    fn assert_retry_invalidated(fixture: &RetryFixture, expected_reason: &str) {
+        let before = fixture
+            .service
+            .get_execution(&fixture.exec_id)
+            .unwrap()
+            .unwrap()
+            .revision;
+        fixture.clock.advance_secs(5);
+        let started = fixture.service.process_due_retries().unwrap();
+        assert_eq!(started, 0, "invalid retry must not create an attempt");
+
+        let snapshot = wait_for_execution(&fixture.service, &fixture.exec_id, |s| {
+            s.status.is_terminal()
+        });
+        assert_eq!(snapshot.status, ExecutionState::Cancelled);
+        assert_eq!(snapshot.failure_reason(), Some(FailureReason::UserCancelled));
+        assert_eq!(snapshot.attempt, 1);
+        assert_eq!(snapshot.next_retry_at, None);
+        assert!(snapshot.finished_at.is_some());
+        assert!(snapshot.revision > before);
+        assert_eq!(count(&fixture.env.db, "attempts"), 1);
+        assert_eq!(fixture.executor.calls(), 1);
+        assert!(!fixture.service.has_frozen_input(&fixture.exec_id));
+        assert_eq!(fixture.service.frozen_input_count(), 0);
+
+        // The request keeps its started mapping forever.
+        let view = fixture
+            .service
+            .get_request(&fixture.request_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.status, RequestStatus::Started);
+        assert_eq!(
+            view.execution_id.as_deref(),
+            Some(fixture.exec_id.as_str())
+        );
+        assert_eq!(view.reason, None);
+
+        let reasons = cancellation_reasons(&fixture.env.db);
+        assert!(
+            reasons.iter().any(|reason| reason == expected_reason),
+            "expected cancellation reason {expected_reason} in {reasons:?}"
+        );
+
+        // Further ticks must not resurrect the execution or touch inputs.
+        fixture.clock.advance_secs(60);
+        assert_eq!(fixture.service.process_due_retries().unwrap(), 0);
+        assert_eq!(count(&fixture.env.db, "attempts"), 1);
+        assert_eq!(fixture.service.frozen_input_count(), 0);
+    }
+
+    #[test]
+    fn retry_is_cancelled_when_original_principal_authorization_is_revoked_and_slot_is_released() {
+        let fixture = retry_fixture(
+            "retry-revoked",
+            None,
+            parallel_policy(1, 2, 5),
+            Map::new(),
+            None,
+        );
+        let blocked = fixture
+            .service
+            .submit(SubmitRequest::new(&fixture.reg, Principal::user("alice")))
+            .unwrap();
+        assert_eq!(blocked.outcome, RequestOutcome::Skipped);
+
+        // Only bob is allowed now: the retry must be denied using the original
+        // principal alice captured at admission, not a fresh/other identity.
+        fixture.authorizer.allow_only(&["bob"]);
+        assert_retry_invalidated(&fixture, "authorization_changed");
+
+        // Concurrency slot is free again (new trigger needs current permission).
+        fixture.authorizer.allow_all();
+        let next = fixture
+            .service
+            .submit(SubmitRequest::new(&fixture.reg, Principal::user("alice")))
+            .unwrap();
+        assert_eq!(next.outcome, RequestOutcome::Started);
+        let next_exec = next.execution_id.clone().unwrap();
+        let final_snap = wait_for_execution(&fixture.service, &next_exec, |s| {
+            s.status.is_terminal()
+        });
+        assert_eq!(final_snap.status, ExecutionState::Succeeded);
+    }
+
+    #[test]
+    fn retry_is_cancelled_on_package_generation_removal_or_unavailability() {
+        for (label, sql, expected_reason) in [
+            (
+                "retry-gen",
+                "UPDATE registered_scripts SET package_generation = package_generation + 1 WHERE id = ?1",
+                "package_changed",
+            ),
+            (
+                "retry-unavailable",
+                "UPDATE registered_scripts SET available = 0 WHERE id = ?1",
+                "package_changed",
+            ),
+            (
+                "retry-removed",
+                "UPDATE registered_scripts SET removed_at = '2026-01-01T00:00:00.000Z' WHERE id = ?1",
+                "package_changed",
+            ),
+        ] {
+            let fixture = retry_fixture(label, None, policy(OverlapPolicy::Skip, 2, 5), Map::new(), None);
+            let reg = fixture.reg.clone();
+            fixture
+                .env
+                .db
+                .with_write_txn(|tx| {
+                    tx.execute(sql, params![reg])?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_retry_invalidated(&fixture, expected_reason);
+        }
+    }
+
+    #[test]
+    fn retry_is_cancelled_on_authorization_revision_or_trust_change() {
+        for (label, sql, expected_reason) in [
+            (
+                "retry-auth-rev",
+                "UPDATE registered_scripts SET authorization_revision = authorization_revision + 1 WHERE id = ?1",
+                "authorization_changed",
+            ),
+            (
+                "retry-untrusted",
+                "UPDATE registered_scripts SET trusted = 0 WHERE id = ?1",
+                "authorization_changed",
+            ),
+        ] {
+            let fixture = retry_fixture(label, None, policy(OverlapPolicy::Skip, 2, 5), Map::new(), None);
+            let reg = fixture.reg.clone();
+            fixture
+                .env
+                .db
+                .with_write_txn(|tx| {
+                    tx.execute(sql, params![reg])?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_retry_invalidated(&fixture, expected_reason);
+        }
+    }
+
+    #[test]
+    fn retry_is_cancelled_when_frozen_input_path_or_package_executable_is_gone() {
+        // Input file path removed while waiting for retry.
+        let source = std::env::temp_dir().join(format!("pm-retry-source-{}.txt", Uuid::new_v4()));
+        fs::write(&source, "retry input").unwrap();
+        let fixture = retry_fixture(
+            "retry-input-path",
+            Some(manifest_with_file_input("pm.test.retry-input-path")),
+            policy(OverlapPolicy::Skip, 2, 5),
+            {
+                let mut inputs = Map::new();
+                inputs.insert("source".into(), json!(source.to_string_lossy()));
+                inputs
+            },
+            None,
+        );
+        fs::remove_file(&source).unwrap();
+        assert_retry_invalidated(&fixture, "validation_failed");
+
+        // Package executable removed while waiting for retry.
+        let fixture = retry_fixture(
+            "retry-exe-path",
+            None,
+            policy(OverlapPolicy::Skip, 2, 5),
+            Map::new(),
+            None,
+        );
+        fs::remove_file(fixture.pkg.root.join("run.exe")).unwrap();
+        assert_retry_invalidated(&fixture, "validation_failed");
+
+        // Stored manifest snapshot no longer validates on retry.
+        let fixture = retry_fixture(
+            "retry-manifest-invalid",
+            None,
+            policy(OverlapPolicy::Skip, 2, 5),
+            Map::new(),
+            None,
+        );
+        let reg = fixture.reg.clone();
+        fixture
+            .env
+            .db
+            .with_write_txn(|tx| {
+                tx.execute(
+                    "UPDATE registered_scripts SET manifest_json = '{\"manifestVersion\":1}' WHERE id = ?1",
+                    params![reg],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_retry_invalidated(&fixture, "validation_failed");
+    }
+
+    #[test]
+    fn invalid_retry_releases_queue_one_slot_to_queued_request() {
+        // A's frozen input path disappears while A waits for retry; B (queued
+        // without that optional path) must still dequeue once A is finalized,
+        // proving the concurrency slot/frozen snapshot were released.
+        let source = std::env::temp_dir().join(format!("pm-retry-queue-{}.txt", Uuid::new_v4()));
+        fs::write(&source, "retry queue input").unwrap();
+        let fixture = retry_fixture(
+            "retry-queue-release",
+            Some(manifest_with_file_input("pm.test.retry-queue-release")),
+            policy(OverlapPolicy::QueueOne, 2, 5),
+            {
+                let mut inputs = Map::new();
+                inputs.insert("source".into(), json!(source.to_string_lossy()));
+                inputs
+            },
+            None,
+        );
+        let queued = fixture
+            .service
+            .submit(SubmitRequest::new(&fixture.reg, Principal::user("alice")))
+            .unwrap();
+        assert_eq!(queued.outcome, RequestOutcome::Queued);
+        assert!(fixture.service.has_frozen_input(&queued.request_id));
+
+        fs::remove_file(&source).unwrap();
+        fixture.clock.advance_secs(5);
+        assert_eq!(fixture.service.process_due_retries().unwrap(), 0);
+        let cancelled = wait_for_execution(&fixture.service, &fixture.exec_id, |s| {
+            s.status.is_terminal()
+        });
+        assert_eq!(cancelled.status, ExecutionState::Cancelled);
+        assert!(cancellation_reasons(&fixture.env.db)
+            .iter()
+            .any(|r| r == "validation_failed"));
+        assert!(!fixture.service.has_frozen_input(&fixture.exec_id));
+
+        let dequeued = wait_for_request(&fixture.service, &queued.request_id, |v| {
+            v.status == RequestStatus::Started && v.execution_id.is_some()
+        });
+        let queued_exec = dequeued.execution_id.clone().unwrap();
+        let final_snap =
+            wait_for_execution(&fixture.service, &queued_exec, |s| s.status.is_terminal());
+        assert_eq!(final_snap.status, ExecutionState::Succeeded);
+        assert_eq!(count(&fixture.env.db, "attempts"), 2);
+        assert_eq!(count(&fixture.env.db, "executions"), 2);
+        assert_eq!(fixture.service.frozen_input_count(), 0);
+    }
+
+    #[test]
+    fn revoked_idempotent_replay_is_forbidden_then_replays_original_receipt_after_reauthorization() {
+        let mut inputs = Map::new();
+        inputs.insert("name".into(), json!("idem-revoked"));
+        let fixture = retry_fixture(
+            "idem-revoked",
+            None,
+            policy(OverlapPolicy::Skip, 2, 5),
+            inputs.clone(),
+            Some("revoked-key"),
+        );
+        let original_receipt = RequestReceipt::started(&fixture.request_id, &fixture.exec_id);
+        assert_eq!(count(&fixture.env.db, "task_requests"), 1);
+        assert_eq!(count(&fixture.env.db, "request_dedup"), 1);
+
+        // Re-authorization precedes key replay (doc/03 §28.2).
+        fixture.authorizer.allow_only(&["bob"]);
+        let denied = fixture
+            .service
+            .submit(
+                SubmitRequest::new(&fixture.reg, Principal::user("alice"))
+                    .with_inputs(inputs.clone())
+                    .with_idempotency_key("revoked-key"),
+            )
+            .unwrap_err();
+        assert_eq!(denied.code, TaskErrorCode::Forbidden);
+        assert_eq!(count(&fixture.env.db, "task_requests"), 1);
+        assert_eq!(fixture.executor.calls(), 1);
+
+        // The waiting retry is invalidated while revoked; the replay stays forbidden.
+        fixture.clock.advance_secs(5);
+        assert_eq!(fixture.service.process_due_retries().unwrap(), 0);
+        let cancelled = wait_for_execution(&fixture.service, &fixture.exec_id, |s| {
+            s.status.is_terminal()
+        });
+        assert_eq!(cancelled.status, ExecutionState::Cancelled);
+        assert_eq!(cancelled.failure_reason(), Some(FailureReason::UserCancelled));
+        assert!(cancellation_reasons(&fixture.env.db)
+            .iter()
+            .any(|r| r == "authorization_changed"));
+        assert!(!fixture.service.has_frozen_input(&fixture.exec_id));
+
+        let denied_again = fixture
+            .service
+            .submit(
+                SubmitRequest::new(&fixture.reg, Principal::user("alice"))
+                    .with_inputs(inputs.clone())
+                    .with_idempotency_key("revoked-key"),
+            )
+            .unwrap_err();
+        assert_eq!(denied_again.code, TaskErrorCode::Forbidden);
+
+        // Once authorized again, the original receipt is replayed without rerun.
+        fixture.authorizer.allow_all();
+        let replay = fixture
+            .service
+            .submit(
+                SubmitRequest::new(&fixture.reg, Principal::user("alice"))
+                    .with_inputs(inputs)
+                    .with_idempotency_key("revoked-key"),
+            )
+            .unwrap();
+        assert_eq!(replay, original_receipt);
+        assert_eq!(count(&fixture.env.db, "task_requests"), 1);
+        assert_eq!(count(&fixture.env.db, "request_dedup"), 1);
+        assert_eq!(count(&fixture.env.db, "attempts"), 1);
+        assert_eq!(fixture.executor.calls(), 1);
+        assert!(!fixture.service.has_frozen_input(&fixture.exec_id));
+        assert_eq!(fixture.service.frozen_input_count(), 0);
+    }
+
+    #[test]
+    fn terminal_cancel_before_retry_tick_leaves_no_frozen_or_grant_residue() {
+        let fixture = retry_fixture(
+            "retry-cancel-wins",
+            None,
+            policy(OverlapPolicy::Skip, 3, 5),
+            Map::new(),
+            None,
+        );
+        assert_eq!(fixture.service.frozen_input_count(), 1);
+        let snap = fixture.service.stop_execution(&fixture.exec_id).unwrap();
+        assert_eq!(snap.status, ExecutionState::Cancelled);
+        assert!(!fixture.service.has_frozen_input(&fixture.exec_id));
+        assert_eq!(fixture.service.frozen_input_count(), 0);
+
+        fixture.clock.advance_secs(5);
+        for _ in 0..3 {
+            assert_eq!(fixture.service.process_due_retries().unwrap(), 0);
+        }
+        let final_snap = wait_for_execution(&fixture.service, &fixture.exec_id, |s| {
+            s.status.is_terminal()
+        });
+        assert_eq!(final_snap.status, ExecutionState::Cancelled);
+        assert_eq!(count(&fixture.env.db, "attempts"), 1);
+        assert_eq!(fixture.executor.calls(), 1);
+        assert_eq!(fixture.service.frozen_input_count(), 0);
+        let view = fixture
+            .service
+            .get_request(&fixture.request_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.status, RequestStatus::Started);
+        assert_eq!(
+            view.execution_id.as_deref(),
+            Some(fixture.exec_id.as_str())
+        );
+    }
+
+    #[test]
+    fn concurrent_retry_ticks_start_once_and_never_clear_an_active_retry_snapshot() {
+        let env = TempEnv::new("retry-concurrent-tick");
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![
+            Step::Immediate(ExecutorOutcome::Exited { exit_code: 2 }),
+            Step::Block,
+        ]));
+        let (_pkg, reg) = register_task(&env, "retry-concurrent-tick", policy(OverlapPolicy::Skip, 2, 5));
+        let service = env.service(components(clock.clone(), authorizer, executor.clone()));
+        let receipt = service
+            .submit(SubmitRequest::new(&reg, Principal::user("alice")))
+            .unwrap();
+        let exec_id = receipt.execution_id.clone().unwrap();
+        wait_for_execution(&service, &exec_id, |s| {
+            s.status == ExecutionState::WaitingRetry && s.attempt == 1
+        });
+        assert!(service.has_frozen_input(&exec_id));
+
+        clock.advance_secs(5);
+        let barrier = Arc::new(Barrier::new(4));
+        let started_total: usize = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let barrier = barrier.clone();
+                let service = &service;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    service.process_due_retries().unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(started_total, 1, "concurrent ticks must start one attempt");
+        executor.wait_entered(1);
+        let active = wait_for_execution(&service, &exec_id, |s| {
+            s.status == ExecutionState::Running && s.attempt == 2
+        });
+        assert_eq!(active.attempt, 2);
+        assert_eq!(count(&env.db, "attempts"), 2);
+        assert!(service.has_frozen_input(&exec_id), "active retry snapshot must stay");
+        assert_eq!(service.frozen_input_count(), 1);
+
+        // Extra ticks while the retry runs must not clear or replace its snapshot.
+        assert_eq!(service.process_due_retries().unwrap(), 0);
+        assert_eq!(service.process_due_retries().unwrap(), 0);
+        assert!(service.has_frozen_input(&exec_id));
+        assert_eq!(service.frozen_input_count(), 1);
+        assert_eq!(count(&env.db, "attempts"), 2);
+
+        executor.release(&exec_id, 2, ExecutorOutcome::Exited { exit_code: 0 });
+        let finished = wait_for_execution(&service, &exec_id, |s| {
+            s.status == ExecutionState::Succeeded
+        });
+        assert_eq!(finished.attempt, 2);
+        assert!(!service.has_frozen_input(&exec_id));
+        assert_eq!(service.frozen_input_count(), 0);
+    }
+
+    struct DbReentrantAuthorizer {
+        db: Arc<Database>,
+        calls: AtomicUsize,
+    }
+
+    impl TaskAuthorizer for DbReentrantAuthorizer {
+        fn authorize(&self, _principal: &Principal, _registration_id: &str) -> Result<(), TaskError> {
+            // Must never run while the service holds the database mutex.
+            self.db
+                .current_revision()
+                .map_err(|error| TaskError::new(TaskErrorCode::Storage, error.to_string()))?;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn authorizer_may_reenter_database_on_dequeue_and_retry_without_deadlock() {
+        // Dequeue path.
+        let env = TempEnv::new("auth-reenter-dequeue");
+        let clock = Arc::new(TestClock::new(t0()));
+        let db_authorizer = Arc::new(DbReentrantAuthorizer {
+            db: env.db.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let executor = Arc::new(ScriptedExecutor::new(vec![
+            Step::Block,
+            started_success(),
+        ]));
+        let (_pkg, reg) = register_task(
+            &env,
+            "auth-reenter-dequeue",
+            policy(OverlapPolicy::QueueOne, 0, 30),
+        );
+        let service = env.service(
+            TaskComponents::new()
+                .with_clock(clock)
+                .with_authorizer(db_authorizer.clone())
+                .with_executor(executor.clone()),
+        );
+        let first = service
+            .submit(SubmitRequest::new(&reg, Principal::user("alice")))
+            .unwrap();
+        let first_exec = first.execution_id.clone().unwrap();
+        executor.wait_entered(1);
+        let queued = service
+            .submit(SubmitRequest::new(&reg, Principal::user("alice")))
+            .unwrap();
+        assert_eq!(queued.outcome, RequestOutcome::Queued);
+        executor.release(&first_exec, 1, ExecutorOutcome::Exited { exit_code: 0 });
+        // Poll from a helper thread so a database-lock deadlock cannot block
+        // this test thread's timeout path.
+        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+        let poll_service = service.clone();
+        let poll_request_id = queued.request_id.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + TestDuration::from_secs(3);
+            loop {
+                if let Ok(Some(view)) = poll_service.get_request(&poll_request_id) {
+                    if view.status == RequestStatus::Started && view.execution_id.is_some() {
+                        let _ = poll_tx.send(true);
+                        return;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let _ = poll_tx.send(false);
+                    return;
+                }
+                std::thread::sleep(TestDuration::from_millis(10));
+            }
+        });
+        let dequeued = poll_rx
+            .recv_timeout(TestDuration::from_secs(4))
+            .unwrap_or(false);
+        assert!(
+            dequeued,
+            "dequeue deadlocked or did not re-authorize outside the database lock"
+        );
+        let queued_exec = service
+            .get_request(&queued.request_id)
+            .unwrap()
+            .unwrap()
+            .execution_id
+            .unwrap();
+        wait_for_execution(&service, &queued_exec, |s| s.status == ExecutionState::Succeeded);
+        assert!(db_authorizer.calls.load(Ordering::SeqCst) >= 3);
+
+        // Retry path.
+        let env = TempEnv::new("auth-reenter-retry");
+        let clock = Arc::new(TestClock::new(t0()));
+        let db_authorizer = Arc::new(DbReentrantAuthorizer {
+            db: env.db.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let executor = Arc::new(ScriptedExecutor::new(vec![
+            Step::Immediate(ExecutorOutcome::Exited { exit_code: 2 }),
+            started_success(),
+        ]));
+        let (_pkg, reg) = register_task(
+            &env,
+            "auth-reenter-retry",
+            policy(OverlapPolicy::Skip, 1, 5),
+        );
+        let service = env.service(
+            TaskComponents::new()
+                .with_clock(clock.clone())
+                .with_authorizer(db_authorizer.clone())
+                .with_executor(executor.clone()),
+        );
+        let receipt = service
+            .submit(SubmitRequest::new(&reg, Principal::user("alice")))
+            .unwrap();
+        let exec_id = receipt.execution_id.clone().unwrap();
+        wait_for_execution(&service, &exec_id, |s| {
+            s.status == ExecutionState::WaitingRetry
+        });
+        let calls_before_retry = db_authorizer.calls.load(Ordering::SeqCst);
+        clock.advance_secs(5);
+        assert_eq!(service.process_due_retries().unwrap(), 1);
+        wait_for_execution(&service, &exec_id, |s| s.status == ExecutionState::Succeeded);
+        assert!(
+            db_authorizer.calls.load(Ordering::SeqCst) > calls_before_retry,
+            "retry must re-authorize the original principal"
+        );
     }
 }

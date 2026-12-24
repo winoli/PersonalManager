@@ -649,6 +649,18 @@ pub fn load_request(db: &Database, request_id: &str) -> Result<Option<TaskReques
     rows.first().map(row_request_from_read).transpose()
 }
 
+pub fn queued_request(
+    db: &Database,
+    registration_id: &str,
+) -> Result<Option<TaskRequestRecord>, DbError> {
+    let sql = format!(
+        "SELECT {REQUEST_COLUMNS} FROM task_requests \
+         WHERE registration_id = ?1 AND status = 'queued' LIMIT 1"
+    );
+    let rows = db.read_json(&sql, &[&registration_id])?;
+    rows.first().map(row_request_from_read).transpose()
+}
+
 pub fn load_request_tx(
     conn: &Connection,
     request_id: &str,
@@ -797,6 +809,53 @@ pub fn load_target(db: &Database, registration_id: &str) -> Result<Option<TaskTa
         overlap_policy,
         max_parallel_executions: u32::try_from(int("max_parallel_executions")?)
             .map_err(|_| DbError::Msg("bad max_parallel_executions".into()))?,
+    }))
+}
+
+/// Read-only execution load (precondition checks outside a write transaction).
+pub fn load_execution(
+    db: &Database,
+    execution_id: &str,
+) -> Result<Option<ExecutionRecord>, DbError> {
+    let sql = format!("SELECT {EXECUTION_COLUMNS} FROM executions WHERE id = ?1");
+    let rows = db.read_json(&sql, &[&execution_id])?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let text = |key: &str| -> Result<String, DbError> {
+        row.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| DbError::Msg(format!("executions.{key} missing")))
+    };
+    let opt_text = |key: &str| -> Option<String> {
+        row.get(key).and_then(Value::as_str).map(str::to_owned)
+    };
+    let attempt_raw = row
+        .get("attempt_count")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| DbError::Msg("executions.attempt_count missing".into()))?;
+    let state = parse_execution_state(&text("state")?)?;
+    let failure_reason = match opt_text("failure_reason") {
+        Some(raw) => Some(parse_failure_reason(&raw)?),
+        None => None,
+    };
+    Ok(Some(ExecutionRecord {
+        id: text("id")?,
+        task_id: text("task_id")?,
+        request_id: text("request_id")?,
+        state,
+        attempt_count: u32::try_from(attempt_raw).map_err(|_| {
+            DbError::Msg(format!("bad attempt_count {attempt_raw}"))
+        })?,
+        started_at: opt_text("started_at"),
+        finished_at: opt_text("finished_at"),
+        next_retry_at: opt_text("next_retry_at"),
+        exit_code: row.get("exit_code").and_then(Value::as_i64),
+        failure_reason,
+        summary: opt_text("summary"),
+        created_at: text("created_at")?,
+        updated_at: text("updated_at")?,
     }))
 }
 
