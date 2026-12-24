@@ -350,7 +350,7 @@ mod tests {
         let raw_file = fs::read(&path).unwrap();
         assert!(!raw_file
             .windows(first.len())
-            .any(|window| window == &first));
+            .any(|window| window == first));
         assert_eq!(&raw_file[..KEY_FILE_MAGIC.len()], KEY_FILE_MAGIC);
 
         let reopened = RequestKeyStore::dpapi(&path);

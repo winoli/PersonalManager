@@ -1311,15 +1311,20 @@ pub fn update_attempt_state_tx(
     Ok(changed == 1)
 }
 
+/// Terminal update payload for [`finish_attempt_tx`].
+pub struct AttemptFinish<'a> {
+    pub state: AttemptState,
+    pub exit_code: Option<i64>,
+    pub failure_reason: Option<FailureReason>,
+    pub summary: Option<&'a str>,
+    pub finished_at: &'a str,
+    pub updated_at: &'a str,
+}
+
 pub fn finish_attempt_tx(
     conn: &Connection,
     attempt_id: &str,
-    state: AttemptState,
-    exit_code: Option<i64>,
-    failure_reason: Option<FailureReason>,
-    summary: Option<&str>,
-    finished_at: &str,
-    updated_at: &str,
+    finish: &AttemptFinish<'_>,
 ) -> Result<bool, DbError> {
     let changed = conn.execute(
         "UPDATE attempts
@@ -1328,12 +1333,12 @@ pub fn finish_attempt_tx(
          WHERE id = ?1",
         params![
             attempt_id,
-            attempt_state_str(state),
-            exit_code,
-            failure_reason.map(failure_reason_str),
-            summary,
-            finished_at,
-            updated_at
+            attempt_state_str(finish.state),
+            finish.exit_code,
+            finish.failure_reason.map(failure_reason_str),
+            finish.summary,
+            finish.finished_at,
+            finish.updated_at
         ],
     )?;
     Ok(changed == 1)

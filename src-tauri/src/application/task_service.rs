@@ -15,8 +15,8 @@ use crate::application::request_repository::{
 use crate::domain::request_state::{RequestOutcome, RequestStatus};
 use crate::domain::task_state::{AttemptStateMachine, ExecutionStateMachine};
 use crate::domain::types::{
-    resolve_trigger, AttemptState, ExecutionState, FailureReason, OverlapPolicy, RetryDecision,
-    TaskRetryPolicy, TriggerAction,
+    resolve_trigger, AttemptState, ExecutionState, FailureReason, RetryDecision, TaskRetryPolicy,
+    TriggerAction,
 };
 use crate::protocol::event_parser::ScriptKind;
 use crate::infrastructure::db::{Database, DbError};
@@ -40,7 +40,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -374,7 +374,16 @@ impl ScriptExecutor for ProcessExecutor {
             .map(|seconds| Instant::now() + StdDuration::from_secs(seconds));
         loop {
             if let Some(reason) = control.cancel_reason() {
-                let _ = process.request_cancel(reason);
+                if let Err(error) = process.request_cancel(reason) {
+                    // Without a cancel marker the supervisor's `wait()` would
+                    // block until the script exits naturally. Drop the
+                    // ManagedProcess instead: its existing Job Object
+                    // (`KILL_ON_JOB_CLOSE`) terminates and releases the tree.
+                    drop(process);
+                    return Ok(ExecutorOutcome::Failed {
+                        message: format!("cannot request cancel ({reason}): {error}"),
+                    });
+                }
                 return match process.wait() {
                     Ok(outcome) => {
                         if reason == ProcessCancelReason::Timeout {
@@ -392,7 +401,12 @@ impl ScriptExecutor for ProcessExecutor {
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 control.request_cancel(ProcessCancelReason::Timeout);
-                let _ = process.request_cancel(ProcessCancelReason::Timeout);
+                if let Err(error) = process.request_cancel(ProcessCancelReason::Timeout) {
+                    drop(process);
+                    return Ok(ExecutorOutcome::Failed {
+                        message: format!("cannot request cancel (timeout): {error}"),
+                    });
+                }
                 return match process.wait() {
                     Ok(_) => Ok(ExecutorOutcome::TimedOut),
                     Err(error) => Ok(ExecutorOutcome::Failed {
@@ -602,6 +616,13 @@ struct QueuedSnapshot {
     authorization_revision: i64,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    submit_after_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    dequeue_after_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
 struct TaskServiceInner {
     db: Arc<Database>,
     data_dir: PathBuf,
@@ -616,6 +637,8 @@ struct TaskServiceInner {
     queued: Mutex<HashMap<String, QueuedSnapshot>>,
     runtimes: Mutex<HashMap<String, Arc<RunControl>>>,
     revisions: Mutex<HashMap<String, u64>>,
+    #[cfg(test)]
+    hooks: TestHooks,
 }
 
 /// Cloneable application service handle. All workers hold the shared inner
@@ -663,6 +686,8 @@ impl TaskService {
                 queued: Mutex::new(HashMap::new()),
                 runtimes: Mutex::new(HashMap::new()),
                 revisions: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                hooks: TestHooks::default(),
             }),
         }
     }
@@ -1142,7 +1167,7 @@ enum DequeueTxn {
 
 enum BeginAttemptOutcome {
     Start(PendingAttempt),
-    Noop,
+    Noop { terminal: bool },
     InvalidRetry { registration_id: String },
 }
 
@@ -1151,6 +1176,36 @@ enum BeginAttemptOutcome {
 // ---------------------------------------------------------------------------
 
 impl TaskServiceInner {
+    fn run_submit_hook(&self) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .hooks
+                .submit_after_commit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
+    fn run_dequeue_hook(&self) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .hooks
+                .dequeue_after_commit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
     fn target_lock(&self, registration_id: &str) -> Arc<Mutex<()>> {
         let mut map = self
             .target_locks
@@ -1618,10 +1673,13 @@ impl TaskServiceInner {
             })
             .map_err(db_error_to_task)?;
 
-        // 5. Memory snapshots are published only after a successful commit;
-        //    process launch happens after the target lock is released.
-        drop(guard);
-        match txn_result {
+        // 5. Memory snapshots are published after a successful commit while
+        //    still holding the target lock, so cancel/replace/all-stop can
+        //    only clear them after publication (never before). Process launch
+        //    happens after the target lock is released.
+        self.run_submit_hook();
+        let mut pending_launch: Option<PendingLaunch> = None;
+        let result = match txn_result {
             SubmitTxnResult::Replay { receipt } | SubmitTxnResult::Skipped { receipt } => {
                 Ok(receipt)
             }
@@ -1658,10 +1716,15 @@ impl TaskServiceInner {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(pending.execution_id.clone(), frozen);
                 self.bump_execution_revision(&pending.execution_id);
-                self.launch_attempt(pending);
+                pending_launch = Some(pending);
                 Ok(receipt)
             }
+        };
+        drop(guard);
+        if let Some(pending) = pending_launch {
+            self.launch_attempt(pending);
         }
+        result
     }
 
     fn get_request(&self, request_id: &str) -> Result<Option<RequestView>, TaskError> {
@@ -1757,7 +1820,14 @@ impl TaskServiceInner {
                 TaskError::not_found(format!("request `{request_id}` was not found"))
             })?;
         match record.status {
-            RequestStatus::Cancelled => return Ok(record.view()),
+            RequestStatus::Cancelled => {
+                self.clear_frozen(request_id);
+                self.queued
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(request_id);
+                return Ok(record.view());
+            }
             RequestStatus::Queued => {}
             other => {
                 return Err(TaskError::conflict(format!(
@@ -1813,12 +1883,14 @@ impl TaskServiceInner {
                 Ok(next)
             })
             .map_err(db_error_to_task)?;
-        drop(guard);
+        // Clear the memory snapshots under the same target lock that
+        // serializes submit publication / replacement.
         self.clear_frozen(request_id);
         self.queued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(request_id);
+        drop(guard);
         Ok(updated.view())
     }
 
@@ -1989,10 +2061,10 @@ impl TaskServiceInner {
         registration_id: &str,
     ) -> Result<Vec<ExecutionSnapshot>, TaskError> {
         let now_ts = format_ts(self.clock.now());
-        let (queued_cancelled, active_ids) = {
+        let active_ids = {
             let lock = self.target_lock(registration_id);
             let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let result = self
+            let (queued_cancelled, active_ids) = self
                 .db
                 .with_write_txn(|tx| {
                     let mut cancelled = None;
@@ -2024,16 +2096,18 @@ impl TaskServiceInner {
                     Ok((cancelled, active))
                 })
                 .map_err(TaskError::from)?;
+            // Clear the cancelled queue snapshot while still holding the
+            // target lock so a concurrent submit cannot publish after it.
+            if let Some(request_id) = queued_cancelled {
+                self.clear_frozen(&request_id);
+                self.queued
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&request_id);
+            }
             drop(guard);
-            result
+            active_ids
         };
-        if let Some(request_id) = queued_cancelled {
-            self.clear_frozen(&request_id);
-            self.queued
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&request_id);
-        }
         let mut snapshots = Vec::new();
         for execution_id in active_ids {
             match self.stop_execution_inner(&execution_id) {
@@ -2262,21 +2336,44 @@ impl TaskServiceInner {
         }
     }
 
+    /// Clear a stale execution snapshot only when the DB says the execution is
+    /// terminal (or gone). Never called for a live Running/Stopping/Starting
+    /// retry, whose snapshot must survive concurrent ticks.
+    fn clear_frozen_if_execution_terminal(&self, execution_id: &str) {
+        match repo::load_execution(&self.db, execution_id) {
+            Ok(Some(execution)) if execution.state.is_terminal() => {
+                self.clear_frozen(execution_id);
+            }
+            Ok(None) => self.clear_frozen(execution_id),
+            _ => {}
+        }
+    }
+
     fn launch_attempt(self: &Arc<Self>, pending: PendingLaunch) -> bool {
         let lock = self.exec_lock(&pending.execution_id);
         let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let current = match repo::load_execution(&self.db, &pending.execution_id) {
             Ok(Some(execution)) => execution,
-            Ok(None) => return false,
+            Ok(None) => {
+                // Execution row is gone: no retry/attempt can still own it.
+                self.clear_frozen(&pending.execution_id);
+                return false;
+            }
             Err(error) => {
                 tracing::error!(%error, execution_id = %pending.execution_id, "failed to inspect execution before attempt");
                 return false;
             }
         };
+        if current.state.is_terminal() {
+            self.clear_frozen(&pending.execution_id);
+            return false;
+        }
         let first_attempt = match (current.state, current.attempt_count) {
             (ExecutionState::Starting, 0) => true,
             (ExecutionState::WaitingRetry, _) => false,
+            // Active attempt/retry (Running, Stopping, Starting with an
+            // existing attempt): keep its frozen snapshot untouched.
             _ => return false,
         };
         let mut retry_frozen: Option<FrozenInput> = None;
@@ -2303,6 +2400,11 @@ impl TaskServiceInner {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(&pending.execution_id);
                     self.clear_frozen(&pending.execution_id);
+                } else {
+                    // If another tick already started this retry, its state is
+                    // active and its snapshot must stay; if terminal
+                    // cancellation won, drop any residual snapshot.
+                    self.clear_frozen_if_execution_terminal(&pending.execution_id);
                 }
                 drop(guard);
                 if finalized {
@@ -2320,7 +2422,7 @@ impl TaskServiceInner {
         let retry_frozen_for_txn = retry_frozen.clone();
         let begin = self.db.with_write_txn(|tx| {
             let Some(mut execution) = repo::load_execution_tx(tx, &pending.execution_id)? else {
-                return Ok(BeginAttemptOutcome::Noop);
+                return Ok(BeginAttemptOutcome::Noop { terminal: true });
             };
             let attempt_no = match execution.state {
                 ExecutionState::Starting if execution.attempt_count == 0 => {
@@ -2353,7 +2455,11 @@ impl TaskServiceInner {
                         .map_err(|error| DbError::Msg(error.to_string()))?;
                     execution.attempt_count + 1
                 }
-                _ => return Ok(BeginAttemptOutcome::Noop),
+                _ => {
+                    return Ok(BeginAttemptOutcome::Noop {
+                        terminal: execution.state.is_terminal(),
+                    })
+                }
             };
             let run_id = Uuid::new_v4().to_string();
             let log_file = self
@@ -2418,7 +2524,12 @@ impl TaskServiceInner {
         });
         let pending_attempt = match begin {
             Ok(BeginAttemptOutcome::Start(attempt)) => attempt,
-            Ok(BeginAttemptOutcome::Noop) => return false,
+            Ok(BeginAttemptOutcome::Noop { terminal }) => {
+                if terminal {
+                    self.clear_frozen(&pending.execution_id);
+                }
+                return false;
+            }
             Ok(BeginAttemptOutcome::InvalidRetry { registration_id }) => {
                 self.bump_execution_revision(&pending.execution_id);
                 self.runtimes
@@ -2778,12 +2889,14 @@ impl TaskServiceInner {
             repo::finish_attempt_tx(
                 tx,
                 &attempt.id,
-                attempt_machine.state(),
-                exit_code,
-                if succeeded { None } else { Some(failure_reason) },
-                summary.as_deref(),
-                &now_ts,
-                &now_ts,
+                &repo::AttemptFinish {
+                    state: attempt_machine.state(),
+                    exit_code,
+                    failure_reason: if succeeded { None } else { Some(failure_reason) },
+                    summary: summary.as_deref(),
+                    finished_at: &now_ts,
+                    updated_at: &now_ts,
+                },
             )?;
             attempt.state = attempt_machine.state();
 
@@ -2914,8 +3027,10 @@ impl TaskServiceInner {
                 }
             }
         });
-        drop(guard);
-
+        // Publish terminal/waiting memory state under the execution lock so a
+        // concurrent launch cannot observe terminal while the snapshot is
+        // still present, and a running retry keeps its snapshot.
+        let mut dequeue_registration: Option<String> = None;
         match result {
             Ok(FinishTxn::Gone) => {}
             Ok(FinishTxn::WaitingRetry) => {
@@ -2932,12 +3047,16 @@ impl TaskServiceInner {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&execution_id);
                 self.clear_frozen(&execution_id);
-                if let Err(error) = self.try_dequeue_for_registration(&registration_id) {
-                    tracing::error!(%error, "dequeue after execution finish failed");
-                }
+                dequeue_registration = Some(registration_id);
             }
             Err(error) => {
                 tracing::error!(%error, execution_id = %execution_id, "failed to finish attempt");
+            }
+        }
+        drop(guard);
+        if let Some(registration_id) = dequeue_registration {
+            if let Err(error) = self.try_dequeue_for_registration(&registration_id) {
+                tracing::error!(%error, "dequeue after execution finish failed");
             }
         }
     }
@@ -3176,6 +3295,7 @@ impl TaskServiceInner {
             })
             .map_err(db_error_to_task)?;
 
+        self.run_dequeue_hook();
         match outcome {
             DequeueTxn::None => Ok(None),
             DequeueTxn::Cancelled { request_id } => {
@@ -3212,8 +3332,10 @@ mod tests {
     use crate::application::registration_service::{
         RegisterRequest, RegistrationService, TaskPolicy,
     };
+    use crate::domain::types::OverlapPolicy;
     use crate::platform::windows::credentials::{CredentialError, SecretProtector};
     use rusqlite::params;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use serde_json::json;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -5891,5 +6013,527 @@ mod tests {
             db_authorizer.calls.load(Ordering::SeqCst) > calls_before_retry,
             "retry must re-authorize the original principal"
         );
+    }
+
+    // -- Quality-review fixes: memory snapshot publication races -------------
+
+    fn install_submit_gate(service: &TaskService) -> (Receiver<()>, Sender<()>) {
+        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = at_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv();
+        });
+        *service
+            .inner
+            .hooks
+            .submit_after_commit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+        (at_rx, release_tx)
+    }
+
+    fn install_dequeue_gate(service: &TaskService) -> (Receiver<()>, Sender<()>) {
+        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = at_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv();
+        });
+        *service
+            .inner
+            .hooks
+            .dequeue_after_commit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+        (at_rx, release_tx)
+    }
+
+    fn wait_until_condition(mut condition: impl FnMut() -> bool, label: &str, timeout: TestDuration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if condition() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for {label}");
+            }
+            std::thread::sleep(TestDuration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn queued_cancel_during_submit_commit_cannot_republish_a_stale_snapshot() {
+        let env = TempEnv::new("race-submit-cancel");
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![Step::Block]));
+        let (_pkg, reg) = register_task(
+            &env,
+            "race-submit-cancel",
+            policy(OverlapPolicy::QueueOne, 0, 30),
+        );
+        let service = env.service(components(clock, authorizer, executor.clone()));
+        let active = service
+            .submit(SubmitRequest::new(&reg, Principal::user("alice")))
+            .unwrap();
+        let active_exec = active.execution_id.clone().unwrap();
+        executor.wait_entered(1);
+
+        let (at_rx, release_tx) = install_submit_gate(&service);
+        let submit_service = service.clone();
+        let submit_reg = reg.clone();
+        let submit_handle = std::thread::spawn(move || {
+            submit_service.submit(
+                SubmitRequest::new(&submit_reg, Principal::user("alice"))
+                    .with_input("name", json!("queued-race")),
+            )
+        });
+        at_rx
+            .recv_timeout(TestDuration::from_secs(5))
+            .expect("submit reached commit gate");
+        let queued_id: String = env
+            .db
+            .read_json("SELECT id FROM task_requests WHERE status = 'queued'", &[])
+            .unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let cancel_service = service.clone();
+        let cancel_id = queued_id.clone();
+        let (cancel_done_tx, cancel_done_rx) = std::sync::mpsc::channel::<()>();
+        let cancel_handle = std::thread::spawn(move || {
+            let result = cancel_service.cancel_request(&cancel_id);
+            let _ = cancel_done_tx.send(());
+            result
+        });
+        // On the buggy order the target lock was already released, so the
+        // cancellation completes while submit is paused before publication.
+        // Fixed order keeps the target lock through publication, so the cancel
+        // thread waits and clears the snapshot after publication instead.
+        let _completed_before_release = cancel_done_rx
+            .recv_timeout(TestDuration::from_millis(250))
+            .is_ok();
+        release_tx.send(()).unwrap();
+
+        let receipt = submit_handle.join().unwrap().unwrap();
+        let cancel_result = cancel_handle.join().unwrap().unwrap();
+        assert_eq!(receipt.request_id, queued_id);
+        assert_eq!(cancel_result.status, RequestStatus::Cancelled);
+        let view = service.get_request(&receipt.request_id).unwrap().unwrap();
+        assert_eq!(view.status, RequestStatus::Cancelled);
+        assert!(
+            !service.has_frozen_input(&receipt.request_id),
+            "cancelled queued request must not regain a frozen snapshot"
+        );
+        assert!(
+            !service
+                .inner
+                .queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&receipt.request_id),
+            "cancelled queued request must not regain a queued snapshot"
+        );
+
+        executor.release(&active_exec, 1, ExecutorOutcome::Exited { exit_code: 0 });
+        wait_for_execution(&service, &active_exec, |s| s.status == ExecutionState::Succeeded);
+        assert_eq!(count(&env.db, "executions"), 1);
+        assert_eq!(count(&env.db, "attempts"), 1);
+        assert_eq!(service.frozen_input_count(), 0);
+        assert!(service
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    #[test]
+    fn queued_replacement_and_stop_all_during_submit_commit_leave_no_snapshot() {
+        let env = TempEnv::new("race-submit-replace");
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![Step::Block]));
+        let (_pkg, reg) = register_task(
+            &env,
+            "race-submit-replace",
+            policy(OverlapPolicy::QueueOne, 0, 30),
+        );
+        let service = env.service(components(clock, authorizer, executor.clone()));
+        let active = service
+            .submit(SubmitRequest::new(&reg, Principal::user("alice")))
+            .unwrap();
+        let active_exec = active.execution_id.clone().unwrap();
+        executor.wait_entered(1);
+        let old = service
+            .submit(
+                SubmitRequest::new(&reg, Principal::user("alice"))
+                    .with_input("name", json!("old-queued")),
+            )
+            .unwrap();
+        assert_eq!(old.outcome, RequestOutcome::Queued);
+        assert!(service.has_frozen_input(&old.request_id));
+
+        let (at_rx, release_tx) = install_submit_gate(&service);
+        let submit_service = service.clone();
+        let submit_reg = reg.clone();
+        let submit_handle = std::thread::spawn(move || {
+            submit_service.submit(
+                SubmitRequest::new(&submit_reg, Principal::user("alice"))
+                    .with_input("name", json!("new-replacement")),
+            )
+        });
+        at_rx
+            .recv_timeout(TestDuration::from_secs(5))
+            .expect("replacement submit reached commit gate");
+        let new_id: String = env
+            .db
+            .read_json("SELECT id FROM task_requests WHERE status = 'queued'", &[])
+            .unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let stop_service = service.clone();
+        let stop_reg = reg.clone();
+        let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel::<()>();
+        let stop_handle = std::thread::spawn(move || {
+            let result = stop_service.stop_all_for_registration(&stop_reg);
+            let _ = stop_done_tx.send(());
+            result
+        });
+        let _completed_before_release = stop_done_rx
+            .recv_timeout(TestDuration::from_millis(300))
+            .is_ok();
+        release_tx.send(()).unwrap();
+
+        let receipt = submit_handle.join().unwrap().unwrap();
+        let stopped = stop_handle.join().unwrap().unwrap();
+        assert_eq!(receipt.request_id, new_id);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(
+            service.get_request(&old.request_id).unwrap().unwrap().status,
+            RequestStatus::Replaced
+        );
+        let new_view = service.get_request(&receipt.request_id).unwrap().unwrap();
+        assert_eq!(new_view.status, RequestStatus::Cancelled);
+        assert_eq!(new_view.reason, Some(RequestReason::User));
+        assert!(!service.has_frozen_input(&old.request_id));
+        assert!(!service.has_frozen_input(&receipt.request_id));
+        assert!(service
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+
+        let active_final =
+            wait_for_execution(&service, &active_exec, |s| s.status.is_terminal());
+        assert_eq!(active_final.status, ExecutionState::Cancelled);
+        assert_eq!(count(&env.db, "executions"), 1);
+        assert_eq!(count(&env.db, "attempts"), 1);
+        assert_eq!(executor.calls(), 1);
+        assert_eq!(service.frozen_input_count(), 0);
+    }
+
+    #[test]
+    fn first_launch_stop_all_during_submit_commit_leaves_no_snapshot_or_orphan_attempt() {
+        let env = TempEnv::new("race-first-launch");
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![Step::Block]));
+        let (_pkg, reg) = register_task(&env, "race-first-launch", TaskPolicy::default());
+        let service = env.service(components(clock, authorizer, executor.clone()));
+
+        let (at_rx, release_tx) = install_submit_gate(&service);
+        let submit_service = service.clone();
+        let submit_reg = reg.clone();
+        let submit_handle = std::thread::spawn(move || {
+            submit_service.submit(SubmitRequest::new(&submit_reg, Principal::user("alice")))
+        });
+        at_rx
+            .recv_timeout(TestDuration::from_secs(5))
+            .expect("first submit reached commit gate");
+
+        let stop_service = service.clone();
+        let stop_reg = reg.clone();
+        let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel::<()>();
+        let stop_handle = std::thread::spawn(move || {
+            let result = stop_service.stop_all_for_registration(&stop_reg);
+            let _ = stop_done_tx.send(());
+            result
+        });
+        let _completed_before_release = stop_done_rx
+            .recv_timeout(TestDuration::from_millis(300))
+            .is_ok();
+        release_tx.send(()).unwrap();
+
+        let receipt = submit_handle.join().unwrap().unwrap();
+        let stopped = stop_handle.join().unwrap().unwrap();
+        let exec_id = receipt.execution_id.clone().expect("started receipt");
+        assert!(stopped.is_empty() || stopped[0].execution_id == exec_id);
+        let final_snap = wait_for_execution(&service, &exec_id, |s| s.status.is_terminal());
+        assert_eq!(final_snap.status, ExecutionState::Cancelled);
+        assert!(
+            !service.has_frozen_input(&exec_id),
+            "terminal first execution must not retain a frozen snapshot"
+        );
+        assert!(service
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        let attempts = env
+            .db
+            .read_json("SELECT state FROM attempts WHERE execution_id = ?1", &[&exec_id])
+            .unwrap();
+        assert!(attempts.len() <= 1, "at most the pre-stop attempt may exist");
+        for attempt in &attempts {
+            assert!(
+                matches!(
+                    attempt["state"].as_str(),
+                    Some("cancelled") | Some("interrupted")
+                ),
+                "no orphan running/succeeded attempt may survive a pre-stop: {attempts:?}"
+            );
+        }
+        let request_view = service.get_request(&receipt.request_id).unwrap().unwrap();
+        assert_eq!(request_view.status, RequestStatus::Started);
+        assert_eq!(
+            request_view.execution_id.as_deref(),
+            Some(exec_id.as_str())
+        );
+        assert_eq!(service.frozen_input_count(), 0);
+    }
+
+    #[test]
+    fn dequeue_stop_race_never_leaves_snapshot_or_starts_after_terminal() {
+        let env = TempEnv::new("race-dequeue-stop");
+        let clock = Arc::new(TestClock::new(t0()));
+        let authorizer = Arc::new(TestAuthorizer::new());
+        let executor = Arc::new(ScriptedExecutor::new(vec![Step::Block]));
+        let (_pkg, reg) = register_task(
+            &env,
+            "race-dequeue-stop",
+            policy(OverlapPolicy::QueueOne, 0, 30),
+        );
+        let service = env.service(components(clock, authorizer, executor.clone()));
+        let first = service
+            .submit(SubmitRequest::new(&reg, Principal::user("alice")))
+            .unwrap();
+        let first_exec = first.execution_id.clone().unwrap();
+        executor.wait_entered(1);
+        let queued = service
+            .submit(
+                SubmitRequest::new(&reg, Principal::user("alice"))
+                    .with_input("name", json!("queued-dequeue-race")),
+            )
+            .unwrap();
+        assert_eq!(queued.outcome, RequestOutcome::Queued);
+        assert!(service.has_frozen_input(&queued.request_id));
+
+        let (at_rx, release_tx) = install_dequeue_gate(&service);
+        executor.release(&first_exec, 1, ExecutorOutcome::Exited { exit_code: 0 });
+        at_rx
+            .recv_timeout(TestDuration::from_secs(5))
+            .expect("dequeue reached commit gate");
+
+        // Dequeue committed queued -> started + created Execution, but has not
+        // published the frozen snapshot yet. Stop that Execution first.
+        let rows = env
+            .db
+            .read_json(
+                "SELECT e.id AS id FROM executions e
+                 JOIN task_definitions t ON t.id = e.task_id
+                 WHERE t.registration_id = ?1 AND e.state = 'starting'",
+                &[&reg],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let queued_exec = rows[0]["id"].as_str().unwrap().to_string();
+        let stop_service = service.clone();
+        let stop_exec = queued_exec.clone();
+        let stop_handle = std::thread::spawn(move || stop_service.stop_execution(&stop_exec));
+
+        let stopped_snap = wait_for_execution(&service, &queued_exec, |s| s.status.is_terminal());
+        assert_eq!(stopped_snap.status, ExecutionState::Cancelled);
+        assert_eq!(
+            service.get_request(&queued.request_id).unwrap().unwrap().status,
+            RequestStatus::Started
+        );
+        release_tx.send(()).unwrap();
+
+        let stop_result = stop_handle.join().unwrap().unwrap();
+        assert_eq!(stop_result.status, ExecutionState::Cancelled);
+        wait_until_condition(
+            || {
+                !service.has_frozen_input(&queued_exec)
+                    && !service.has_frozen_input(&queued.request_id)
+                    && service
+                        .inner
+                        .queued
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_empty()
+            },
+            "dequeue snapshot cleanup after stop",
+            TestDuration::from_secs(3),
+        );
+        assert_eq!(count(&env.db, "attempts"), 1);
+        assert_eq!(executor.calls(), 1);
+        assert_eq!(count(&env.db, "executions"), 2);
+        assert_eq!(service.frozen_input_count(), 0);
+        let view = service.get_request(&queued.request_id).unwrap().unwrap();
+        assert_eq!(view.status, RequestStatus::Started);
+        assert_eq!(view.execution_id.as_deref(), Some(queued_exec.as_str()));
+    }
+
+    // -- Quality-review fix: bounded ProcessExecutor cancel failure ----------
+
+    #[test]
+    fn process_executor_cancel_marker_failure_is_bounded_and_releases_job() {
+        use crate::runtime::process_supervisor::test_support;
+
+        let _process_guard = test_support::lock_process_tests();
+        let root = test_support::TempRoot::new("task-executor-cancel-fail");
+        let pkg_dir = root.path().join("pkg");
+        let run_dir = root.path().join("run");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let context_file = run_dir.join("context.json");
+        let cancel_file = run_dir.join("cancel.requested");
+        let log_file = run_dir.join("run.log");
+        let ready_file = root.path().join("ready");
+        let pid_file = root.path().join("pid");
+
+        let exe = test_support::current_exe_plain();
+        let resolved = resolve_executable(
+            &pkg_dir,
+            &exe.to_string_lossy(),
+            &WindowsPathEnv::from_current_process(),
+        )
+        .expect("resolve test fixture executable");
+        let manifest_json = json!({
+            "manifestVersion": 1,
+            "protocolVersion": "1.0",
+            "id": "pm.test.executor-fixture",
+            "name": "Executor Fixture",
+            "version": "1.0.0",
+            "kind": "task",
+            "entry": { "executable": "./run.exe", "args": [], "workingDirectory": "." }
+        });
+        let manifest = parse_manifest_bytes(manifest_json.to_string().as_bytes()).unwrap();
+        let negotiated = manifest.negotiate(&HostSupport::v1_3_default()).unwrap();
+
+        let mut environment = BTreeMap::new();
+        environment.insert("PM_PROTOCOL_VERSION".into(), "1.0".into());
+        environment.insert(
+            "PM_CONTEXT_FILE".into(),
+            context_file.to_string_lossy().into_owned(),
+        );
+        environment.insert(
+            "PM_PACKAGE_DIR".into(),
+            pkg_dir.to_string_lossy().into_owned(),
+        );
+        environment.insert(
+            "PM_RUN_DIR".into(),
+            run_dir.to_string_lossy().into_owned(),
+        );
+        environment.insert(
+            "PM_CANCEL_FILE".into(),
+            cancel_file.to_string_lossy().into_owned(),
+        );
+        environment.insert("PM_RUN_ID".into(), Uuid::new_v4().to_string());
+        environment.insert("PM_FIXTURE_MODE".into(), "linger".into());
+        environment.insert(
+            "PM_FIXTURE_READY_FILE".into(),
+            ready_file.to_string_lossy().into_owned(),
+        );
+        environment.insert(
+            "PM_FIXTURE_PID_FILE".into(),
+            pid_file.to_string_lossy().into_owned(),
+        );
+        environment.insert("PM_FIXTURE_LINGER_MS".into(), "4000".into());
+
+        let context_handle = RunContextFile::create(&context_file, b"{}").unwrap();
+        let job = AttemptJob {
+            execution_id: Uuid::new_v4().to_string(),
+            request_id: Uuid::new_v4().to_string(),
+            registration_id: Uuid::new_v4().to_string(),
+            task_id: Uuid::new_v4().to_string(),
+            attempt_no: 1,
+            run_id: Uuid::new_v4().to_string(),
+            manifest,
+            negotiated,
+            resolved_executable: resolved,
+            args: test_support::fixture_args(),
+            working_dir: root.path().to_path_buf(),
+            package_dir: pkg_dir,
+            run_dir,
+            context_file,
+            cancel_file: cancel_file.clone(),
+            log_file,
+            environment,
+            context_json: "{}".into(),
+            frozen_inputs: Map::new(),
+            trigger_type: TriggerType::Manual,
+            timeout_seconds: None,
+            stop_grace_seconds: 5,
+            context: context_handle,
+        };
+        let control = Arc::new(RunControl::default());
+        let control_thread = control.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_thread = started.clone();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let on_started = move || {
+                started_thread.store(true, Ordering::SeqCst);
+            };
+            let result = ProcessExecutor.execute(job, control_thread, &on_started);
+            let _ = result_tx.send(result);
+        });
+
+        wait_until_condition(
+            || ready_file.exists(),
+            "fixture process ready",
+            TestDuration::from_secs(5),
+        );
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Make the supervisor's cancel marker create fail: the script path is
+        // replaced by a directory, so `create_new` cannot create the marker.
+        fs::create_dir(&cancel_file).expect("occupy cancel path with a directory");
+        let cancel_requested_at = Instant::now();
+        control.request_cancel(ProcessCancelReason::User);
+        let outcome = result_rx
+            .recv_timeout(TestDuration::from_secs(2))
+            .expect("ProcessExecutor must exit boundedly when cancel marker creation fails");
+        assert!(
+            matches!(outcome, Ok(ExecutorOutcome::Failed { .. })),
+            "cancel-marker failure must yield a failed outcome, got {outcome:?}"
+        );
+        assert!(cancel_requested_at.elapsed() < TestDuration::from_secs(2));
+        wait_until_condition(
+            || !test_support::process_alive(pid),
+            "fixture process release after job drop",
+            TestDuration::from_secs(3),
+        );
+        let _ = fs::remove_dir(&cancel_file);
+        worker.join().unwrap();
     }
 }
