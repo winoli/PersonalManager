@@ -22,7 +22,7 @@ use windows::Win32::System::JobObjects::{
 };
 
 fn os_error(operation: &str, error: windows::core::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, format!("{operation} failed: {error}"))
+    io::Error::other(format!("{operation} failed: {error}"))
 }
 
 /// Owned Windows Job Object configured with `KILL_ON_JOB_CLOSE`.

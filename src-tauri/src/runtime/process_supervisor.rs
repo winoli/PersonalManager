@@ -28,7 +28,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -182,7 +181,7 @@ fn invalid(field: &'static str, message: impl Into<String>) -> LaunchError {
 }
 
 fn os_error(operation: &str, error: windows::core::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, format!("{operation} failed: {error}"))
+    io::Error::other(format!("{operation} failed: {error}"))
 }
 
 /// Confirmed, frozen launch input for one run. Fields are private so callers
@@ -496,10 +495,7 @@ impl AttributeList {
             let mut size = 0usize;
             let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
             if size == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "InitializeProcThreadAttributeList returned zero size",
-                ));
+                return Err(io::Error::other("InitializeProcThreadAttributeList returned zero size"));
             }
             let words = size.div_ceil(size_of::<u64>());
             let mut buffer = vec![0u64; words];
@@ -715,10 +711,7 @@ fn emit_line(
 fn join_reader(handle: Option<JoinHandle<DrainStats>>, name: &str) -> io::Result<DrainStats> {
     match handle {
         Some(handle) => handle.join().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("{name} reader thread panicked"),
-            )
+            io::Error::other(format!("{name} reader thread panicked"))
         }),
         None => Ok(DrainStats::default()),
     }
@@ -743,10 +736,7 @@ fn write_cancel_file(path: &Path, reason: CancelReason) -> io::Result<()> {
         reason: reason.as_str(),
     })
     .map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("serialize cancel marker: {error}"),
-        )
+        io::Error::other(format!("serialize cancel marker: {error}"))
     })?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -1068,10 +1058,7 @@ impl ManagedProcess {
         let deadline = match self.cancel_deadline {
             Some(deadline) => deadline,
             None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "cancel deadline missing after request_cancel",
-                ))
+                return Err(io::Error::other("cancel deadline missing after request_cancel"))
             }
         };
         self.finish_cancelled(deadline)
@@ -1161,6 +1148,7 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex as StdMutex;
     use std::time::Instant;
+    use uuid::Uuid;
 
     pub(crate) const FIXTURE_TEST: &str = "runtime::process_supervisor::tests::fixture_entry";
     static PROCESS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
@@ -1349,6 +1337,7 @@ mod tests {
     use crate::runtime::log_writer::{LogQuota, LOG_TRUNCATION_MARKER};
     use std::process::Stdio;
     use std::time::Instant;
+    use uuid::Uuid;
 
     fn resolved_current_exe() -> ResolvedExecutable {
         let exe = current_exe_plain();
@@ -1648,10 +1637,7 @@ mod tests {
 
     impl JobControl for FailingAssignJob {
         fn assign(&self, _process: HANDLE) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "simulated assignment failure",
-            ))
+            Err(io::Error::other("simulated assignment failure"))
         }
 
         fn terminate(&self, exit_code: u32) -> io::Result<()> {
@@ -1713,10 +1699,7 @@ mod tests {
         let root = TempRoot::new("resume-fail");
         let marker = root.path().join("marker.txt");
         let failing_resume = |_thread: HANDLE| -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "simulated resume failure",
-            ))
+            Err(io::Error::other("simulated resume failure"))
         };
         let pid_slot = Arc::new(Mutex::new(0u32));
         let mut baseline = 0u32;
@@ -2436,10 +2419,7 @@ mod tests {
     impl Write for FailAfter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if self.seen >= self.allowed {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "simulated disk write failure",
-                ));
+                return Err(io::Error::other("simulated disk write failure"));
             }
             let take = buf.len().min(self.allowed - self.seen);
             self.seen += take;
@@ -2519,6 +2499,23 @@ mod tests {
 
     fn required_env(key: &str) -> String {
         std::env::var(key).unwrap_or_else(|_| fixture_exit(98))
+    }
+
+    /// Spawn a fixture descendant that must outlive this fixture process while
+    /// it keeps the inherited stdout/stderr pipes open.
+    ///
+    /// The descendant inherits the supervisor's Job Object, so its lifetime is
+    /// owned by that job: the grace deadline, the natural drain timeout and
+    /// `KILL_ON_JOB_CLOSE` all terminate the whole tree. Waiting here would
+    /// prevent the fixture parent from exiting first, so instead the `Child` is
+    /// converted into an explicitly owned Windows process handle. Closing that
+    /// handle (when it is dropped) does not terminate the descendant; the Job
+    /// Object reclaims it, which is exactly the scenario under test.
+    fn spawn_descendant_owned_by_job(
+        mode: &str,
+        extra_env: &[(&str, &str)],
+    ) -> OwnedHandle {
+        OwnedHandle::from(spawn_grandchild(mode, extra_env))
     }
 
     fn run_fixture(mode: &str) -> ! {
@@ -2655,19 +2652,24 @@ mod tests {
             "exit_with_lingering_descendant" => {
                 let pid_file = required_env("PM_FIXTURE_PID_FILE");
                 let ready = required_env("PM_FIXTURE_READY_FILE");
-                let _grandchild =
-                    spawn_grandchild("linger", &[("PM_FIXTURE_PID_FILE", &pid_file)]);
+                let grandchild_handle = spawn_descendant_owned_by_job(
+                    "linger",
+                    &[("PM_FIXTURE_PID_FILE", &pid_file)],
+                );
                 wait_until(|| Path::new(&pid_file).exists(), Duration::from_secs(5));
                 fs::write(&ready, b"ready").expect("write ready");
                 fixture_write(&mut std::io::stdout(), "out:parent\n");
+                drop(grandchild_handle);
                 fixture_exit(0);
             }
             "cancel_with_lingering_descendant" => {
                 let cancel = required_env("PM_CANCEL_FILE");
                 let ready = required_env("PM_FIXTURE_READY_FILE");
                 let pid_file = required_env("PM_FIXTURE_PID_FILE");
-                let _grandchild =
-                    spawn_grandchild("linger", &[("PM_FIXTURE_PID_FILE", &pid_file)]);
+                let grandchild_handle = spawn_descendant_owned_by_job(
+                    "linger",
+                    &[("PM_FIXTURE_PID_FILE", &pid_file)],
+                );
                 wait_until(|| Path::new(&pid_file).exists(), Duration::from_secs(5));
                 fs::write(&ready, b"ready").expect("write ready");
                 fixture_write(&mut std::io::stdout(), "out:ready\n");
@@ -2680,6 +2682,7 @@ mod tests {
                                 .expect("write cleanup marker");
                         }
                         fixture_write(&mut std::io::stdout(), "out:cleanup\n");
+                        drop(grandchild_handle);
                         fixture_exit(23);
                     }
                     if start.elapsed() > Duration::from_secs(30) {
@@ -2702,8 +2705,9 @@ mod tests {
                 fixture_exit(90);
             }
             "late_parent" => {
-                let _grandchild = spawn_grandchild("late", &[]);
+                let grandchild_handle = spawn_descendant_owned_by_job("late", &[]);
                 fixture_write(&mut std::io::stdout(), "out:parent\n");
+                drop(grandchild_handle);
                 fixture_exit(0);
             }
             "late" => {

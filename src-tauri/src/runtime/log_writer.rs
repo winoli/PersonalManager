@@ -246,10 +246,7 @@ impl LogWriter {
     /// in the degraded state.
     pub fn flush(&mut self) -> io::Result<()> {
         if self.degraded {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "log writer is degraded",
-            ));
+            return Err(io::Error::other("log writer is degraded"));
         }
         if let Err(error) = self.sink.flush() {
             self.degraded = true;
@@ -598,10 +595,7 @@ mod tests {
     impl Write for FailAfter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if self.seen >= self.allowed {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "simulated disk write failure",
-                ));
+                return Err(io::Error::other("simulated disk write failure"));
             }
             let take = buf.len().min(self.allowed - self.seen);
             self.seen += take;
