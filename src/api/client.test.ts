@@ -6,6 +6,7 @@ import {
   IpcErrorException,
   applyConfigImport,
   cancelQueuedRequest,
+  deleteTaskSchedule,
   exportConfig,
   getActivityPage,
   getAppearanceSettings,
@@ -15,20 +16,26 @@ import {
   getServiceDetail,
   getShellNavigation,
   getTaskDetail,
+  getTaskSchedule,
   markNotificationIdsRead,
   markNotificationsRead,
   parseIpcError,
   precheckRegistration,
   previewConfigImport,
+  previewTaskSchedule,
   registerPackage,
   restartService,
   runTask,
+  saveTaskSchedule,
   searchShell,
+  setTaskScheduleEnabled,
   startService,
   stopExecution,
   stopService,
   stopTaskExecutions,
   updateAppearanceSettings,
+  updateServicePolicy,
+  updateTaskPolicy,
 } from './client'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -180,6 +187,75 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('apply_config_import', { request })
 
     expect(invokeMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('binds task schedule and task/service policy commands', async () => {
+    invokeMock.mockResolvedValue(undefined)
+    const spec = { type: 'daily' as const, localTime: '06:30:00', timeZone: 'UTC' }
+
+    await previewTaskSchedule(spec)
+    expect(invokeMock).toHaveBeenLastCalledWith('preview_task_schedule', {
+      spec,
+      count: null,
+    })
+    await previewTaskSchedule(spec, 5)
+    expect(invokeMock).toHaveBeenLastCalledWith('preview_task_schedule', { spec, count: 5 })
+
+    await getTaskSchedule('reg-task')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_task_schedule', {
+      registrationId: 'reg-task',
+    })
+    await saveTaskSchedule('reg-task', spec, true)
+    expect(invokeMock).toHaveBeenLastCalledWith('save_task_schedule', {
+      registrationId: 'reg-task',
+      spec,
+      enabled: true,
+    })
+    await saveTaskSchedule('reg-task', spec)
+    expect(invokeMock).toHaveBeenLastCalledWith('save_task_schedule', {
+      registrationId: 'reg-task',
+      spec,
+      enabled: null,
+    })
+    await setTaskScheduleEnabled('reg-task', false)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_task_schedule_enabled', {
+      registrationId: 'reg-task',
+      enabled: false,
+    })
+    await deleteTaskSchedule('reg-task')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_task_schedule', {
+      registrationId: 'reg-task',
+    })
+
+    const taskPolicy = {
+      timeoutSeconds: null,
+      maxRetries: 2,
+      retryIntervalSeconds: 5,
+      stopGraceSeconds: 10,
+      overlapPolicy: 'skip' as const,
+      maxParallelExecutions: 4,
+    }
+    await updateTaskPolicy('reg-task', taskPolicy)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_task_policy', {
+      registrationId: 'reg-task',
+      policy: taskPolicy,
+    })
+    const servicePolicy = {
+      autoStart: true,
+      readyTimeoutSeconds: 60,
+      maxRestarts: 2,
+      restartBackoffSeconds: [5],
+      autoRestartEnabled: true,
+      stableResetSeconds: 300,
+      stopGraceSeconds: 10,
+    }
+    await updateServicePolicy('reg-service', servicePolicy)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_service_policy', {
+      registrationId: 'reg-service',
+      policy: servicePolicy,
+    })
+
+    expect(invokeMock).toHaveBeenCalledTimes(9)
   })
 
   it('normalizes structured, stringified, and transport errors to IpcErrorException', async () => {

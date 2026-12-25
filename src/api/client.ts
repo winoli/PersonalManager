@@ -806,6 +806,46 @@ export interface ConfigExportDocument {
 }
 
 // ---------------------------------------------------------------------------
+// Task schedule / policy management DTOs
+// ---------------------------------------------------------------------------
+
+export interface TaskSchedulePreview {
+  spec: ScheduleSpec
+  /** RFC 3339 UTC occurrence timestamps (default 5 entries). */
+  occurrences: string[]
+}
+
+export interface TaskScheduleSnapshot {
+  revision: number
+  scheduleId: string
+  registrationId: string
+  spec: ScheduleSpec
+  enabled: boolean
+  /** Persisted high-water mark of the last accepted scheduled trigger. */
+  lastScheduledAt: string | null
+  lastOccurrenceUtc: string | null
+  nextOccurrenceUtc: string | null
+}
+
+export interface TaskScheduleDeleteResult {
+  revision: number
+  registrationId: string
+  deleted: boolean
+}
+
+export interface TaskPolicySnapshot {
+  revision: number
+  registrationId: string
+  policy: TaskPolicyDto
+}
+
+export interface ServicePolicySnapshot {
+  revision: number
+  registrationId: string
+  policy: ServicePolicyDto
+}
+
+// ---------------------------------------------------------------------------
 // Command request / response DTOs
 // ---------------------------------------------------------------------------
 
@@ -928,6 +968,13 @@ export const IPC_COMMANDS = {
   exportConfig: 'export_config',
   previewConfigImport: 'preview_config_import',
   applyConfigImport: 'apply_config_import',
+  previewTaskSchedule: 'preview_task_schedule',
+  getTaskSchedule: 'get_task_schedule',
+  saveTaskSchedule: 'save_task_schedule',
+  setTaskScheduleEnabled: 'set_task_schedule_enabled',
+  deleteTaskSchedule: 'delete_task_schedule',
+  updateTaskPolicy: 'update_task_policy',
+  updateServicePolicy: 'update_service_policy',
   updateAppearanceSettings: 'update_appearance_settings',
   markNotificationsRead: 'mark_notifications_read',
   markNotificationIdsRead: 'mark_notification_ids_read',
@@ -1000,6 +1047,65 @@ export function previewConfigImport(content: string): Promise<ConfigImportPrevie
 
 export function applyConfigImport(request: ConfigImportApplyRequest): Promise<ConfigImportResult> {
   return call<ConfigImportResult>(IPC_COMMANDS.applyConfigImport, { request })
+}
+
+// -- Task schedules / policies --------------------------------------------
+
+export function previewTaskSchedule(
+  spec: ScheduleSpec,
+  count?: number | null,
+): Promise<TaskSchedulePreview> {
+  return call<TaskSchedulePreview>(IPC_COMMANDS.previewTaskSchedule, {
+    spec,
+    count: count ?? null,
+  })
+}
+
+export function getTaskSchedule(registrationId: string): Promise<TaskScheduleSnapshot | null> {
+  return call<TaskScheduleSnapshot | null>(IPC_COMMANDS.getTaskSchedule, { registrationId })
+}
+
+export function saveTaskSchedule(
+  registrationId: string,
+  spec: ScheduleSpec,
+  enabled?: boolean | null,
+): Promise<TaskScheduleSnapshot> {
+  return call<TaskScheduleSnapshot>(IPC_COMMANDS.saveTaskSchedule, {
+    registrationId,
+    spec,
+    enabled: enabled ?? null,
+  })
+}
+
+export function setTaskScheduleEnabled(
+  registrationId: string,
+  enabled: boolean,
+): Promise<TaskScheduleSnapshot> {
+  return call<TaskScheduleSnapshot>(IPC_COMMANDS.setTaskScheduleEnabled, {
+    registrationId,
+    enabled,
+  })
+}
+
+export function deleteTaskSchedule(registrationId: string): Promise<TaskScheduleDeleteResult> {
+  return call<TaskScheduleDeleteResult>(IPC_COMMANDS.deleteTaskSchedule, { registrationId })
+}
+
+export function updateTaskPolicy(
+  registrationId: string,
+  policy: TaskPolicyDto,
+): Promise<TaskPolicySnapshot> {
+  return call<TaskPolicySnapshot>(IPC_COMMANDS.updateTaskPolicy, { registrationId, policy })
+}
+
+export function updateServicePolicy(
+  registrationId: string,
+  policy: ServicePolicyDto,
+): Promise<ServicePolicySnapshot> {
+  return call<ServicePolicySnapshot>(IPC_COMMANDS.updateServicePolicy, {
+    registrationId,
+    policy,
+  })
 }
 
 // -- Appearance / notifications / registration ---------------------------

@@ -14,6 +14,7 @@ use crate::application::task_service::{
 use crate::domain::schedule::{is_misfire, ScheduleSpec};
 use crate::infrastructure::db::{Database, DbError};
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -161,12 +162,25 @@ impl Scheduler {
         let last_occurrence = existing
             .as_ref()
             .and_then(|row| row.last_occurrence_utc.clone());
+        let activity_kind = match existing.as_ref() {
+            None => "schedule_created",
+            Some(row) if row.spec_json != spec_json => "schedule_updated",
+            Some(row) if row.enabled != enabled => {
+                if enabled {
+                    "schedule_enabled"
+                } else {
+                    "schedule_disabled"
+                }
+            }
+            Some(_) => "schedule_saved",
+        };
         let id = match existing.as_ref() {
             Some(row) => {
                 let id = row.id.clone();
                 let expected_spec = row.spec_json.clone();
+                let activity_id = id.clone();
                 self.inner.db.with_write_txn(|tx| {
-                    tx.execute(
+                    let changed = tx.execute(
                         "UPDATE schedules
                          SET spec_json = ?2, enabled = ?3, next_occurrence_utc = ?4, updated_at = ?5
                          WHERE id = ?1 AND spec_json = ?6",
@@ -179,12 +193,33 @@ impl Scheduler {
                             &expected_spec
                         ],
                     )?;
+                    if changed != 1 {
+                        return Err(DbError::Msg(
+                            "schedule plan changed while saving".to_string(),
+                        ));
+                    }
+                    let payload = json!({
+                        "registrationId": registration_id,
+                        "scheduleId": activity_id,
+                        "enabled": enabled,
+                        "spec": spec,
+                    });
+                    repo::insert_activity_tx(
+                        tx,
+                        "task",
+                        registration_id,
+                        activity_kind,
+                        &format!("Task schedule {activity_kind}"),
+                        Some(&payload),
+                        &now_ts,
+                    )?;
                     Ok(())
                 })?;
                 id
             }
             None => {
                 let id = Uuid::new_v4().to_string();
+                let activity_id = id.clone();
                 self.inner.db.with_write_txn(|tx| {
                     tx.execute(
                         "INSERT INTO schedules
@@ -200,6 +235,21 @@ impl Scheduler {
                             &created_at,
                             &now_ts
                         ],
+                    )?;
+                    let payload = json!({
+                        "registrationId": registration_id,
+                        "scheduleId": activity_id,
+                        "enabled": enabled,
+                        "spec": spec,
+                    });
+                    repo::insert_activity_tx(
+                        tx,
+                        "task",
+                        registration_id,
+                        activity_kind,
+                        &format!("Task schedule {activity_kind}"),
+                        Some(&payload),
+                        &now_ts,
                     )?;
                     Ok(())
                 })?;
@@ -272,6 +322,21 @@ impl Scheduler {
                 "DELETE FROM schedules WHERE id = ?1 AND spec_json = ?2",
                 rusqlite::params![&row.id, &row.spec_json],
             )?;
+            if changed == 1 {
+                let payload = json!({
+                    "registrationId": row.registration_id,
+                    "scheduleId": row.id,
+                });
+                repo::insert_activity_tx(
+                    tx,
+                    "task",
+                    &row.registration_id,
+                    "schedule_deleted",
+                    "Task schedule deleted",
+                    Some(&payload),
+                    &format_ts(self.inner.clock.now()),
+                )?;
+            }
             Ok(changed == 1)
         })?;
         self.inner
@@ -303,6 +368,26 @@ impl Scheduler {
             return Ok(None);
         };
         Ok(Some(row_to_schedule_record(row)?))
+    }
+
+    /// Compute the next `count` strictly-future occurrences for a validated
+    /// `ScheduleSpec`, using the scheduler clock and the existing pure domain
+    /// engine. Preview never mutates plans, cache or the database.
+    pub fn preview_next(
+        &self,
+        spec: &ScheduleSpec,
+        count: usize,
+    ) -> Result<Vec<String>, SchedulerError> {
+        spec.validate().map_err(SchedulerError::InvalidSchedule)?;
+        let now = self.inner.clock.now();
+        let mut cursor = now;
+        let mut occurrences = Vec::with_capacity(count);
+        for _ in 0..count {
+            let next = spec.next_after(cursor);
+            occurrences.push(format_ts(next));
+            cursor = next;
+        }
+        Ok(occurrences)
     }
 
     /// Startup initialisation: compute only the next strictly-future
@@ -579,8 +664,10 @@ fn parse_row_spec(row: &ScheduleRow) -> Result<ScheduleSpec, SchedulerError> {
 impl SchedulerInner {
     fn task_id_for(&self, registration_id: &str) -> Result<Option<String>, SchedulerError> {
         let rows = self.db.read_json(
-            "SELECT id FROM task_definitions WHERE registration_id = ?1
-             ORDER BY created_at ASC, id ASC LIMIT 1",
+            "SELECT t.id FROM task_definitions t
+             JOIN registered_scripts r ON r.id = t.registration_id
+             WHERE t.registration_id = ?1 AND r.kind = 'task' AND r.removed_at IS NULL
+             ORDER BY t.created_at ASC, t.id ASC LIMIT 1",
             &[&registration_id],
         )?;
         Ok(rows.first().and_then(|row| row_opt_text(row, "id")))

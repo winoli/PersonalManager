@@ -15,6 +15,10 @@ use crate::application::config_service::{
     ConfigError, ConfigErrorCode, ConfigImportApplyRequest, ConfigImportPreview, ConfigImportResult,
     ConfigService,
 };
+use crate::application::management_service::{
+    ManagementError, ManagementErrorCode, ManagementService, ServicePolicySnapshot,
+    TaskPolicySnapshot, TaskScheduleDeleteResult, TaskSchedulePreview, TaskScheduleSnapshot,
+};
 use crate::application::read_models::{
     ActivityPage, ActivityQuery, AllowedAction, AppearanceSettings, DashboardSnapshot,
     ExecutionCard, ExecutionDetail, NotificationPage, NotificationQuery, NotificationReadState,
@@ -31,6 +35,7 @@ use crate::application::task_service::{
     ExecutionSnapshot, SubmitRequest, TaskError, TaskErrorCode,
 };
 use crate::bootstrap::lifecycle::Lifecycle;
+use crate::domain::schedule::ScheduleSpec;
 use crate::domain::service_state::ServiceState;
 use crate::infrastructure::db::DbError;
 use crate::protocol::event_parser::ScriptKind;
@@ -176,6 +181,29 @@ impl From<ConfigError> for IpcError {
         Self::new(code, error.message)
             .with_detail(detail)
             .retryable(retryable)
+    }
+}
+
+impl From<ManagementError> for IpcError {
+    fn from(error: ManagementError) -> Self {
+        let code = match error.code {
+            ManagementErrorCode::Validation => IpcErrorCode::Validation,
+            ManagementErrorCode::Forbidden => IpcErrorCode::Forbidden,
+            ManagementErrorCode::Unavailable => IpcErrorCode::Unavailable,
+            ManagementErrorCode::NotFound => IpcErrorCode::NotFound,
+            ManagementErrorCode::Storage => IpcErrorCode::Storage,
+        };
+        let detail = match error.detail {
+            Some(detail) => detail,
+            None => match code {
+                IpcErrorCode::Validation => "validation".to_string(),
+                IpcErrorCode::Forbidden => "forbidden".to_string(),
+                IpcErrorCode::Unavailable => "unavailable".to_string(),
+                IpcErrorCode::NotFound => "not_found".to_string(),
+                _ => "storage".to_string(),
+            },
+        };
+        Self::new(code, error.message).with_detail(detail)
     }
 }
 
@@ -601,6 +629,91 @@ impl AppState {
             .map_err(Into::into)
     }
 
+    // -- Schedule / policy management --------------------------------------
+
+    pub fn preview_task_schedule(
+        &self,
+        spec: &ScheduleSpec,
+        count: Option<u32>,
+    ) -> Result<TaskSchedulePreview, IpcError> {
+        let db = self.lifecycle.database();
+        let scheduler = self.lifecycle.scheduler();
+        ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
+            .preview_schedule(spec, count)
+            .map_err(Into::into)
+    }
+
+    pub fn get_task_schedule(
+        &self,
+        registration_id: &str,
+    ) -> Result<Option<TaskScheduleSnapshot>, IpcError> {
+        let db = self.lifecycle.database();
+        let scheduler = self.lifecycle.scheduler();
+        ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
+            .get_schedule(registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn save_task_schedule(
+        &self,
+        registration_id: &str,
+        spec: &ScheduleSpec,
+        enabled: Option<bool>,
+    ) -> Result<TaskScheduleSnapshot, IpcError> {
+        let db = self.lifecycle.database();
+        let scheduler = self.lifecycle.scheduler();
+        ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
+            .save_schedule(registration_id, spec, enabled)
+            .map_err(Into::into)
+    }
+
+    pub fn set_task_schedule_enabled(
+        &self,
+        registration_id: &str,
+        enabled: bool,
+    ) -> Result<TaskScheduleSnapshot, IpcError> {
+        let db = self.lifecycle.database();
+        let scheduler = self.lifecycle.scheduler();
+        ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
+            .set_schedule_enabled(registration_id, enabled)
+            .map_err(Into::into)
+    }
+
+    pub fn delete_task_schedule(
+        &self,
+        registration_id: &str,
+    ) -> Result<TaskScheduleDeleteResult, IpcError> {
+        let db = self.lifecycle.database();
+        let scheduler = self.lifecycle.scheduler();
+        ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
+            .delete_schedule(registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn update_task_policy(
+        &self,
+        registration_id: &str,
+        policy: &TaskPolicy,
+    ) -> Result<TaskPolicySnapshot, IpcError> {
+        let db = self.lifecycle.database();
+        let scheduler = self.lifecycle.scheduler();
+        ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
+            .update_task_policy(registration_id, policy)
+            .map_err(Into::into)
+    }
+
+    pub fn update_service_policy(
+        &self,
+        registration_id: &str,
+        policy: &ServicePolicy,
+    ) -> Result<ServicePolicySnapshot, IpcError> {
+        let db = self.lifecycle.database();
+        let scheduler = self.lifecycle.scheduler();
+        ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
+            .update_service_policy(registration_id, policy)
+            .map_err(Into::into)
+    }
+
     // -- Writes -------------------------------------------------------------
 
     pub fn update_appearance_settings(
@@ -911,6 +1024,80 @@ pub async fn apply_config_import(
 }
 
 #[tauri::command]
+pub async fn preview_task_schedule(
+    state: tauri::State<'_, AppState>,
+    spec: ScheduleSpec,
+    count: Option<u32>,
+) -> Result<TaskSchedulePreview, IpcError> {
+    run_blocking(state, move |app| app.preview_task_schedule(&spec, count)).await
+}
+
+#[tauri::command]
+pub async fn get_task_schedule(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<Option<TaskScheduleSnapshot>, IpcError> {
+    run_blocking(state, move |app| app.get_task_schedule(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn save_task_schedule(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    spec: ScheduleSpec,
+    enabled: Option<bool>,
+) -> Result<TaskScheduleSnapshot, IpcError> {
+    run_blocking(state, move |app| {
+        app.save_task_schedule(&registration_id, &spec, enabled)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_task_schedule_enabled(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    enabled: bool,
+) -> Result<TaskScheduleSnapshot, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_task_schedule_enabled(&registration_id, enabled)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_task_schedule(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<TaskScheduleDeleteResult, IpcError> {
+    run_blocking(state, move |app| app.delete_task_schedule(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn update_task_policy(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    policy: TaskPolicy,
+) -> Result<TaskPolicySnapshot, IpcError> {
+    run_blocking(state, move |app| {
+        app.update_task_policy(&registration_id, &policy)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_service_policy(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    policy: ServicePolicy,
+) -> Result<ServicePolicySnapshot, IpcError> {
+    run_blocking(state, move |app| {
+        app.update_service_policy(&registration_id, &policy)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn update_appearance_settings(
     state: tauri::State<'_, AppState>,
     request: UpdateAppearanceSettingsRequest,
@@ -1022,6 +1209,7 @@ mod tests {
     use super::*;
     use crate::application::config_service::{ConfigImportAction, ConfigImportDecision};
     use crate::application::read_models::SummaryKind;
+    use crate::domain::schedule::ScheduleSpec;
     use crate::application::task_service::{
         AttemptJob, Clock, ExecutorError, ExecutorOutcome, RunControl, ScriptExecutor,
     };
@@ -1797,6 +1985,177 @@ mod tests {
         assert_eq!(stale.code, IpcErrorCode::Conflict);
         assert_eq!(stale.detail.as_deref(), Some("preview_stale"));
         assert!(stale.retryable);
+    }
+
+    // -- Schedule and policy commands -------------------------------------
+
+    #[test]
+    fn schedule_and_policy_commands_persist_readback_and_gate_shutdown() {
+        let env = TestEnv::new("schedule-policy");
+        let task_pkg = TempPackage::task("sched-pol");
+        let (task_reg, _) = env.register_task(&task_pkg, OverlapPolicy::Skip);
+        let service_pkg = TempPackage::service("sched-svc");
+        let service_reg = env.register_service(&service_pkg, ServicePolicy::default());
+        let spec = ScheduleSpec::Daily {
+            local_time: chrono::NaiveTime::from_hms_opt(6, 30, 0).unwrap(),
+            time_zone: "UTC".to_string(),
+        };
+
+        let preview = env.app.preview_task_schedule(&spec, Some(5)).unwrap();
+        assert_eq!(preview.occurrences.len(), 5);
+        assert_eq!(preview.occurrences[0], "2026-01-01T06:30:00.000Z");
+        assert_eq!(preview.occurrences[1], "2026-01-02T06:30:00.000Z");
+
+        let saved = env
+            .app
+            .save_task_schedule(&task_reg, &spec, Some(true))
+            .unwrap();
+        assert!(saved.enabled);
+        assert!(!saved.schedule_id.is_empty());
+        assert_eq!(
+            saved.next_occurrence_utc.as_deref(),
+            Some("2026-01-01T06:30:00.000Z")
+        );
+        let got = env.app.get_task_schedule(&task_reg).unwrap().unwrap();
+        assert_eq!(got.schedule_id, saved.schedule_id);
+        let detail = env.app.get_task_detail(&task_reg).unwrap();
+        assert_eq!(detail.schedule.spec, Some(spec.clone()));
+        assert_eq!(
+            detail.schedule.next_occurrence_utc.as_deref(),
+            Some("2026-01-01T06:30:00.000Z")
+        );
+
+        let disabled = env.app.set_task_schedule_enabled(&task_reg, false).unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.next_occurrence_utc, None);
+        let enabled = env.app.set_task_schedule_enabled(&task_reg, true).unwrap();
+        assert!(enabled.enabled);
+        assert!(enabled.next_occurrence_utc.is_some());
+
+        let task_policy = TaskPolicy {
+            timeout_seconds: Some(120),
+            max_retries: 2,
+            retry_interval_seconds: 5,
+            stop_grace_seconds: 20,
+            overlap_policy: OverlapPolicy::QueueOne,
+            max_parallel_executions: 2,
+        };
+        let task_policy_snapshot = env
+            .app
+            .update_task_policy(&task_reg, &task_policy)
+            .unwrap();
+        assert_eq!(task_policy_snapshot.policy.max_retries, 2);
+        assert_eq!(task_policy_snapshot.policy.max_parallel_executions, 2);
+        let detail = env.app.get_task_detail(&task_reg).unwrap();
+        assert_eq!(detail.policy.timeout_seconds, Some(120));
+        assert_eq!(detail.policy.overlap_policy, OverlapPolicy::QueueOne);
+        assert_eq!(detail.policy.stop_grace_seconds, 20);
+
+        let service_policy = ServicePolicy {
+            auto_start: true,
+            ready_timeout_seconds: 30,
+            max_restarts: 2,
+            restart_backoff_seconds: vec![1, 2],
+            auto_restart_enabled: true,
+            stable_reset_seconds: 120,
+            stop_grace_seconds: 5,
+        };
+        let service_policy_snapshot = env
+            .app
+            .update_service_policy(&service_reg, &service_policy)
+            .unwrap();
+        assert!(service_policy_snapshot.policy.auto_start);
+        let service_detail = env.app.get_service_detail(&service_reg).unwrap();
+        assert!(service_detail.policy.auto_start);
+        assert_eq!(service_detail.policy.ready_timeout_seconds, 30);
+        assert_eq!(service_detail.policy.max_restarts, 2);
+        assert!(service_detail.policy.auto_restart_enabled);
+        assert_eq!(service_detail.policy.restart_backoff_seconds, vec![1, 2]);
+
+        // Policy/schedule writes never launch scripts or services.
+        let db = env.app.lifecycle().database();
+        assert_eq!(
+            db.read_json("SELECT COUNT(*) AS n FROM service_sessions", &[]).unwrap()[0]["n"],
+            0
+        );
+        assert_eq!(
+            db.read_json("SELECT COUNT(*) AS n FROM task_requests", &[]).unwrap()[0]["n"],
+            0
+        );
+        let activity = env
+            .app
+            .get_activity_page(ActivityQuery {
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        for kind in [
+            "schedule_created",
+            "schedule_disabled",
+            "schedule_enabled",
+            "task_policy_updated",
+            "service_policy_updated",
+        ] {
+            assert!(
+                activity.items.iter().any(|item| item.kind == kind),
+                "missing activity {kind}"
+            );
+        }
+
+        // Error mapping.
+        let invalid_spec = ScheduleSpec::Interval {
+            anchor_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+            period_secs: 30,
+        };
+        let error = env.app.preview_task_schedule(&invalid_spec, None).unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::Validation);
+        assert_eq!(error.detail.as_deref(), Some("invalid_schedule"));
+        let error = env
+            .app
+            .update_task_policy(
+                &task_reg,
+                &TaskPolicy {
+                    max_parallel_executions: 17,
+                    ..TaskPolicy::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::Validation);
+        assert_eq!(error.detail.as_deref(), Some("invalid_task_policy"));
+        let error = env
+            .app
+            .update_service_policy(
+                &task_reg,
+                &ServicePolicy::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::NotFound);
+        let error = env
+            .app
+            .update_task_policy(
+                &service_reg,
+                &TaskPolicy::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::NotFound);
+
+        let deleted = env.app.delete_task_schedule(&task_reg).unwrap();
+        assert!(deleted.deleted);
+        assert!(env.app.get_task_schedule(&task_reg).unwrap().is_none());
+
+        env.lifecycle.shutdown().unwrap();
+        let preview = env.app.preview_task_schedule(&spec, Some(5)).unwrap();
+        assert_eq!(preview.occurrences.len(), 5);
+        for error in [
+            env.app.save_task_schedule(&task_reg, &spec, Some(true)).unwrap_err(),
+            env.app.set_task_schedule_enabled(&task_reg, true).unwrap_err(),
+            env.app.delete_task_schedule(&task_reg).unwrap_err(),
+            env.app.update_task_policy(&task_reg, &TaskPolicy::default()).unwrap_err(),
+            env.app.update_service_policy(&service_reg, &ServicePolicy::default()).unwrap_err(),
+        ] {
+            assert_eq!(error.code, IpcErrorCode::Unavailable);
+            assert_eq!(error.detail.as_deref(), Some("shutting_down"));
+        }
     }
 
     // -- Registration precheck / trust -------------------------------------
