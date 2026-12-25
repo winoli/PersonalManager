@@ -122,13 +122,20 @@ impl std::error::Error for WatchError {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WatchFrame {
-    Snapshot { execution: ExecutionSnapshot },
-    Error { code: WatchErrorCode, message: String },
+    Snapshot {
+        execution: Box<ExecutionSnapshot>,
+    },
+    Error {
+        code: WatchErrorCode,
+        message: String,
+    },
 }
 
 impl WatchFrame {
     pub fn snapshot(execution: ExecutionSnapshot) -> Self {
-        Self::Snapshot { execution }
+        Self::Snapshot {
+            execution: Box::new(execution),
+        }
     }
 
     pub fn error(code: WatchErrorCode, message: impl Into<String>) -> Self {
@@ -179,8 +186,17 @@ struct Subscription {
     last_offered_revision: Option<u64>,
     last_delivered: Option<ExecutionSnapshot>,
     pending: Option<ExecutionSnapshot>,
-    in_flight: bool,
+    pending_error: Option<PendingError>,
+    /// True from delivery claim until the callback has returned, including
+    /// evaluation, the callback itself and finalization.
+    delivering: bool,
     last_progress_emit_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingError {
+    code: WatchErrorCode,
+    message: String,
 }
 
 struct RequestWatchInner {
@@ -204,14 +220,22 @@ impl Drop for RequestWatchInner {
     }
 }
 
+enum SelectedKind {
+    Error(PendingError),
+    Terminal(ExecutionSnapshot),
+    Snapshot {
+        snapshot: ExecutionSnapshot,
+        progress_only: bool,
+    },
+}
+
 struct SelectedDelivery {
     id: u64,
     caller: WatchCaller,
     execution_id: String,
     request_id: String,
-    snapshot: ExecutionSnapshot,
-    progress_only: bool,
-    terminal: bool,
+    callback: WatchCallback,
+    kind: SelectedKind,
 }
 
 fn is_progress_only(
@@ -357,7 +381,8 @@ impl RequestWatch {
                 last_offered_revision: None,
                 last_delivered: None,
                 pending: None,
-                in_flight: false,
+                pending_error: None,
+                delivering: false,
                 last_progress_emit_at: None,
             };
             state.subs.insert(id, subscription);
@@ -423,6 +448,8 @@ impl RequestWatch {
     }
 
     /// Re-check current authorization for every active subscription.
+    /// Denials are queued as error frames on the subscription and delivered
+    /// in order by the serialized delivery owner; no callback is invoked here.
     pub fn revalidate(&self) {
         let subscriptions: Vec<(u64, WatchCaller, String, String)> = {
             let state = self
@@ -445,34 +472,42 @@ impl RequestWatch {
                 })
                 .collect()
         };
-        let mut removals = Vec::new();
+        let mut queued = false;
         for (id, caller, execution_id, request_id) in subscriptions {
             if let Err(code) =
                 self.inner
                     .evaluate_live_access(&caller, &execution_id, &request_id)
             {
-                let callback = {
+                let changed = {
                     let mut state = self
                         .inner
                         .shared
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state
-                        .subs
-                        .remove(&id)
-                        .and_then(|sub| sub.activated.then_some(sub.callback))
+                    match state.subs.get_mut(&id) {
+                        Some(sub) if sub.activated => {
+                            if sub.pending_error.is_none() {
+                                sub.pending_error = Some(PendingError {
+                                    code,
+                                    message: live_error_message(code).to_string(),
+                                });
+                            }
+                            sub.pending = None;
+                            true
+                        }
+                        Some(_) => {
+                            state.subs.remove(&id);
+                            true
+                        }
+                        None => false,
+                    }
                 };
-                if let Some(callback) = callback {
-                    removals.push((callback, code));
-                }
+                queued |= changed;
             }
         }
-        if !removals.is_empty() {
+        if queued {
             self.inner.shared.cv.notify_all();
-        }
-        for (callback, code) in removals {
-            invoke_callback(callback, WatchFrame::error(code, live_error_message(code)));
         }
     }
 
@@ -504,42 +539,13 @@ impl RequestWatch {
 
     /// Disconnected transport: send a `cancelled` error frame then release.
     pub fn cancel_mount(&self, mount_id: &str, message: &str) -> usize {
-        let (count, callbacks): (usize, Vec<WatchCallback>) = {
-            let mut state = self
-                .inner
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let ids: Vec<u64> = state
-                .subs
-                .values()
-                .filter(|sub| sub.caller.mount_id == mount_id)
-                .map(|sub| sub.id)
-                .collect();
-            let mut callbacks = Vec::new();
-            for id in &ids {
-                if let Some(sub) = state.subs.remove(id) {
-                    // No callback may fire before the handle is delivered and
-                    // activated; unactivated setup placeholders are dropped
-                    // silently and quota is released.
-                    if sub.activated {
-                        callbacks.push(sub.callback);
-                    }
-                }
-            }
-            (ids.len(), callbacks)
-        };
-        if count > 0 {
-            self.inner.shared.cv.notify_all();
-            for callback in callbacks {
-                invoke_callback(
-                    callback,
-                    WatchFrame::error(WatchErrorCode::Cancelled, message),
-                );
-            }
-        }
-        count
+        self.inner.queue_mount_error(
+            mount_id,
+            PendingError {
+                code: WatchErrorCode::Cancelled,
+                message: message.to_string(),
+            },
+        )
     }
 
     /// History cleanup: send `history_gone` to every subscription of the
@@ -776,7 +782,7 @@ impl RequestWatchInner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for sub in state.subs.values_mut() {
-                if sub.execution_id != snapshot.execution_id {
+                if sub.execution_id != snapshot.execution_id || sub.pending_error.is_some() {
                     continue;
                 }
                 if sub.initialized && sub.request_id != snapshot.request_id {
@@ -800,7 +806,17 @@ impl RequestWatchInner {
         code: WatchErrorCode,
         message: &str,
     ) -> usize {
-        let (count, callbacks): (usize, Vec<WatchCallback>) = {
+        self.queue_execution_error(
+            execution_id,
+            PendingError {
+                code,
+                message: message.to_string(),
+            },
+        )
+    }
+
+    fn queue_execution_error(&self, execution_id: &str, error: PendingError) -> usize {
+        let count = {
             let mut state = self
                 .shared
                 .state
@@ -812,140 +828,293 @@ impl RequestWatchInner {
                 .filter(|sub| sub.execution_id == execution_id)
                 .map(|sub| sub.id)
                 .collect();
-            let mut callbacks = Vec::new();
-            for id in &ids {
-                if let Some(sub) = state.subs.remove(id) {
-                    // Unactivated setup placeholders must not receive any
-                    // callback before the handle is activated.
-                    if sub.activated {
-                        callbacks.push(sub.callback);
+            let mut count = 0usize;
+            for id in ids {
+                let remove_silently = state
+                    .subs
+                    .get(&id)
+                    .is_some_and(|sub| !sub.initialized || !sub.activated);
+                if remove_silently {
+                    if state.subs.remove(&id).is_some() {
+                        count += 1;
                     }
+                    continue;
+                }
+                if let Some(sub) = state.subs.get_mut(&id) {
+                    if sub.pending_error.is_none() {
+                        sub.pending_error = Some(error.clone());
+                    }
+                    sub.pending = None;
+                    count += 1;
                 }
             }
-            (ids.len(), callbacks)
+            count
         };
         if count > 0 {
             self.shared.cv.notify_all();
-            for callback in callbacks {
-                invoke_callback(callback, WatchFrame::error(code, message));
+        }
+        count
+    }
+
+    fn queue_mount_error(&self, mount_id: &str, error: PendingError) -> usize {
+        let count = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ids: Vec<u64> = state
+                .subs
+                .values()
+                .filter(|sub| sub.caller.mount_id == mount_id)
+                .map(|sub| sub.id)
+                .collect();
+            let mut count = 0usize;
+            for id in ids {
+                let remove_silently = state
+                    .subs
+                    .get(&id)
+                    .is_some_and(|sub| !sub.initialized || !sub.activated);
+                if remove_silently {
+                    if state.subs.remove(&id).is_some() {
+                        count += 1;
+                    }
+                    continue;
+                }
+                if let Some(sub) = state.subs.get_mut(&id) {
+                    if sub.pending_error.is_none() {
+                        sub.pending_error = Some(error.clone());
+                    }
+                    sub.pending = None;
+                    count += 1;
+                }
             }
+            count
+        };
+        if count > 0 {
+            self.shared.cv.notify_all();
         }
         count
     }
 
     fn process_due(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         loop {
-            let (selected, next_due) = {
-                let mut state = self
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut selected: Option<SelectedDelivery> = None;
-                let mut next_due: Option<DateTime<Utc>> = None;
-                for sub in state.subs.values_mut() {
-                    if !sub.initialized || !sub.activated || sub.in_flight {
-                        continue;
-                    }
-                    let Some(snapshot) = sub.pending.clone() else {
-                        continue;
-                    };
-                    if sub
-                        .last_delivered
-                        .as_ref()
-                        .is_some_and(|last| snapshot.revision <= last.revision)
-                    {
-                        sub.pending = None;
-                        continue;
-                    }
-                    let terminal = snapshot.status.is_terminal();
-                    let progress_only = is_progress_only(sub.last_delivered.as_ref(), &snapshot);
-                    if progress_only && !terminal {
-                        if let Some(last) = sub.last_progress_emit_at {
-                            let due =
-                                last + Duration::milliseconds(PROGRESS_MIN_INTERVAL_MS);
-                            if now < due {
-                                if next_due.map_or(true, |current| due < current) {
-                                    next_due = Some(due);
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    sub.in_flight = true;
-                    selected = Some(SelectedDelivery {
-                        id: sub.id,
-                        caller: sub.caller.clone(),
-                        execution_id: sub.execution_id.clone(),
-                        request_id: sub.request_id.clone(),
-                        snapshot,
-                        progress_only,
-                        terminal,
-                    });
-                    break;
-                }
-                if selected.is_none() {
-                    return next_due;
-                }
-                (selected, next_due)
-            };
+            let (selected, next_due) = self.take_next_delivery(now);
             let Some(selected) = selected else {
                 return next_due;
             };
-            let access = self.evaluate_live_access(
-                &selected.caller,
-                &selected.execution_id,
-                &selected.request_id,
-            );
-            let delivery = match access {
-                Ok(()) => {
-                    let mut state = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let frame = WatchFrame::snapshot(selected.snapshot.clone());
-                    let deliver = match state.subs.get_mut(&selected.id) {
-                        Some(sub)
-                            if sub.execution_id == selected.execution_id
-                                && sub.caller == selected.caller =>
-                        {
-                            if sub
-                                .pending
-                                .as_ref()
-                                .is_some_and(|pending| pending.revision <= selected.snapshot.revision)
-                            {
-                                sub.pending = None;
-                            }
-                            sub.in_flight = false;
-                            sub.last_delivered = Some(selected.snapshot.clone());
-                            if selected.progress_only {
-                                sub.last_progress_emit_at = Some(now);
-                            }
-                            Some((sub.callback.clone(), frame))
-                        }
-                        _ => None,
-                    };
-                    if deliver.is_some() && selected.terminal {
-                        state.subs.remove(&selected.id);
-                    }
-                    deliver
+            self.deliver_selected(selected);
+        }
+    }
+
+    fn take_next_delivery(
+        &self,
+        now: DateTime<Utc>,
+    ) -> (Option<SelectedDelivery>, Option<DateTime<Utc>>) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next_due: Option<DateTime<Utc>> = None;
+        let ids: Vec<u64> = state.subs.keys().copied().collect();
+        for id in ids {
+            let candidate = {
+                let Some(sub) = state.subs.get(&id) else {
+                    continue;
+                };
+                if !sub.initialized || !sub.activated || sub.delivering {
+                    continue;
                 }
-                Err(code) => {
-                    let mut state = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state
-                        .subs
-                        .remove(&selected.id)
-                        .map(|sub| (sub.callback, WatchFrame::error(code, live_error_message(code))))
+                if let Some(error) = sub.pending_error.clone() {
+                    Some(Err(error))
+                } else {
+                    sub.pending.clone().map(Ok)
                 }
             };
-            self.shared.cv.notify_all();
-            if let Some((callback, frame)) = delivery {
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            let snapshot = match candidate {
+                Err(error) => {
+                    let sub = state.subs.remove(&id).expect("subscription checked above");
+                    return (
+                        Some(SelectedDelivery {
+                            id,
+                            caller: sub.caller,
+                            execution_id: sub.execution_id,
+                            request_id: sub.request_id,
+                            callback: sub.callback,
+                            kind: SelectedKind::Error(error),
+                        }),
+                        next_due,
+                    );
+                }
+                Ok(snapshot) => snapshot,
+            };
+            let (stale, terminal, progress_only, last_progress_emit_at) = {
+                let sub = state.subs.get(&id).expect("subscription checked above");
+                (
+                    sub.last_delivered
+                        .as_ref()
+                        .is_some_and(|last| snapshot.revision <= last.revision),
+                    snapshot.status.is_terminal(),
+                    is_progress_only(sub.last_delivered.as_ref(), &snapshot),
+                    sub.last_progress_emit_at,
+                )
+            };
+            if stale {
+                if let Some(sub) = state.subs.get_mut(&id) {
+                    sub.pending = None;
+                }
+                continue;
+            }
+            if progress_only && !terminal {
+                if let Some(last) = last_progress_emit_at {
+                    let due = last + Duration::milliseconds(PROGRESS_MIN_INTERVAL_MS);
+                    if now < due {
+                        if next_due.is_none_or(|current| due < current) {
+                            next_due = Some(due);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if terminal {
+                let sub = state.subs.remove(&id).expect("subscription checked above");
+                return (
+                    Some(SelectedDelivery {
+                        id,
+                        caller: sub.caller,
+                        execution_id: sub.execution_id,
+                        request_id: sub.request_id,
+                        callback: sub.callback,
+                        kind: SelectedKind::Terminal(snapshot),
+                    }),
+                    next_due,
+                );
+            }
+            let sub = state.subs.get_mut(&id).expect("subscription checked above");
+            sub.delivering = true;
+            let selected = SelectedDelivery {
+                id,
+                caller: sub.caller.clone(),
+                execution_id: sub.execution_id.clone(),
+                request_id: sub.request_id.clone(),
+                callback: sub.callback.clone(),
+                kind: SelectedKind::Snapshot {
+                    snapshot,
+                    progress_only,
+                },
+            };
+            return (Some(selected), next_due);
+        }
+        (None, next_due)
+    }
+
+    fn deliver_selected(&self, selected: SelectedDelivery) {
+        let SelectedDelivery {
+            id,
+            caller,
+            execution_id,
+            request_id,
+            callback,
+            kind,
+        } = selected;
+        match kind {
+            SelectedKind::Error(error) => {
+                invoke_callback(callback, WatchFrame::error(error.code, error.message));
+                self.shared.cv.notify_all();
+            }
+            SelectedKind::Terminal(snapshot) => {
+                let frame = match self.evaluate_live_access(&caller, &execution_id, &request_id) {
+                    Ok(()) => WatchFrame::snapshot(snapshot),
+                    Err(code) => WatchFrame::error(code, live_error_message(code)),
+                };
                 invoke_callback(callback, frame);
+                self.shared.cv.notify_all();
+            }
+            SelectedKind::Snapshot {
+                snapshot,
+                progress_only,
+            } => {
+                let access =
+                    self.evaluate_live_access(&caller, &execution_id, &request_id);
+                let pre = {
+                    let mut state = self
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match state.subs.get_mut(&id) {
+                        Some(sub)
+                            if sub.delivering
+                                && sub.caller == caller
+                                && sub.execution_id == execution_id
+                                && sub.request_id == request_id =>
+                        {
+                            let error = match (sub.pending_error.take(), access) {
+                                (Some(error), _) => Some(error),
+                                (None, Err(code)) => Some(PendingError {
+                                    code,
+                                    message: live_error_message(code).to_string(),
+                                }),
+                                (None, Ok(())) => None,
+                            };
+                            if let Some(error) = error {
+                                let sub = state
+                                    .subs
+                                    .remove(&id)
+                                    .expect("subscription checked above");
+                                Some(Err((sub.callback, error)))
+                            } else {
+                                Some(Ok(sub.callback.clone()))
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                match pre {
+                    None => {
+                        // Unsubscribed/released/superseded while authorizing:
+                        // drop the stale frame without invoking the callback.
+                    }
+                    Some(Err((callback, error))) => {
+                        self.shared.cv.notify_all();
+                        invoke_callback(callback, WatchFrame::error(error.code, error.message));
+                    }
+                    Some(Ok(callback)) => {
+                        invoke_callback(callback, WatchFrame::snapshot(snapshot.clone()));
+                        let delivered_at = self.clock.now();
+                        let mut state = self
+                            .shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(sub) = state.subs.get_mut(&id) {
+                            if sub.delivering
+                                && sub.caller == caller
+                                && sub.execution_id == execution_id
+                                && sub.request_id == request_id
+                            {
+                                if sub
+                                    .pending
+                                    .as_ref()
+                                    .is_some_and(|pending| pending.revision <= snapshot.revision)
+                                {
+                                    sub.pending = None;
+                                }
+                                sub.last_delivered = Some(snapshot);
+                                if progress_only {
+                                    sub.last_progress_emit_at = Some(delivered_at);
+                                }
+                                sub.delivering = false;
+                            }
+                        }
+                        drop(state);
+                        self.shared.cv.notify_all();
+                    }
+                }
             }
         }
     }
@@ -1353,7 +1522,7 @@ mod tests {
 
     fn snapshot_of(frame: WatchFrame) -> ExecutionSnapshot {
         match frame {
-            WatchFrame::Snapshot { execution } => execution,
+            WatchFrame::Snapshot { execution } => *execution,
             other => panic!("expected snapshot frame, got {other:?}"),
         }
     }
@@ -1948,6 +2117,225 @@ mod tests {
     }
 
     #[test]
+    fn slow_callback_is_serialized_across_pump_background_and_terminal() {
+        let f = fixture("serial-terminal");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let control = f.executor.control_for(&exec);
+        let slow = SlowCallback::new(2, None);
+        let handle = f
+            .watch
+            .subscribe(caller.clone(), &exec, slow.callback())
+            .unwrap();
+        assert!(f.watch.activate(&handle).unwrap());
+        assert_eq!(slow.calls(), 1, "initial frame delivered");
+
+        control.emit_event(progress_event(1.0, 100.0));
+        slow.wait_blocked();
+        assert_eq!(slow.calls(), 2);
+
+        // Terminal commits while the second callback is still running.
+        f.executor.release(&exec, ExecutorOutcome::Exited { exit_code: 0 });
+        wait_for_execution(&f.service, &exec, |s| s.status.is_terminal());
+        wait_pending_terminal(&f.watch, &exec, &slow);
+        // Concurrent pump must not invoke another callback for this
+        // subscription while the in-flight callback has not returned.
+        f.watch.pump();
+        let calls_while_blocked = slow.calls();
+        let max_while_blocked = slow.max_active();
+
+        slow.release_blocked();
+        if calls_while_blocked == 2 {
+            // In the fixed implementation the terminal frame is delivered
+            // only after the slow callback returns.
+            wait_until(
+                || {
+                    f.watch.pump();
+                    slow.calls() >= 3
+                },
+                "terminal frame after slow callback returns",
+            );
+        }
+        assert_eq!(
+            calls_while_blocked, 2,
+            "no callback may overlap the in-flight callback"
+        );
+        assert_eq!(
+            max_while_blocked, 1,
+            "at most one callback per subscription may run at a time"
+        );
+        assert_eq!(slow.max_active(), 1);
+        assert_eq!(slow.calls(), 3, "terminal frame delivered exactly once");
+        let terminal = snapshot_of(slow.frame(2));
+        assert_eq!(terminal.execution_id, exec);
+        assert_eq!(terminal.status, ExecutionState::Succeeded);
+        assert!(terminal.status.is_terminal());
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        f.watch.pump();
+        assert_eq!(slow.calls(), 3, "no frames after terminal auto-release");
+    }
+
+    #[test]
+    fn slow_callback_serializes_revocation_error_and_drops_after_unmount() {
+        let f = fixture("serial-revoke");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let control = f.executor.control_for(&exec);
+        let slow = SlowCallback::new(2, None);
+        let handle = f
+            .watch
+            .subscribe(caller.clone(), &exec, slow.callback())
+            .unwrap();
+        assert!(f.watch.activate(&handle).unwrap());
+        control.emit_event(progress_event(1.0, 100.0));
+        slow.wait_blocked();
+
+        // Revocation while the slow callback is running must queue the
+        // acl_denied frame behind it, never invoke it concurrently.
+        f.auth.revoke(&caller, &f.reg);
+        f.watch.revalidate();
+        let calls_after_revoke = slow.calls();
+        let max_after_revoke = slow.max_active();
+        slow.release_blocked();
+        if calls_after_revoke == 2 {
+            wait_until(
+                || {
+                    f.watch.pump();
+                    slow.calls() >= 3
+                },
+                "acl_denied frame after slow callback returns",
+            );
+        }
+        assert_eq!(
+            calls_after_revoke, 2,
+            "revocation error must wait for the in-flight callback"
+        );
+        assert_eq!(max_after_revoke, 1);
+        assert_eq!(slow.max_active(), 1);
+        assert_eq!(slow.calls(), 3);
+        assert_eq!(
+            error_code_of(slow.frame(2)),
+            WatchErrorCode::AclDenied,
+            "error frame must follow the in-flight snapshot once"
+        );
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        f.watch.pump();
+        assert_eq!(slow.calls(), 3);
+
+        // Unmount/release drops the pending frame even when a callback is
+        // still in flight; no callback or pending frame may survive it.
+        let f = fixture("serial-unmount");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let control = f.executor.control_for(&exec);
+        let slow = SlowCallback::new(2, None);
+        let handle = f
+            .watch
+            .subscribe(caller.clone(), &exec, slow.callback())
+            .unwrap();
+        assert!(f.watch.activate(&handle).unwrap());
+        control.emit_event(progress_event(1.0, 100.0));
+        slow.wait_blocked();
+        f.clock.advance_millis(200);
+        control.emit_event(progress_event(2.0, 100.0));
+        f.watch.pump();
+        let calls_before_unmount = slow.calls();
+        let max_before_unmount = slow.max_active();
+        assert_eq!(f.watch.release_mount(&caller.mount_id), 1);
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        slow.release_blocked();
+        f.watch.pump();
+        assert_eq!(
+            calls_before_unmount, 2,
+            "pending snapshot must not overlap the slow callback"
+        );
+        assert_eq!(max_before_unmount, 1);
+        assert_eq!(slow.calls(), 2, "released subscription drops pending frames");
+        assert_eq!(slow.max_active(), 1);
+        cleanup(&f, &[exec]);
+    }
+
+    #[test]
+    fn callback_panic_does_not_stall_or_leak_delivery() {
+        let f = fixture("panic-callback");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let control = f.executor.control_for(&exec);
+        let slow = SlowCallback::new(0, Some(2));
+        let handle = f
+            .watch
+            .subscribe(caller.clone(), &exec, slow.callback())
+            .unwrap();
+        assert!(f.watch.activate(&handle).unwrap());
+        assert_eq!(slow.calls(), 1);
+
+        control.emit_event(progress_event(1.0, 100.0));
+        wait_until(|| slow.calls() >= 2, "panicking progress callback");
+        f.executor.release(&exec, ExecutorOutcome::Exited { exit_code: 0 });
+        wait_for_execution(&f.service, &exec, |s| s.status.is_terminal());
+        wait_until(
+            || {
+                f.watch.pump();
+                slow.calls() >= 3
+            },
+            "terminal frame after panicking callback",
+        );
+        let terminal = snapshot_of(slow.frame(2));
+        assert_eq!(terminal.status, ExecutionState::Succeeded);
+        assert_eq!(slow.max_active(), 1);
+        assert_eq!(f.watch.active_subscription_count(), 0);
+        f.watch.pump();
+        assert_eq!(slow.calls(), 3);
+    }
+
+    #[test]
+    fn callback_can_reenter_pump_and_unsubscribe_without_deadlock() {
+        let f = fixture("reentrant");
+        let caller = plugin_caller("m1", "plugin-a");
+        f.auth.grant(&caller, &f.reg, WatchAccess::TriggerOwned);
+        let (_req, exec) = submit_running(&f, &caller);
+        let control = f.executor.control_for(&exec);
+        let watch = f.watch.clone();
+        let handle_cell: Arc<Mutex<Option<WatchHandle>>> = Arc::new(Mutex::new(None));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback: WatchCallback = {
+            let watch = watch.clone();
+            let handle_cell = handle_cell.clone();
+            let calls = calls.clone();
+            Arc::new(move |_frame: WatchFrame| {
+                let call_no = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                // Re-enter pump from inside the callback every time.
+                watch.pump();
+                if call_no == 2 {
+                    let handle = handle_cell.lock().unwrap().clone();
+                    if let Some(handle) = handle {
+                        assert!(watch.unsubscribe(&handle));
+                    }
+                }
+            })
+        };
+        let handle = watch.subscribe(caller.clone(), &exec, callback).unwrap();
+        *handle_cell.lock().unwrap() = Some(handle.clone());
+        assert!(watch.activate(&handle).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(watch.active_subscription_count(), 1);
+
+        control.emit_event(progress_event(1.0, 100.0));
+        wait_until(|| calls.load(Ordering::SeqCst) >= 2, "reentrant progress callback");
+        f.watch.pump();
+        assert_eq!(watch.active_subscription_count(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        control.emit_event(progress_event(2.0, 100.0));
+        f.watch.pump();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        cleanup(&f, &[exec]);
+    }
+
+    #[test]
     fn watch_frame_json_matches_bridge_shape() {
         let f = fixture("json");
         let caller = plugin_caller("m1", "plugin-a");
@@ -2005,6 +2393,123 @@ mod tests {
         );
         assert_eq!(f.watch.active_subscription_count(), 0);
         assert!(!f.watch.unsubscribe(&handle));
+    }
+
+    struct SlowCallback {
+        frames: Mutex<Vec<WatchFrame>>,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        block_on_call: usize,
+        entered: Mutex<bool>,
+        entered_cv: Condvar,
+        released: Mutex<bool>,
+        released_cv: Condvar,
+        panic_on_call: Option<usize>,
+    }
+
+    impl SlowCallback {
+        fn new(block_on_call: usize, panic_on_call: Option<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                frames: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+                block_on_call,
+                entered: Mutex::new(false),
+                entered_cv: Condvar::new(),
+                released: Mutex::new(false),
+                released_cv: Condvar::new(),
+                panic_on_call,
+            })
+        }
+
+        fn callback(self: &Arc<Self>) -> WatchCallback {
+            let state = self.clone();
+            Arc::new(move |frame: WatchFrame| {
+                let active = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+                state.max_active.fetch_max(active, Ordering::SeqCst);
+                let call_no = {
+                    let mut frames = state.frames.lock().unwrap();
+                    frames.push(frame);
+                    frames.len()
+                };
+                if state.block_on_call == call_no {
+                    {
+                        let mut entered = state.entered.lock().unwrap();
+                        *entered = true;
+                        state.entered_cv.notify_all();
+                    }
+                    let mut released = state.released.lock().unwrap();
+                    while !*released {
+                        released = state
+                            .released_cv
+                            .wait(released)
+                            .unwrap_or_else(|p| p.into_inner());
+                    }
+                }
+                state.active.fetch_sub(1, Ordering::SeqCst);
+                if state.panic_on_call == Some(call_no) {
+                    panic!("slow callback panic in test");
+                }
+            })
+        }
+
+        fn wait_blocked(&self) {
+            wait_until(|| *self.entered.lock().unwrap(), "slow callback to block");
+        }
+
+        fn release_blocked(&self) {
+            *self.released.lock().unwrap() = true;
+            self.released_cv.notify_all();
+        }
+
+        fn calls(&self) -> usize {
+            self.frames.lock().unwrap().len()
+        }
+
+        fn max_active(&self) -> usize {
+            self.max_active.load(Ordering::SeqCst)
+        }
+
+        fn frame(&self, index: usize) -> WatchFrame {
+            self.frames.lock().unwrap()[index].clone()
+        }
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool, label: &str) {
+        let deadline = Instant::now() + StdDuration::from_secs(3);
+        loop {
+            if condition() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for {label}");
+            }
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+    }
+
+    fn wait_pending_terminal(watch: &RequestWatch, execution_id: &str, slow: &SlowCallback) {
+        wait_until(
+            || {
+                let has_terminal = {
+                    let state = watch
+                        .inner
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    state.subs.values().any(|sub| {
+                        sub.execution_id == execution_id
+                            && sub
+                                .pending
+                                .as_ref()
+                                .is_some_and(|pending| pending.status.is_terminal())
+                    })
+                };
+                has_terminal || slow.calls() >= 3
+            },
+            "terminal snapshot to be offered or delivered",
+        );
     }
 
     struct BlockingAuth {

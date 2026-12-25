@@ -214,6 +214,9 @@ impl TaskAuthorizer for AllowAllAuthorizer {
 
 type TaskEventSink = Arc<dyn Fn(EventKind) + Send + Sync>;
 
+/// Execution snapshot change listener registered by runtime layers (watch).
+pub type ExecutionListener = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Cancellation and runtime event state shared between the service and a
 /// running attempt.
 pub struct RunControl {
@@ -746,7 +749,7 @@ struct TaskServiceInner {
     runtimes: Mutex<HashMap<String, Arc<RunControl>>>,
     revisions: Mutex<HashMap<String, u64>>,
     attempt_updates: Mutex<HashMap<String, AttemptUpdateState>>,
-    listeners: Mutex<Vec<(u64, Arc<dyn Fn(&str) + Send + Sync>)>>,
+    listeners: Mutex<Vec<(u64, ExecutionListener)>>,
     next_listener_id: AtomicU64,
     #[cfg(test)]
     hooks: TestHooks,
@@ -869,10 +872,7 @@ impl TaskService {
     /// Subscribe to execution snapshot changes. Notifications happen after
     /// the revision is bumped and without holding any database lock; the
     /// listener should only buffer/signal work.
-    pub fn add_execution_listener(
-        &self,
-        listener: Arc<dyn Fn(&str) + Send + Sync>,
-    ) -> u64 {
+    pub fn add_execution_listener(&self, listener: ExecutionListener) -> u64 {
         let id = self.inner.next_listener_id.fetch_add(1, Ordering::SeqCst);
         self.inner
             .listeners
@@ -1463,7 +1463,7 @@ impl TaskServiceInner {
             *value += 1;
             *value
         };
-        let listeners: Vec<Arc<dyn Fn(&str) + Send + Sync>> = self
+        let listeners: Vec<ExecutionListener> = self
             .listeners
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
