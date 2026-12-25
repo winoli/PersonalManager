@@ -21,8 +21,15 @@ import type {
   RequestView,
   ServiceActionSnapshot,
   ServiceDetail,
+  ServicePolicyDto,
+  ServicePolicySnapshot,
   ServiceSessionDto,
   TaskDetail,
+  TaskPolicyDto,
+  TaskPolicySnapshot,
+  TaskScheduleDeleteResult,
+  TaskSchedulePreview,
+  TaskScheduleSnapshot,
 } from '@/api/client'
 import { App, type NavigateEventsSubscriber } from '@/App'
 import type { PagesPort } from '@/components/pages/port'
@@ -699,6 +706,94 @@ export function configImportResult(
   }
 }
 
+export function taskPolicyDto(overrides: Partial<TaskPolicyDto> = {}): TaskPolicyDto {
+  return {
+    timeoutSeconds: null,
+    maxRetries: 0,
+    retryIntervalSeconds: 30,
+    stopGraceSeconds: 10,
+    overlapPolicy: 'skip',
+    maxParallelExecutions: 4,
+    ...overrides,
+  }
+}
+
+export function taskPolicySnapshot(overrides: Partial<TaskPolicySnapshot> = {}): TaskPolicySnapshot {
+  return {
+    revision: 2,
+    registrationId: 't1',
+    policy: taskPolicyDto(),
+    ...overrides,
+  }
+}
+
+export function servicePolicyDto(overrides: Partial<ServicePolicyDto> = {}): ServicePolicyDto {
+  return {
+    autoStart: false,
+    readyTimeoutSeconds: 30,
+    maxRestarts: 3,
+    restartBackoffSeconds: [1, 2, 4],
+    autoRestartEnabled: true,
+    stableResetSeconds: 60,
+    stopGraceSeconds: 5,
+    ...overrides,
+  }
+}
+
+export function servicePolicySnapshot(
+  overrides: Partial<ServicePolicySnapshot> = {},
+): ServicePolicySnapshot {
+  return {
+    revision: 2,
+    registrationId: 's1',
+    policy: servicePolicyDto(),
+    ...overrides,
+  }
+}
+
+export function taskScheduleSnapshot(
+  overrides: Partial<TaskScheduleSnapshot> = {},
+): TaskScheduleSnapshot {
+  return {
+    revision: 2,
+    scheduleId: 'sch-1',
+    registrationId: 't1',
+    spec: { type: 'daily', localTime: '09:00:00', timeZone: 'Asia/Shanghai' },
+    enabled: true,
+    lastScheduledAt: null,
+    lastOccurrenceUtc: null,
+    nextOccurrenceUtc: SAMPLE_TIME,
+    ...overrides,
+  }
+}
+
+export function taskSchedulePreview(
+  overrides: Partial<TaskSchedulePreview> = {},
+): TaskSchedulePreview {
+  return {
+    spec: { type: 'daily', localTime: '09:00:00', timeZone: 'Asia/Shanghai' },
+    occurrences: [
+      '2026-12-27T01:00:00.000Z',
+      '2026-12-28T01:00:00.000Z',
+      '2026-12-29T01:00:00.000Z',
+      '2026-12-30T01:00:00.000Z',
+      '2026-12-31T01:00:00.000Z',
+    ],
+    ...overrides,
+  }
+}
+
+export function taskScheduleDeleteResult(
+  overrides: Partial<TaskScheduleDeleteResult> = {},
+): TaskScheduleDeleteResult {
+  return {
+    revision: 3,
+    registrationId: 't1',
+    deleted: true,
+    ...overrides,
+  }
+}
+
 /** 页面端口假实现：所有方法默认返回真实形状的空值，测试按需覆盖。 */
 export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
   return {
@@ -719,6 +814,15 @@ export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
     exportConfig: vi.fn().mockResolvedValue(configExportDocument()),
     previewConfigImport: vi.fn().mockResolvedValue(configImportPreview()),
     applyConfigImport: vi.fn().mockResolvedValue(configImportResult()),
+    previewTaskSchedule: vi.fn().mockResolvedValue(taskSchedulePreview()),
+    getTaskSchedule: vi.fn().mockResolvedValue(null),
+    saveTaskSchedule: vi.fn().mockResolvedValue(taskScheduleSnapshot()),
+    setTaskScheduleEnabled: vi
+      .fn()
+      .mockResolvedValue(taskScheduleSnapshot({ enabled: false, nextOccurrenceUtc: null })),
+    deleteTaskSchedule: vi.fn().mockResolvedValue(taskScheduleDeleteResult()),
+    updateTaskPolicy: vi.fn().mockResolvedValue(taskPolicySnapshot()),
+    updateServicePolicy: vi.fn().mockResolvedValue(servicePolicySnapshot()),
     ...overrides,
   }
 }

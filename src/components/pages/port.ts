@@ -20,9 +20,17 @@ import type {
   RegisterPackageResult,
   RequestReceipt,
   RequestView,
+  ScheduleSpec,
   ServiceActionSnapshot,
   ServiceDetail,
+  ServicePolicyDto,
+  ServicePolicySnapshot,
   TaskDetail,
+  TaskPolicyDto,
+  TaskPolicySnapshot,
+  TaskScheduleDeleteResult,
+  TaskSchedulePreview,
+  TaskScheduleSnapshot,
 } from '@/api/client'
 
 export interface PagesPort {
@@ -48,4 +56,16 @@ export interface PagesPort {
   exportConfig(): Promise<ConfigExportDocument>
   previewConfigImport(content: string): Promise<ConfigImportPreview>
   applyConfigImport(request: ConfigImportApplyRequest): Promise<ConfigImportResult>
+  // 任务计划与任务 / 服务策略（管理写入；不会启动或停止任何脚本、服务）
+  previewTaskSchedule(spec: ScheduleSpec, count?: number | null): Promise<TaskSchedulePreview>
+  getTaskSchedule(registrationId: string): Promise<TaskScheduleSnapshot | null>
+  saveTaskSchedule(
+    registrationId: string,
+    spec: ScheduleSpec,
+    enabled?: boolean | null,
+  ): Promise<TaskScheduleSnapshot>
+  setTaskScheduleEnabled(registrationId: string, enabled: boolean): Promise<TaskScheduleSnapshot>
+  deleteTaskSchedule(registrationId: string): Promise<TaskScheduleDeleteResult>
+  updateTaskPolicy(registrationId: string, policy: TaskPolicyDto): Promise<TaskPolicySnapshot>
+  updateServicePolicy(registrationId: string, policy: ServicePolicyDto): Promise<ServicePolicySnapshot>
 }

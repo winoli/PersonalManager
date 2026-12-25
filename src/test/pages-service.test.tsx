@@ -53,10 +53,8 @@ describe('4.4 服务详情页', () => {
 
     expect(screen.getByText('当前没有活动会话。')).toBeInTheDocument()
     expect(screen.getByText('还没有历史会话。')).toBeInTheDocument()
-    expect(
-      screen.getByRole('heading', { level: 2, name: '策略摘要（只读，编辑尚未接入）' }),
-    ).toBeInTheDocument()
-    expect(screen.getByText('1, 2, 4')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 2, name: '策略' })).toBeInTheDocument()
+    expect((screen.getByLabelText('重启退避（秒）') as HTMLInputElement).value).toBe('1, 2, 4')
     expect(screen.getByText(/历史会话分页与详情、实时日志/)).toBeInTheDocument()
     expect(port.getServiceDetail).toHaveBeenCalledWith('s1')
   })
@@ -230,7 +228,7 @@ describe('4.4 服务详情页', () => {
     expect(screen.getByText('下次重启时间')).toBeInTheDocument()
     expect(screen.getByText(/将于 \d{2}:\d{2} 后重启/)).toBeInTheDocument()
     expect(
-      screen.getByText('服务正在等待自动重启；取消自动恢复与重启策略编辑尚未接入。'),
+      screen.getByText('服务正在等待自动重启；取消自动恢复尚未接入，可在下方策略中调整自动重启、次数与退避。'),
     ).toBeInTheDocument()
     const start = screen.getByRole('button', { name: '启动' })
     expect(start).toBeDisabled()

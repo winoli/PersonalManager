@@ -3,8 +3,11 @@
  * - 页头：服务状态、运行时长、主访问地址与复制/打开、启动/停止/重新启动。
  * - 启停重启严格按 `allowedActions` 启用，禁用时保留按钮并给出原因；
  *   操作受理与否都重新调用 `getServiceDetail` 取权威状态，不把“已受理”显示为“已就绪”。
- * - 当前会话、自动恢复、就绪地址、最近会话与只读策略摘要均来自服务详情读模型。
- * - 历史分页、日志、设置、协议诊断、取消自动恢复等尚未接入，页面明确说明。
+ * - 当前会话、自动恢复、就绪地址与最近会话均来自服务详情读模型。
+ * - 策略：可编辑随客户端启动、就绪超时、独立的自动重启开关、最大重启次数、重启退避、
+ *   稳定重置窗口与停止宽限期；保存经真实 IPC 并回读权威详情，不触发启停，修改在下次
+ *   启动或重启服务（自启在下次打开客户端）时生效。
+ * - 历史分页、日志、AI 网关访问策略、协议诊断、取消自动恢复等尚未接入，页面明确说明。
  */
 import { useCallback, useState } from 'react'
 import { ExternalLink, Play, RotateCw, Square } from 'lucide-react'
@@ -20,6 +23,7 @@ import {
   triggerLabel,
 } from './labels'
 import type { PagesPort } from './port'
+import { ServicePolicyEditor } from './ServicePolicyEditor'
 import { formatCountdown, formatElapsed } from './time'
 import {
   ActionButton,
@@ -236,39 +240,6 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
     })
   }
 
-  const policyItems: KeyValueItem[] = [
-    {
-      label: t('service.policyAutoStart'),
-      value: detail.policy.autoStart ? t('common.yes') : t('common.no'),
-    },
-    {
-      label: t('service.policyReadyTimeout'),
-      value: <span className="pm-tabular">{detail.policy.readyTimeoutSeconds}</span>,
-    },
-    {
-      label: t('service.policyMaxRestarts'),
-      value: <span className="pm-tabular">{detail.policy.maxRestarts}</span>,
-    },
-    {
-      label: t('service.policyAutoRestart'),
-      value: detail.policy.autoRestartEnabled ? t('common.yes') : t('common.no'),
-    },
-    {
-      label: t('service.policyBackoff'),
-      value: (
-        <span className="pm-tabular">{detail.policy.restartBackoffSeconds.join(', ') || t('common.none')}</span>
-      ),
-    },
-    {
-      label: t('service.policyStableReset'),
-      value: <span className="pm-tabular">{detail.policy.stableResetSeconds}</span>,
-    },
-    {
-      label: t('service.policyStopGrace'),
-      value: <span className="pm-tabular">{detail.policy.stopGraceSeconds}</span>,
-    },
-  ]
-
   const recentSessions = detail.recentSessions
   const fallbackSession = recentSessions.length === 0 ? detail.lastSession : null
 
@@ -443,8 +414,17 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
         )}
       </Section>
 
+      {!detail.available || !detail.trusted ? (
+        <InlineNotice tone="warning">{t('service.policy.lockedHint')}</InlineNotice>
+      ) : null}
+
       <Section title={t('service.policyTitle')}>
-        <KeyValueList items={policyItems} />
+        <ServicePolicyEditor
+          port={port}
+          registrationId={registrationId}
+          policy={detail.policy}
+          onChanged={resource.reload}
+        />
       </Section>
 
       <Section title={t('service.notWiredTitle')}>

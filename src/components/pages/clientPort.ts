@@ -5,21 +5,28 @@
 import {
   applyConfigImport,
   cancelQueuedRequest,
+  deleteTaskSchedule,
   exportConfig,
   getActivityPage,
   getDashboard,
   getExecutionDetail,
   getServiceDetail,
   getTaskDetail,
+  getTaskSchedule,
   precheckRegistration,
   previewConfigImport,
+  previewTaskSchedule,
   registerPackage,
   restartService,
   runTask,
+  saveTaskSchedule,
+  setTaskScheduleEnabled,
   startService,
   stopExecution,
   stopService,
   stopTaskExecutions,
+  updateServicePolicy,
+  updateTaskPolicy,
 } from '@/api/client'
 
 import type { PagesPort } from './port'
@@ -44,5 +51,14 @@ export function createPagesClientPort(): PagesPort {
     exportConfig: () => exportConfig(),
     previewConfigImport: (content) => previewConfigImport(content),
     applyConfigImport: (request) => applyConfigImport(request),
+    previewTaskSchedule: (spec, count) => previewTaskSchedule(spec, count ?? null),
+    getTaskSchedule: (registrationId) => getTaskSchedule(registrationId),
+    saveTaskSchedule: (registrationId, spec, enabled) =>
+      saveTaskSchedule(registrationId, spec, enabled ?? null),
+    setTaskScheduleEnabled: (registrationId, enabled) =>
+      setTaskScheduleEnabled(registrationId, enabled),
+    deleteTaskSchedule: (registrationId) => deleteTaskSchedule(registrationId),
+    updateTaskPolicy: (registrationId, policy) => updateTaskPolicy(registrationId, policy),
+    updateServicePolicy: (registrationId, policy) => updateServicePolicy(registrationId, policy),
   }
 }

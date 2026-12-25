@@ -5,21 +5,28 @@ const listenMock = vi.hoisted(() => vi.fn())
 const clientMocks = vi.hoisted(() => ({
   applyConfigImport: vi.fn(),
   cancelQueuedRequest: vi.fn(),
+  deleteTaskSchedule: vi.fn(),
   exportConfig: vi.fn(),
   getActivityPage: vi.fn(),
   getDashboard: vi.fn(),
   getExecutionDetail: vi.fn(),
   getServiceDetail: vi.fn(),
   getTaskDetail: vi.fn(),
+  getTaskSchedule: vi.fn(),
   precheckRegistration: vi.fn(),
   previewConfigImport: vi.fn(),
+  previewTaskSchedule: vi.fn(),
   registerPackage: vi.fn(),
   restartService: vi.fn(),
   runTask: vi.fn(),
+  saveTaskSchedule: vi.fn(),
+  setTaskScheduleEnabled: vi.fn(),
   startService: vi.fn(),
   stopExecution: vi.fn(),
   stopService: vi.fn(),
   stopTaskExecutions: vi.fn(),
+  updateServicePolicy: vi.fn(),
+  updateTaskPolicy: vi.fn(),
 }))
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }))
@@ -142,6 +149,82 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
     clientMocks.applyConfigImport.mockRejectedValueOnce(failure)
     await expect(port.applyConfigImport(request)).rejects.toBe(failure)
     expect(clientMocks.applyConfigImport).toHaveBeenCalledTimes(2)
+  })
+
+  it('任务计划与策略方法调用对应的 client 函数（缺省参数补 null）', async () => {
+    const port = createPagesClientPort()
+    const spec = { type: 'daily', localTime: '09:00:00', timeZone: 'UTC' } as const
+    const preview = { spec, occurrences: ['2026-12-30T09:00:00.000Z'] }
+    const snapshot = {
+      revision: 2,
+      scheduleId: 'sch-1',
+      registrationId: 't1',
+      spec,
+      enabled: true,
+      lastScheduledAt: null,
+      lastOccurrenceUtc: null,
+      nextOccurrenceUtc: '2026-12-30T09:00:00.000Z',
+    }
+    const deleted = { revision: 3, registrationId: 't1', deleted: true }
+    const policy = {
+      timeoutSeconds: null,
+      maxRetries: 0,
+      retryIntervalSeconds: 30,
+      stopGraceSeconds: 10,
+      overlapPolicy: 'skip' as const,
+      maxParallelExecutions: 4,
+    }
+    const taskPolicy = { revision: 2, registrationId: 't1', policy }
+    const servicePolicy = {
+      autoStart: false,
+      readyTimeoutSeconds: 60,
+      maxRestarts: 3,
+      restartBackoffSeconds: [5, 15, 30],
+      autoRestartEnabled: false,
+      stableResetSeconds: 300,
+      stopGraceSeconds: 10,
+    }
+    const serviceSnapshot = { revision: 2, registrationId: 's1', policy: servicePolicy }
+    clientMocks.previewTaskSchedule.mockResolvedValue(preview)
+    clientMocks.getTaskSchedule.mockResolvedValue(snapshot)
+    clientMocks.saveTaskSchedule.mockResolvedValue(snapshot)
+    clientMocks.setTaskScheduleEnabled.mockResolvedValue(snapshot)
+    clientMocks.deleteTaskSchedule.mockResolvedValue(deleted)
+    clientMocks.updateTaskPolicy.mockResolvedValue(taskPolicy)
+    clientMocks.updateServicePolicy.mockResolvedValue(serviceSnapshot)
+
+    await expect(port.previewTaskSchedule(spec)).resolves.toBe(preview)
+    expect(clientMocks.previewTaskSchedule).toHaveBeenLastCalledWith(spec, null)
+    await port.previewTaskSchedule(spec, 5)
+    expect(clientMocks.previewTaskSchedule).toHaveBeenLastCalledWith(spec, 5)
+
+    await expect(port.getTaskSchedule('t1')).resolves.toBe(snapshot)
+    expect(clientMocks.getTaskSchedule).toHaveBeenCalledWith('t1')
+
+    await expect(port.saveTaskSchedule('t1', spec)).resolves.toBe(snapshot)
+    expect(clientMocks.saveTaskSchedule).toHaveBeenLastCalledWith('t1', spec, null)
+    await port.saveTaskSchedule('t1', spec, false)
+    expect(clientMocks.saveTaskSchedule).toHaveBeenLastCalledWith('t1', spec, false)
+
+    await expect(port.setTaskScheduleEnabled('t1', false)).resolves.toBe(snapshot)
+    expect(clientMocks.setTaskScheduleEnabled).toHaveBeenCalledWith('t1', false)
+
+    await expect(port.deleteTaskSchedule('t1')).resolves.toBe(deleted)
+    expect(clientMocks.deleteTaskSchedule).toHaveBeenCalledWith('t1')
+
+    await expect(port.updateTaskPolicy('t1', policy)).resolves.toBe(taskPolicy)
+    expect(clientMocks.updateTaskPolicy).toHaveBeenCalledWith('t1', policy)
+
+    await expect(port.updateServicePolicy('s1', servicePolicy)).resolves.toBe(serviceSnapshot)
+    expect(clientMocks.updateServicePolicy).toHaveBeenCalledWith('s1', servicePolicy)
+
+    const failure = Object.assign(new Error('registration `demo.orders` is not trusted'), {
+      code: 'forbidden',
+      detail: 'trust_required',
+      retryable: false,
+    })
+    clientMocks.saveTaskSchedule.mockRejectedValueOnce(failure)
+    await expect(port.saveTaskSchedule('t1', spec, true)).rejects.toBe(failure)
   })
 
   it('错误原样抛出（不重试、不包装）', async () => {

@@ -362,7 +362,7 @@ const WEEKDAY_KEYS: Record<string, MessageKey> = {
   sun: 'schedule.weekday.sun',
 }
 
-function weekdayLabel(weekday: string): string {
+export function weekdayLabel(weekday: string): string {
   return translate(WEEKDAY_KEYS, weekday.toLowerCase())
 }
 

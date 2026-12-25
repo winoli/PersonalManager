@@ -5,8 +5,11 @@
  *   重试沿用同一幂等键，“另起一次运行”才换新键；声明了输入参数的任务禁用并说明原因。
  * - 当前执行：每个活动 Execution 独立卡片，可单独停止；多个活动执行时提供“全部停止”；
  *   `queuedOne` 单独展示并可取消排队（结果以返回的请求状态为准）。
+ * - 计划与任务策略：计划支持每日/每周/固定间隔/Cron 五项编辑、时区、未来 5 次预览、
+ *   保存、启停与二次确认删除；任务策略支持重叠策略、并行上限、超时、重试与停止宽限。
+ *   写操作全部经真实 IPC 并在成功后权威回读，不会运行任务。
  * - 最近执行结果：按需读取 `getExecutionDetail` 展开尝试、产物与结构化事件。
- * - 历史、日志、设置、协议诊断等尚未接入，页面明确说明，不显示示例数据。
+ * - 历史、日志、AI 网关访问策略、协议诊断等尚未接入，页面明确说明，不显示示例数据。
  */
 import { useCallback, useRef, useState } from 'react'
 import { Play, Square } from 'lucide-react'
@@ -24,7 +27,6 @@ import { ExecutionDetailView } from './ExecutionDetail'
 import { ExecutionFacts } from './execution'
 import {
   actionAvailability,
-  describeSchedule,
   executionLabel,
   executionTone,
   failureLabel,
@@ -37,6 +39,8 @@ import {
   triggerLabel,
 } from './labels'
 import type { PagesPort } from './port'
+import { TaskPolicyEditor } from './TaskPolicyEditor'
+import { TaskScheduleEditor } from './TaskScheduleEditor'
 import { formatSpan } from './time'
 import {
   ActionButton,
@@ -341,30 +345,6 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
   }
 
   const schedule = detail.schedule
-  const scheduleItems: KeyValueItem[] = []
-  if (schedule.spec) {
-    scheduleItems.push({ label: t('task.scheduleRule'), value: describeSchedule(schedule.spec) })
-  }
-  if (schedule.lastOccurrenceUtc) {
-    scheduleItems.push({
-      label: t('task.scheduleLastLabel'),
-      value: (
-        <span className="pm-tabular" title={isoTitle(schedule.lastOccurrenceUtc)}>
-          {formatDateTime(schedule.lastOccurrenceUtc)}
-        </span>
-      ),
-    })
-  }
-  if (schedule.nextOccurrenceUtc) {
-    scheduleItems.push({
-      label: t('task.scheduleNextLabel'),
-      value: (
-        <span className="pm-tabular" title={isoTitle(schedule.nextOccurrenceUtc)}>
-          {formatDateTime(schedule.nextOccurrenceUtc)}
-        </span>
-      ),
-    })
-  }
 
   const receiptItems: KeyValueItem[] = receipt
     ? [
@@ -599,20 +579,26 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
         )}
       </Section>
 
+      {!detail.available || !detail.trusted ? (
+        <InlineNotice tone="warning">{t('task.settingsLockedHint')}</InlineNotice>
+      ) : null}
+
       <Section title={t('task.scheduleTitle')}>
-        <div className="pm-row pm-row--wrap">
-          <StatusBadge
-            label={
-              schedule.spec
-                ? schedule.enabled
-                  ? t('task.scheduleEnabled')
-                  : t('task.scheduleDisabled')
-                : t('task.scheduleNone')
-            }
-            tone={schedule.spec ? (schedule.enabled ? 'success' : 'neutral') : 'neutral'}
-          />
-        </div>
-        <KeyValueList items={scheduleItems} />
+        <TaskScheduleEditor
+          port={port}
+          registrationId={registrationId}
+          initial={detail.schedule}
+          onChanged={resource.reload}
+        />
+      </Section>
+
+      <Section title={t('task.policyTitle')}>
+        <TaskPolicyEditor
+          port={port}
+          registrationId={registrationId}
+          policy={detail.policy}
+          onChanged={resource.reload}
+        />
       </Section>
 
       <Section title={t('task.resultTitle')}>
