@@ -3,13 +3,16 @@
  * 不缓存、不重试、不改写错误；错误原样（IpcErrorException）抛给页面展示。
  */
 import {
+  applyConfigImport,
   cancelQueuedRequest,
+  exportConfig,
   getActivityPage,
   getDashboard,
   getExecutionDetail,
   getServiceDetail,
   getTaskDetail,
   precheckRegistration,
+  previewConfigImport,
   registerPackage,
   restartService,
   runTask,
@@ -38,5 +41,8 @@ export function createPagesClientPort(): PagesPort {
     startService: (registrationId) => startService(registrationId),
     stopService: (registrationId) => stopService(registrationId),
     restartService: (registrationId) => restartService(registrationId),
+    exportConfig: () => exportConfig(),
+    previewConfigImport: (content) => previewConfigImport(content),
+    applyConfigImport: (request) => applyConfigImport(request),
   }
 }

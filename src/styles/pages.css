@@ -497,6 +497,124 @@
 }
 
 /* --------------------------------------------------------------------------
+   设置 · 配置导入导出（doc/04 §4.7–§4.8）
+   -------------------------------------------------------------------------- */
+
+.pm-settings__section.pm-settings__config {
+  gap: var(--space-3);
+  max-width: 860px;
+}
+
+.pm-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: none;
+}
+
+.pm-step {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--font-compact-size);
+  line-height: var(--font-compact-line);
+}
+
+.pm-step__index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-size: var(--font-badge-size);
+  line-height: var(--font-badge-line);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-step[data-state="current"] {
+  border-color: var(--accent-primary);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.pm-step[data-state="current"] .pm-step__index {
+  background: var(--accent-primary);
+  color: var(--accent-foreground);
+}
+
+.pm-step[data-state="done"] {
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.pm-step[data-state="done"] .pm-step__index {
+  background: var(--status-success-soft);
+  color: var(--status-success-text);
+}
+
+.pm-config-file {
+  height: auto;
+  min-height: var(--control-md);
+  padding: var(--space-1) var(--space-2);
+  cursor: pointer;
+}
+
+.pm-config-json {
+  height: auto;
+  min-height: 160px;
+  padding: var(--space-2) var(--space-3);
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  white-space: pre;
+  overflow: auto;
+}
+
+.pm-config-item {
+  gap: var(--space-2);
+}
+
+.pm-config-item .pm-card__title {
+  overflow-wrap: anywhere;
+}
+
+.pm-config-decisions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.pm-config-decisions__options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.pm-check--inline {
+  align-items: center;
+}
+
+.pm-check--inline input {
+  margin-top: 0;
+}
+
+/* --------------------------------------------------------------------------
    响应式
    -------------------------------------------------------------------------- */
 

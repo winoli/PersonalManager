@@ -11,21 +11,26 @@ import { errorMessage } from '@/components/shell/format'
 export interface FailureInfo {
   message: string
   code: string | null
+  /** IPC 信封里的机器可读细节（如 `preview_stale`），没有时为 null。 */
+  detail: string | null
   retryable: boolean | null
   uncertain: boolean
 }
 
 export function describeFailure(error: unknown): FailureInfo {
   let code: string | null = null
+  let detail: string | null = null
   let retryable: boolean | null = null
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>
     if (typeof record.code === 'string' && record.code.length > 0) code = record.code
+    if (typeof record.detail === 'string' && record.detail.length > 0) detail = record.detail
     if (typeof record.retryable === 'boolean') retryable = record.retryable
   }
   return {
     message: errorMessage(error),
     code,
+    detail,
     retryable,
     uncertain: retryable === true || code === null,
   }

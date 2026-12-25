@@ -3,13 +3,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const listenMock = vi.hoisted(() => vi.fn())
 
 const clientMocks = vi.hoisted(() => ({
+  applyConfigImport: vi.fn(),
   cancelQueuedRequest: vi.fn(),
+  exportConfig: vi.fn(),
   getActivityPage: vi.fn(),
   getDashboard: vi.fn(),
   getExecutionDetail: vi.fn(),
   getServiceDetail: vi.fn(),
   getTaskDetail: vi.fn(),
   precheckRegistration: vi.fn(),
+  previewConfigImport: vi.fn(),
   registerPackage: vi.fn(),
   restartService: vi.fn(),
   runTask: vi.fn(),
@@ -109,6 +112,36 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
 
     await port.runTask('t1', null, 'key-2')
     expect(clientMocks.runTask).toHaveBeenLastCalledWith('t1', null, 'key-2')
+  })
+
+  it('配置导入导出方法调用对应的 client 函数', async () => {
+    const port = createPagesClientPort()
+    const exported = { formatVersion: 3, exportedAt: '2026-12-26T01:02:03.000Z', settings: {}, registrations: [] }
+    const preview = { formatVersion: 3, previewToken: 'token-1', settingsDiff: [], themeFallbacks: [], registrations: [], unsupportedModules: [], canApply: true }
+    const applied = { revision: 2, appliedSettings: true, registrations: [], suppressedAutoStart: [] }
+    clientMocks.exportConfig.mockResolvedValue(exported)
+    clientMocks.previewConfigImport.mockResolvedValue(preview)
+    clientMocks.applyConfigImport.mockResolvedValue(applied)
+
+    await expect(port.exportConfig()).resolves.toBe(exported)
+    expect(clientMocks.exportConfig).toHaveBeenCalledWith()
+
+    const content = '{"formatVersion":3}'
+    await expect(port.previewConfigImport(content)).resolves.toBe(preview)
+    expect(clientMocks.previewConfigImport).toHaveBeenCalledWith(content)
+
+    const request = { content, previewToken: 'token-1', applySettings: true, decisions: [] }
+    await expect(port.applyConfigImport(request)).resolves.toBe(applied)
+    expect(clientMocks.applyConfigImport).toHaveBeenCalledWith(request)
+
+    const failure = Object.assign(new Error('preview stale'), {
+      code: 'conflict',
+      detail: 'preview_stale',
+      retryable: true,
+    })
+    clientMocks.applyConfigImport.mockRejectedValueOnce(failure)
+    await expect(port.applyConfigImport(request)).rejects.toBe(failure)
+    expect(clientMocks.applyConfigImport).toHaveBeenCalledTimes(2)
   })
 
   it('错误原样抛出（不重试、不包装）', async () => {

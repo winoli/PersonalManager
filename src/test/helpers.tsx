@@ -4,6 +4,11 @@ import { vi } from 'vitest'
 import type {
   ActivityItem,
   ActivityPage,
+  ConfigExportDocument,
+  ConfigImportAppliedItem,
+  ConfigImportPreview,
+  ConfigImportPreviewItem,
+  ConfigImportResult,
   DashboardService,
   DashboardSnapshot,
   ExecutionCard,
@@ -607,6 +612,93 @@ export function executionDetail(overrides: Partial<ExecutionDetail> = {}): Execu
   }
 }
 
+export function configExportDocument(
+  overrides: Partial<ConfigExportDocument> = {},
+): ConfigExportDocument {
+  return {
+    formatVersion: 3,
+    exportedAt: SAMPLE_TIME,
+    settings: {
+      theme: 'system',
+      preferredLightTheme: 'notion-linear',
+      preferredDarkTheme: 'cyberpunk-2077',
+      density: 'comfortable',
+    },
+    registrations: [
+      {
+        manifestId: 'demo.orders',
+        directory: 'C:\\Scripts\\orders',
+        displayName: '订单同步',
+        kind: 'task',
+      },
+    ],
+    ...overrides,
+  }
+}
+
+export function configPreviewItem(
+  overrides: Partial<ConfigImportPreviewItem> = {},
+): ConfigImportPreviewItem {
+  return {
+    index: 0,
+    manifestId: 'demo.orders',
+    directory: 'C:\\Scripts\\orders',
+    displayName: '订单同步',
+    kind: 'task',
+    directoryAvailable: true,
+    manifestMatches: true,
+    existingDirectoryAvailable: false,
+    hasSchedule: false,
+    autoStartRequested: false,
+    requiresTrustConfirmation: true,
+    allowedDecisions: ['skip', 'add'],
+    ...overrides,
+  }
+}
+
+export function configImportPreview(
+  overrides: Partial<ConfigImportPreview> = {},
+): ConfigImportPreview {
+  return {
+    formatVersion: 3,
+    exportedAt: SAMPLE_TIME,
+    previewToken: 'preview-token-1',
+    settingsDiff: [],
+    themeFallbacks: [],
+    registrations: [],
+    unsupportedModules: [],
+    canApply: true,
+    ...overrides,
+  }
+}
+
+export function configAppliedItem(
+  overrides: Partial<ConfigImportAppliedItem> = {},
+): ConfigImportAppliedItem {
+  return {
+    index: 0,
+    manifestId: 'demo.orders',
+    action: 'add',
+    registrationId: 'reg-new',
+    directory: 'C:\\Scripts\\orders',
+    trusted: true,
+    autoStart: false,
+    ...overrides,
+  }
+}
+
+export function configImportResult(
+  overrides: Partial<ConfigImportResult> = {},
+): ConfigImportResult {
+  return {
+    revision: 5,
+    appliedSettings: false,
+    registrations: [],
+    suppressedAutoStart: [],
+    ...overrides,
+  }
+}
+
 /** 页面端口假实现：所有方法默认返回真实形状的空值，测试按需覆盖。 */
 export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
   return {
@@ -624,6 +716,9 @@ export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
     startService: vi.fn().mockResolvedValue(serviceActionSnapshot()),
     stopService: vi.fn().mockResolvedValue(serviceActionSnapshot({ state: 'stopped' })),
     restartService: vi.fn().mockResolvedValue(serviceActionSnapshot()),
+    exportConfig: vi.fn().mockResolvedValue(configExportDocument()),
+    previewConfigImport: vi.fn().mockResolvedValue(configImportPreview()),
+    applyConfigImport: vi.fn().mockResolvedValue(configImportResult()),
     ...overrides,
   }
 }

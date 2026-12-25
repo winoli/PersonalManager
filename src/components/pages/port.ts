@@ -8,6 +8,10 @@
 import type {
   ActivityPage,
   ActivityQuery,
+  ConfigExportDocument,
+  ConfigImportApplyRequest,
+  ConfigImportPreview,
+  ConfigImportResult,
   DashboardSnapshot,
   ExecutionDetail,
   ExecutionSnapshot,
@@ -40,4 +44,8 @@ export interface PagesPort {
   startService(registrationId: string): Promise<ServiceActionSnapshot>
   stopService(registrationId: string): Promise<ServiceActionSnapshot>
   restartService(registrationId: string): Promise<ServiceActionSnapshot>
+  // 设置页 · 配置导入导出（内容通过受控 IPC 传递，不传文件路径）
+  exportConfig(): Promise<ConfigExportDocument>
+  previewConfigImport(content: string): Promise<ConfigImportPreview>
+  applyConfigImport(request: ConfigImportApplyRequest): Promise<ConfigImportResult>
 }

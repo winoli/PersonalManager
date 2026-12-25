@@ -43,6 +43,8 @@ export interface AppearanceController {
   savedTick: number
   canPersist: boolean
   update: (patch: AppearanceUpdate) => Promise<void>
+  /** 重新读取后端外观设置（如配置导入应用全局设置之后）。 */
+  refresh: () => void
 }
 
 const INITIAL_STATE: AppearanceState = {
@@ -102,6 +104,7 @@ export function useAppearance(
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [savedTick, setSavedTick] = useState(0)
+  const [refreshNonce, setRefreshNonce] = useState(0)
   const stateRef = useRef<AppearanceState>(INITIAL_STATE)
   const sequenceRef = useRef(0)
   const aliveRef = useRef(true)
@@ -136,7 +139,7 @@ export function useAppearance(
     return () => {
       alive = false
     }
-  }, [port, topicRevision])
+  }, [port, topicRevision, refreshNonce])
 
   const resolved = useMemo<ResolvedTheme>(() => {
     const base = resolveTheme({
@@ -212,6 +215,10 @@ export function useAppearance(
     [port],
   )
 
+  const refresh = useCallback(() => {
+    setRefreshNonce((value) => value + 1)
+  }, [])
+
   return {
     state,
     resolved,
@@ -224,5 +231,6 @@ export function useAppearance(
     savedTick,
     canPersist,
     update,
+    refresh,
   }
 }

@@ -7,13 +7,13 @@ import {
   type ReactNode,
 } from 'react'
 
-import { AppearanceControls } from '@/components/AppearanceControls'
 import { ActivityPage } from '@/components/pages/ActivityPage'
 import { DashboardPage } from '@/components/pages/DashboardPage'
 import { RegisterPage } from '@/components/pages/RegisterPage'
 import { ServicePage } from '@/components/pages/ServicePage'
 import { TaskPage } from '@/components/pages/TaskPage'
 import type { PagesPort } from '@/components/pages/port'
+import { SettingsPage } from '@/components/settings/SettingsPage'
 import { SearchDialog } from '@/components/SearchDialog'
 import { Sidebar } from '@/components/Sidebar'
 import { Toolbar } from '@/components/Toolbar'
@@ -218,14 +218,15 @@ export function App({ port = null, pagesPort = null, navigateEvents = null }: Ap
   let content: ReactNode
   if (route.name === 'settings') {
     content = (
-      <div className="pm-page">
-        <p className="pm-page__lead">{t('settings.pageDescription')}</p>
-        <AppearanceControls appearance={appearance} variant="page" />
-        <section className="pm-settings__section">
-          <h2 className="pm-page__sectionTitle">{t('settings.otherTitle')}</h2>
-          <p className="pm-page__text">{t('settings.otherBody')}</p>
-        </section>
-      </div>
+      <SettingsPage
+        appearance={appearance}
+        port={pagesPort}
+        onConfigApplied={() => {
+          // 配置导入可能改变主题、密度与登记项：重新读取导航快照与外观设置。
+          nav.reload()
+          appearance.refresh()
+        }}
+      />
     )
   } else if (route.name === 'notFound') {
     content = (
