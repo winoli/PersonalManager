@@ -2,7 +2,15 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { ShellPort } from '@/components/shell/contracts'
-import { NARROW_QUERY, mockMatchMedia, navItem, navSnapshot, pluginEntry, renderApp } from './helpers'
+import {
+  NARROW_QUERY,
+  mockMatchMedia,
+  navItem,
+  navSnapshot,
+  pagesPort,
+  pluginEntry,
+  renderApp,
+} from './helpers'
 
 function basePort(overrides: Partial<ShellPort> = {}): ShellPort {
   return {
@@ -552,5 +560,48 @@ describe('读模型订阅与退订（doc/04 §7.1）', () => {
       resolveLoad?.(navSnapshot())
     })
     expect(subscribe).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('pm-navigate 事件路由与清理', () => {
+  it('收到后端路由后切换到对应页面并更新面包屑', async () => {
+    let handler: ((path: string) => void) | null = null
+    const unsubscribe = vi.fn()
+    const navigateEvents = vi.fn((callback: (path: string) => void) => {
+      handler = callback
+      return unsubscribe
+    })
+    const port = basePort({
+      loadNavigation: vi.fn().mockResolvedValue(
+        navSnapshot({ items: [navItem('task', 't1', '订单同步')] }),
+      ),
+    })
+    renderApp(port, '/dashboard', { pagesPort: pagesPort(), navigateEvents })
+    await screen.findByRole('heading', { level: 2, name: '还没有登记任何任务、服务或活动' })
+    expect(navigateEvents).toHaveBeenCalledTimes(1)
+
+    act(() => handler?.('/activity'))
+    expect(window.location.pathname).toBe('/activity')
+    expect(screen.getByRole('heading', { level: 1, name: '全局活动' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { level: 2, name: '当前没有事件' })).toBeInTheDocument()
+
+    act(() => handler?.('/tasks/t1'))
+    expect(window.location.pathname).toBe('/tasks/t1')
+    expect(
+      within(screen.getByRole('navigation', { name: '面包屑' })).getByRole('heading', {
+        level: 1,
+        name: '订单同步',
+      }),
+    ).toBeInTheDocument()
+    expect(unsubscribe).not.toHaveBeenCalled()
+  })
+
+  it('卸载时调用退订函数；未注入订阅器时不报错', async () => {
+    const unsubscribe = vi.fn()
+    const navigateEvents = vi.fn(() => unsubscribe)
+    const view = renderApp(basePort(), '/dashboard', { navigateEvents })
+    await findSidebar()
+    view.unmount()
+    expect(unsubscribe).toHaveBeenCalledTimes(1)
   })
 })

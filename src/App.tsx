@@ -8,6 +8,12 @@ import {
 } from 'react'
 
 import { AppearanceControls } from '@/components/AppearanceControls'
+import { ActivityPage } from '@/components/pages/ActivityPage'
+import { DashboardPage } from '@/components/pages/DashboardPage'
+import { RegisterPage } from '@/components/pages/RegisterPage'
+import { ServicePage } from '@/components/pages/ServicePage'
+import { TaskPage } from '@/components/pages/TaskPage'
+import type { PagesPort } from '@/components/pages/port'
 import { SearchDialog } from '@/components/SearchDialog'
 import { Sidebar } from '@/components/Sidebar'
 import { Toolbar } from '@/components/Toolbar'
@@ -22,15 +28,21 @@ import {
 import { useAppearance } from '@/components/shell/useAppearance'
 import { useMediaQuery } from '@/components/shell/useMediaQuery'
 import { useNotifications } from '@/components/shell/useNotifications'
-import { useShellInvalidation } from '@/components/shell/useShellInvalidation'
+import { useShellInvalidation, useTopicRevision } from '@/components/shell/useShellInvalidation'
 import { useShellNavigation } from '@/components/shell/useShellNavigation'
 import { t } from '@/i18n'
 
 const COLLAPSED_STORAGE_KEY = 'pm.sidebar.collapsed'
 const NARROW_QUERY = '(max-width: 1080px)'
 
+export type NavigateEventsSubscriber = (handler: (path: string) => void) => () => void
+
 export interface AppProps {
   port?: ShellPort | null
+  /** 4.3 页面数据端口；缺省时已连接页仍显示“尚未接入”占位（兼容仅注入外壳端口的场景）。 */
+  pagesPort?: PagesPort | null
+  /** `pm-navigate` 事件订阅器；返回在卸载时调用的退订函数。 */
+  navigateEvents?: NavigateEventsSubscriber | null
 }
 
 function readStoredCollapsed(): boolean | null {
@@ -107,9 +119,11 @@ function placeholderCopy(route: AppRoute): PlaceholderCopy | null {
  * “尚未接入”空态，不伪造业务数据或成功响应。真实 Tauri 适配器在
  * `src/api/client.ts` 中实现后由入口注入。
  */
-export function App({ port = null }: AppProps) {
+export function App({ port = null, pagesPort = null, navigateEvents = null }: AppProps) {
   // 先订阅失效通知，再读取快照（doc/04 §7.1）。
   const invalidation = useShellInvalidation(port)
+  // 页面在导航失效信号变化时重新读取各自快照。
+  const pageRevision = useTopicRevision(invalidation, 'navigation')
   const nav = useShellNavigation(port, invalidation)
   const systemAppearance = useSystemAppearance()
   const appearance = useAppearance(port, invalidation, systemAppearance)
@@ -152,6 +166,14 @@ export function App({ port = null }: AppProps) {
     if (current !== path) window.history.pushState(null, '', path)
     setRoute(matchRoute(path))
   }, [])
+
+  // 后端 `pm-navigate`（托盘/通知激活与二次启动）携带目标路由，走与点击导航相同的路径。
+  useEffect(() => {
+    if (!navigateEvents) return undefined
+    return navigateEvents((path) => {
+      navigate(path)
+    })
+  }, [navigate, navigateEvents])
 
   const handleSetCollapsed = useCallback((next: boolean) => {
     writeStoredCollapsed(next)
@@ -267,6 +289,37 @@ export function App({ port = null }: AppProps) {
         </div>
       </div>
     )
+  } else if (pagesPort && route.name === 'dashboard') {
+    content = (
+      <DashboardPage
+        port={pagesPort}
+        nav={nav.snapshot}
+        navigate={navigate}
+        refreshToken={pageRevision}
+      />
+    )
+  } else if (pagesPort && route.name === 'task') {
+    content = (
+      <TaskPage
+        key={route.id}
+        port={pagesPort}
+        registrationId={route.id}
+        refreshToken={pageRevision}
+      />
+    )
+  } else if (pagesPort && route.name === 'service') {
+    content = (
+      <ServicePage
+        key={route.id}
+        port={pagesPort}
+        registrationId={route.id}
+        refreshToken={pageRevision}
+      />
+    )
+  } else if (pagesPort && route.name === 'activity') {
+    content = <ActivityPage port={pagesPort} navigate={navigate} refreshToken={pageRevision} />
+  } else if (pagesPort && route.name === 'register') {
+    content = <RegisterPage port={pagesPort} navigate={navigate} onRegistered={nav.reload} />
   } else {
     const placeholder = placeholderCopy(route)
     content = (

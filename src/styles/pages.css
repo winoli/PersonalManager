@@ -1,0 +1,542 @@
+/* ==========================================================================
+   4.3 页面样式（概览 / 活动 / 任务详情 / 服务详情 / 登记）
+   - 只使用 tokens.css 与两套主题文件定义的颜色、字阶、间距与圆角令牌；
+   - 不硬编码颜色，不使用已废弃的 --log-bg（日志底用 --bg-log）。
+   ========================================================================== */
+
+.pm-page--wide {
+  max-width: 1120px;
+  width: 100%;
+}
+
+.pm-page__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.pm-page__header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-4) var(--space-4) calc(var(--space-4) + 4px);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-primary);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+/* --------------------------------------------------------------------------
+   布局工具
+   -------------------------------------------------------------------------- */
+
+.pm-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.pm-stack--tight {
+  gap: var(--space-2);
+}
+
+.pm-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pm-row--wrap {
+  flex-wrap: wrap;
+  row-gap: var(--space-2);
+}
+
+.pm-row--tight {
+  gap: var(--space-2);
+}
+
+.pm-row > .pm-input {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.pm-meta {
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+/* --------------------------------------------------------------------------
+   区块与卡片
+   -------------------------------------------------------------------------- */
+
+.pm-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pm-section__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.pm-section__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+.pm-card--nested {
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--bg-log);
+}
+
+.pm-card__title {
+  color: var(--text-primary);
+  font-size: var(--font-compact-size);
+  font-weight: 600;
+  line-height: var(--font-compact-line);
+  overflow-wrap: anywhere;
+}
+
+.pm-card__subtitle {
+  color: var(--text-secondary);
+  font-size: var(--font-compact-size);
+  font-weight: 500;
+  line-height: var(--font-compact-line);
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------------------
+   操作按钮与复制
+   -------------------------------------------------------------------------- */
+
+.pm-action {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.pm-button--danger {
+  border-color: var(--status-error);
+  background: var(--status-error);
+  color: var(--accent-foreground);
+}
+
+.pm-button--danger:hover:not(:disabled) {
+  border-color: var(--status-error-text);
+  background: var(--status-error-text);
+}
+
+.pm-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.pm-copy__status {
+  color: var(--status-error-text);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-copy__status:empty {
+  display: none;
+}
+
+/* --------------------------------------------------------------------------
+   提示条
+   -------------------------------------------------------------------------- */
+
+.pm-notice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--status-info);
+  border-radius: var(--radius-md);
+  background: var(--status-info-soft);
+  color: var(--status-info-text);
+  font-size: var(--font-compact-size);
+  line-height: var(--font-compact-line);
+  overflow-wrap: anywhere;
+}
+
+.pm-notice[data-tone="warning"] {
+  border-left-color: var(--status-warning);
+  background: var(--status-warning-soft);
+  color: var(--status-warning-text);
+}
+
+.pm-notice[data-tone="error"] {
+  border-left-color: var(--status-error);
+  background: var(--status-error-soft);
+  color: var(--status-error-text);
+}
+
+.pm-notice[data-tone="success"] {
+  border-left-color: var(--status-success);
+  background: var(--status-success-soft);
+  color: var(--status-success-text);
+}
+
+.pm-notice strong {
+  font-weight: 600;
+}
+
+/* --------------------------------------------------------------------------
+   摘要指标
+   -------------------------------------------------------------------------- */
+
+.pm-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.pm-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+.pm-summary[data-attention="true"] {
+  border-color: var(--status-warning);
+}
+
+.pm-summary__label {
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-summary__value {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-metric-size);
+  font-weight: var(--font-metric-weight);
+  line-height: var(--font-metric-line);
+  overflow-wrap: anywhere;
+}
+
+.pm-summary__value--time {
+  font-size: var(--font-section-size);
+  line-height: var(--font-section-line);
+  font-weight: 600;
+}
+
+.pm-summary[data-attention="true"] .pm-summary__value {
+  color: var(--status-warning-text);
+}
+
+/* --------------------------------------------------------------------------
+   键值列表
+   -------------------------------------------------------------------------- */
+
+.pm-kv {
+  display: grid;
+  grid-template-columns: minmax(96px, max-content) minmax(0, 1fr);
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+}
+
+.pm-kv__row {
+  display: contents;
+}
+
+.pm-kv__term {
+  color: var(--text-secondary);
+  font-size: var(--font-compact-size);
+  line-height: var(--font-compact-line);
+}
+
+.pm-kv__detail {
+  margin: 0;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--font-compact-size);
+  line-height: var(--font-compact-line);
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------------------
+   等宽文本 / 代码块
+   -------------------------------------------------------------------------- */
+
+.pm-code {
+  font-family: var(--font-mono);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.pm-code--block {
+  margin: 0;
+  max-height: 240px;
+  padding: var(--space-2) var(--space-3);
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-log);
+  font-family: var(--font-mono);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------------------
+   列表
+   -------------------------------------------------------------------------- */
+
+.pm-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.pm-list__row {
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------------------
+   进度
+   -------------------------------------------------------------------------- */
+
+.pm-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pm-progress__track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--border-subtle);
+}
+
+.pm-progress__fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-primary);
+  transition: width var(--motion-fast) ease;
+}
+
+.pm-progress__fill[data-indeterminate="true"] {
+  width: 30%;
+  animation: pm-progress-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes pm-progress-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(340%);
+  }
+}
+
+.pm-progress__text {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+/* --------------------------------------------------------------------------
+   表单
+   -------------------------------------------------------------------------- */
+
+.pm-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-width: 760px;
+}
+
+.pm-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.pm-field__label {
+  color: var(--text-primary);
+  font-size: var(--font-control-size);
+  line-height: var(--font-control-line);
+  font-weight: var(--font-control-weight);
+}
+
+.pm-field__hint {
+  color: var(--text-muted);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-field__error {
+  color: var(--status-error-text);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-check {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--text-primary);
+  font-size: var(--font-compact-size);
+  line-height: var(--font-compact-line);
+  cursor: pointer;
+}
+
+.pm-check input {
+  flex: none;
+  margin-top: 4px;
+}
+
+/* --------------------------------------------------------------------------
+   活动筛选与列表
+   -------------------------------------------------------------------------- */
+
+.pm-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+.pm-filters .pm-field {
+  flex: 0 1 180px;
+  min-width: 140px;
+}
+
+.pm-filter__check {
+  align-items: center;
+  min-height: var(--control-md);
+  padding-bottom: var(--space-1);
+}
+
+.pm-filter__check input {
+  margin-top: 0;
+}
+
+.pm-activity__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.pm-activity__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.pm-activity__body {
+  display: flex;
+  flex: 1 1 260px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pm-activity__message {
+  color: var(--text-primary);
+  font-size: var(--font-body-size);
+  line-height: var(--font-body-line);
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------------------
+   响应式
+   -------------------------------------------------------------------------- */
+
+@media (max-width: 720px) {
+  .pm-page__header,
+  .pm-card {
+    padding: var(--space-3);
+  }
+
+  .pm-kv {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
+
+  .pm-kv__term {
+    padding-top: var(--space-2);
+  }
+
+  .pm-kv__term:first-child {
+    padding-top: 0;
+  }
+
+  .pm-row {
+    flex-wrap: wrap;
+    row-gap: var(--space-2);
+  }
+
+  .pm-filters .pm-field {
+    flex: 1 1 100%;
+  }
+
+  .pm-summary-grid {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pm-progress__fill,
+  .pm-progress__fill[data-indeterminate="true"] {
+    animation: none;
+    transition: none;
+  }
+}

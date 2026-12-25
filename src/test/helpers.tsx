@@ -1,7 +1,26 @@
 import { render } from '@testing-library/react'
 import { vi } from 'vitest'
 
-import { App } from '@/App'
+import type {
+  ActivityItem,
+  ActivityPage,
+  DashboardService,
+  DashboardSnapshot,
+  ExecutionCard,
+  ExecutionDetail,
+  ExecutionResultDto,
+  ExecutionSnapshot,
+  PrecheckResult,
+  RegisterPackageResult,
+  RequestReceipt,
+  RequestView,
+  ServiceActionSnapshot,
+  ServiceDetail,
+  ServiceSessionDto,
+  TaskDetail,
+} from '@/api/client'
+import { App, type NavigateEventsSubscriber } from '@/App'
+import type { PagesPort } from '@/components/pages/port'
 import type {
   AppearanceUpdate,
   NavigationItem,
@@ -224,10 +243,411 @@ export const PLUGIN_THEME_FIXTURE: ThemeDescriptor = {
 }
 
 // ---------------------------------------------------------------------------
+// 4.3 页面夹具（仅测试使用；生产代码不包含任何示例业务数据）
+// ---------------------------------------------------------------------------
+
+export const SAMPLE_TIME = '2026-12-26T01:02:03.000Z'
+
+export function executionCard(overrides: Partial<ExecutionCard> = {}): ExecutionCard {
+  return {
+    executionId: 'exec-1',
+    requestId: 'req-1',
+    registrationId: 't1',
+    status: 'running',
+    attempt: 1,
+    runId: 'run-1',
+    triggerType: 'manual',
+    principalType: 'user',
+    principalId: 'local',
+    startedAt: SAMPLE_TIME,
+    finishedAt: null,
+    nextRetryAt: null,
+    exitCode: null,
+    failureReason: null,
+    inputsSummary: null,
+    stage: null,
+    progress: null,
+    ...overrides,
+  }
+}
+
+export function taskDetail(overrides: Partial<TaskDetail> = {}): TaskDetail {
+  return {
+    revision: 1,
+    registrationId: 't1',
+    taskDefinitionId: 'def-t1',
+    kind: 'task',
+    manifestId: 'demo.orders',
+    name: '订单同步',
+    version: '1.0.0',
+    packagePath: 'C:\\Scripts\\orders',
+    available: true,
+    trusted: true,
+    summaryKind: 'idle',
+    policy: {
+      timeoutSeconds: 300,
+      maxRetries: 1,
+      retryIntervalSeconds: 10,
+      stopGraceSeconds: 5,
+      overlapPolicy: 'skip',
+      maxParallelExecutions: 1,
+    },
+    inputSpecs: [],
+    schedule: {
+      scheduleId: null,
+      spec: null,
+      enabled: false,
+      lastOccurrenceUtc: null,
+      nextOccurrenceUtc: null,
+    },
+    activeExecutions: [],
+    queuedOne: null,
+    nextRetryAt: null,
+    recentResult: null,
+    lastManualInputs: null,
+    scheduledInputs: null,
+    aiPolicy: null,
+    allowedInputRoots: [],
+    contributedTabs: [],
+    contributedActions: [],
+    allowedActions: [
+      { action: 'run', allowed: true },
+      { action: 'stopExecution', allowed: false, reason: 'no active execution' },
+      { action: 'stopAll', allowed: false, reason: 'fewer than two active executions' },
+      { action: 'cancelQueued', allowed: false, reason: 'no queued request' },
+    ],
+    ...overrides,
+  }
+}
+
+export function serviceSession(overrides: Partial<ServiceSessionDto> = {}): ServiceSessionDto {
+  return {
+    sessionId: 'sess-1',
+    state: 'ready',
+    triggerType: 'manual',
+    callerId: null,
+    pid: 4321,
+    startedAt: SAMPLE_TIME,
+    readyAt: SAMPLE_TIME,
+    finishedAt: null,
+    exitCode: null,
+    summary: null,
+    recoveryChainId: null,
+    readyUrl: 'http://127.0.0.1:8080/',
+    readyMessage: null,
+    readyLinks: [],
+    ...overrides,
+  }
+}
+
+export function serviceDetail(overrides: Partial<ServiceDetail> = {}): ServiceDetail {
+  return {
+    revision: 1,
+    registrationId: 's1',
+    serviceDefinitionId: 'def-s1',
+    kind: 'service',
+    manifestId: 'demo.web',
+    name: '资料库',
+    version: '1.0.0',
+    packagePath: 'C:\\Services\\web',
+    available: true,
+    trusted: true,
+    summaryKind: 'idle',
+    state: 'stopped',
+    policy: {
+      autoStart: false,
+      readyTimeoutSeconds: 30,
+      maxRestarts: 3,
+      restartBackoffSeconds: [1, 2, 4],
+      autoRestartEnabled: true,
+      stableResetSeconds: 60,
+      stopGraceSeconds: 5,
+    },
+    currentSession: null,
+    lastSession: null,
+    recentSessions: [],
+    recoveryChain: null,
+    restartAttempt: 0,
+    restartBudgetUsed: 0,
+    remainingRestarts: 3,
+    nextRestartAt: null,
+    readyUrl: null,
+    readyMessage: null,
+    readyLinks: [],
+    aiPolicy: null,
+    contributedTabs: [],
+    contributedActions: [],
+    allowedActions: [
+      { action: 'start', allowed: true },
+      { action: 'stop', allowed: false, reason: 'service is not running' },
+      { action: 'restart', allowed: false, reason: 'service is not running' },
+    ],
+    ...overrides,
+  }
+}
+
+export function serviceActionSnapshot(
+  overrides: Partial<ServiceActionSnapshot> = {},
+): ServiceActionSnapshot {
+  return {
+    revision: 2,
+    registrationId: 's1',
+    state: 'starting',
+    sessionId: 'sess-1',
+    recoveryChainId: null,
+    restartAttempt: 0,
+    restartBudgetUsed: 0,
+    remainingRestarts: 3,
+    pid: null,
+    readyUrl: null,
+    readyMessage: null,
+    readyLinks: [],
+    nextRestartAt: null,
+    stopRequested: false,
+    ...overrides,
+  }
+}
+
+export function dashboardService(overrides: Partial<DashboardService> = {}): DashboardService {
+  return {
+    registrationId: 's1',
+    name: '资料库',
+    summaryKind: 'running',
+    state: 'ready',
+    sessionId: 'sess-1',
+    pid: 4321,
+    startedAt: SAMPLE_TIME,
+    readyUrl: 'http://127.0.0.1:8080/',
+    readyLinks: [],
+    restartAttempt: 0,
+    restartBudgetUsed: 0,
+    remainingRestarts: 3,
+    nextRestartAt: null,
+    ...overrides,
+  }
+}
+
+export function activityItem(id: number, overrides: Partial<ActivityItem> = {}): ActivityItem {
+  return {
+    id,
+    category: 'task',
+    severity: 'info',
+    entityType: 'task',
+    entityId: 't1',
+    registrationId: 't1',
+    kind: 'task.run.started',
+    message: `活动 ${id}`,
+    createdAt: SAMPLE_TIME,
+    navigateTo: null,
+    payload: null,
+    ...overrides,
+  }
+}
+
+export function activityPage(
+  items: ActivityItem[] = [],
+  overrides: Partial<ActivityPage> = {},
+): ActivityPage {
+  return {
+    revision: 1,
+    items,
+    nextCursor: null,
+    unreadNotifications: 0,
+    latestNotificationId: null,
+    ...overrides,
+  }
+}
+
+export function dashboardSnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
+  return {
+    revision: 1,
+    summary: {
+      activeTaskCount: 0,
+      activeExecutionCount: 0,
+      readyServiceCount: 0,
+      attentionCount: 0,
+      nextScheduledAt: null,
+    },
+    activeExecutions: [],
+    services: [],
+    nextScheduled: [],
+    recentActivity: [],
+    dashboardWidgets: [],
+    ...overrides,
+  }
+}
+
+export function precheckResult(overrides: Partial<PrecheckResult> = {}): PrecheckResult {
+  return {
+    canonicalPath: 'C:\\Scripts\\orders',
+    manifestId: 'demo.orders',
+    name: '订单同步',
+    version: '1.0.0',
+    kind: 'task',
+    protocolVersion: '1.1',
+    negotiatedCore: '1.0',
+    capabilities: ['run', 'result'],
+    missingOptional: [],
+    packageFingerprint: 'sha256:abcdef',
+    requiresTrustConfirmation: false,
+    pathConflict: null,
+    manifestIdConflict: null,
+    ...overrides,
+  }
+}
+
+export function registerResult(
+  overrides: Partial<RegisterPackageResult> = {},
+): RegisterPackageResult {
+  return {
+    registrationId: 'reg-1',
+    manifestId: 'demo.orders',
+    name: '订单同步',
+    version: '1.0.0',
+    kind: 'task',
+    path: 'C:\\Scripts\\orders',
+    protocolVersion: 1,
+    trusted: true,
+    autoStart: false,
+    available: true,
+    packageGeneration: 1,
+    packageFingerprint: 'sha256:abcdef',
+    negotiationSummary: '核心 1.0 / 协议 1.1',
+    authorizationRevision: 1,
+    kvVersion: 1,
+    taskDefinitionId: 'def-t1',
+    serviceDefinitionId: null,
+    revision: 1,
+    ...overrides,
+  }
+}
+
+export function requestReceipt(overrides: Partial<RequestReceipt> = {}): RequestReceipt {
+  return {
+    requestId: 'req-1',
+    outcome: 'started',
+    executionId: 'exec-1',
+    ...overrides,
+  }
+}
+
+export function requestView(overrides: Partial<RequestView> = {}): RequestView {
+  return {
+    requestId: 'req-1',
+    registrationId: 't1',
+    status: 'cancelled',
+    createdAt: SAMPLE_TIME,
+    updatedAt: SAMPLE_TIME,
+    ...overrides,
+  }
+}
+
+export function executionSnapshot(overrides: Partial<ExecutionSnapshot> = {}): ExecutionSnapshot {
+  return {
+    requestId: 'req-1',
+    executionId: 'exec-1',
+    registrationId: 't1',
+    revision: 2,
+    status: 'stopping',
+    attempt: 1,
+    runId: 'run-1',
+    startedAt: SAMPLE_TIME,
+    finishedAt: null,
+    nextRetryAt: null,
+    exitCode: null,
+    stage: null,
+    progress: null,
+    ...overrides,
+  }
+}
+
+export function executionResult(
+  overrides: Partial<ExecutionResultDto> = {},
+): ExecutionResultDto {
+  return {
+    executionId: 'exec-1',
+    requestId: 'req-1',
+    status: 'failed',
+    attempt: 1,
+    startedAt: SAMPLE_TIME,
+    finishedAt: '2026-12-26T01:02:33.000Z',
+    exitCode: 2,
+    failureReason: 'non_zero_exit',
+    summary: '导出失败',
+    ...overrides,
+  }
+}
+
+export function executionDetail(overrides: Partial<ExecutionDetail> = {}): ExecutionDetail {
+  return {
+    revision: 1,
+    execution: executionCard({ status: 'failed', finishedAt: '2026-12-26T01:02:33.000Z', exitCode: 2 }),
+    taskName: '订单同步',
+    registrationId: 't1',
+    attempts: [
+      {
+        attemptId: 'att-1',
+        runId: 'run-1',
+        attemptNo: 1,
+        state: 'failed',
+        exitCode: 2,
+        failureReason: 'non_zero_exit',
+        startedAt: SAMPLE_TIME,
+        finishedAt: '2026-12-26T01:02:33.000Z',
+        logAvailable: true,
+        summary: '导出失败',
+        resultsTruncated: false,
+      },
+    ],
+    artifacts: [],
+    structuredEvents: [],
+    uiBlocks: [],
+    protocolWarnings: [],
+    ...overrides,
+  }
+}
+
+/** 页面端口假实现：所有方法默认返回真实形状的空值，测试按需覆盖。 */
+export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
+  return {
+    getDashboard: vi.fn().mockResolvedValue(dashboardSnapshot()),
+    getActivityPage: vi.fn().mockResolvedValue(activityPage()),
+    getTaskDetail: vi.fn().mockResolvedValue(taskDetail()),
+    getServiceDetail: vi.fn().mockResolvedValue(serviceDetail()),
+    getExecutionDetail: vi.fn().mockResolvedValue(executionDetail()),
+    precheckRegistration: vi.fn().mockResolvedValue(precheckResult()),
+    registerPackage: vi.fn().mockResolvedValue(registerResult()),
+    runTask: vi.fn().mockResolvedValue(requestReceipt()),
+    stopExecution: vi.fn().mockResolvedValue(executionSnapshot()),
+    stopTaskExecutions: vi.fn().mockResolvedValue([executionSnapshot()]),
+    cancelQueuedRequest: vi.fn().mockResolvedValue(requestView()),
+    startService: vi.fn().mockResolvedValue(serviceActionSnapshot()),
+    stopService: vi.fn().mockResolvedValue(serviceActionSnapshot({ state: 'stopped' })),
+    restartService: vi.fn().mockResolvedValue(serviceActionSnapshot()),
+    ...overrides,
+  }
+}
+
+export interface RenderAppOptions {
+  pagesPort?: PagesPort | null
+  navigateEvents?: NavigateEventsSubscriber | null
+}
+
+// ---------------------------------------------------------------------------
 // App 渲染助手
 // ---------------------------------------------------------------------------
 
-export function renderApp(port: ShellPort | null = null, path = '/dashboard') {
+export function renderApp(
+  port: ShellPort | null = null,
+  path = '/dashboard',
+  options: RenderAppOptions = {},
+) {
   window.history.replaceState(null, '', path)
-  return render(<App port={port} />)
+  return render(
+    <App
+      port={port}
+      pagesPort={options.pagesPort ?? null}
+      navigateEvents={options.navigateEvents ?? null}
+    />,
+  )
 }

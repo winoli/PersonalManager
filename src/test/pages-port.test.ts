@@ -1,0 +1,199 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const listenMock = vi.hoisted(() => vi.fn())
+
+const clientMocks = vi.hoisted(() => ({
+  cancelQueuedRequest: vi.fn(),
+  getActivityPage: vi.fn(),
+  getDashboard: vi.fn(),
+  getExecutionDetail: vi.fn(),
+  getServiceDetail: vi.fn(),
+  getTaskDetail: vi.fn(),
+  precheckRegistration: vi.fn(),
+  registerPackage: vi.fn(),
+  restartService: vi.fn(),
+  runTask: vi.fn(),
+  startService: vi.fn(),
+  stopExecution: vi.fn(),
+  stopService: vi.fn(),
+  stopTaskExecutions: vi.fn(),
+}))
+
+vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }))
+vi.mock('@/api/client', () => clientMocks)
+
+import { createPagesClientPort } from '@/components/pages/clientPort'
+import { subscribeNavigateEvents } from '@/components/shell/navigationEvents'
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+describe('createPagesClientPort（真实 IPC 适配）', () => {
+  it('每个方法调用对应的 client 函数并原样返回结果', async () => {
+    const port = createPagesClientPort()
+    const values = new Map<keyof typeof clientMocks, unknown>()
+    for (const key of Object.keys(clientMocks) as (keyof typeof clientMocks)[]) {
+      const value = { from: key }
+      values.set(key, value)
+      clientMocks[key].mockResolvedValue(value)
+    }
+
+    await expect(port.getDashboard()).resolves.toBe(values.get('getDashboard'))
+    expect(clientMocks.getDashboard).toHaveBeenCalledWith()
+
+    await expect(port.getActivityPage()).resolves.toBe(values.get('getActivityPage'))
+    expect(clientMocks.getActivityPage).toHaveBeenLastCalledWith({})
+    const query = { category: 'task' as const, limit: 50, includeRemoved: true }
+    await port.getActivityPage(query)
+    expect(clientMocks.getActivityPage).toHaveBeenLastCalledWith(query)
+
+    await expect(port.getTaskDetail('t1')).resolves.toBe(values.get('getTaskDetail'))
+    expect(clientMocks.getTaskDetail).toHaveBeenCalledWith('t1')
+
+    await expect(port.getServiceDetail('s1')).resolves.toBe(values.get('getServiceDetail'))
+    expect(clientMocks.getServiceDetail).toHaveBeenCalledWith('s1')
+
+    await expect(port.getExecutionDetail('exec-1')).resolves.toBe(values.get('getExecutionDetail'))
+    expect(clientMocks.getExecutionDetail).toHaveBeenCalledWith('exec-1')
+
+    await expect(port.precheckRegistration('C:\\Scripts\\a')).resolves.toBe(
+      values.get('precheckRegistration'),
+    )
+    expect(clientMocks.precheckRegistration).toHaveBeenCalledWith('C:\\Scripts\\a')
+
+    const registerRequest = { directory: 'C:\\Scripts\\a', trustConfirmed: true }
+    await expect(port.registerPackage(registerRequest)).resolves.toBe(
+      values.get('registerPackage'),
+    )
+    expect(clientMocks.registerPackage).toHaveBeenCalledWith(registerRequest)
+
+    await expect(port.stopExecution('exec-1')).resolves.toBe(values.get('stopExecution'))
+    expect(clientMocks.stopExecution).toHaveBeenCalledWith('exec-1')
+
+    await expect(port.stopTaskExecutions('t1')).resolves.toBe(
+      values.get('stopTaskExecutions'),
+    )
+    expect(clientMocks.stopTaskExecutions).toHaveBeenCalledWith('t1')
+
+    await expect(port.cancelQueuedRequest('req-1')).resolves.toBe(
+      values.get('cancelQueuedRequest'),
+    )
+    expect(clientMocks.cancelQueuedRequest).toHaveBeenCalledWith('req-1')
+
+    await expect(port.startService('s1')).resolves.toBe(values.get('startService'))
+    expect(clientMocks.startService).toHaveBeenCalledWith('s1')
+
+    await expect(port.stopService('s1')).resolves.toBe(values.get('stopService'))
+    expect(clientMocks.stopService).toHaveBeenCalledWith('s1')
+
+    await expect(port.restartService('s1')).resolves.toBe(values.get('restartService'))
+    expect(clientMocks.restartService).toHaveBeenCalledWith('s1')
+  })
+
+  it('runTask 透传 inputs 与幂等键，缺省时补 null', async () => {
+    const port = createPagesClientPort()
+    clientMocks.runTask.mockResolvedValue({ requestId: 'req-1', outcome: 'started' })
+
+    await expect(port.runTask('t1')).resolves.toEqual({ requestId: 'req-1', outcome: 'started' })
+    expect(clientMocks.runTask).toHaveBeenLastCalledWith('t1', null, null)
+
+    await port.runTask('t1', { a: 1 }, 'key-1')
+    expect(clientMocks.runTask).toHaveBeenLastCalledWith('t1', { a: 1 }, 'key-1')
+
+    await port.runTask('t1', null, 'key-2')
+    expect(clientMocks.runTask).toHaveBeenLastCalledWith('t1', null, 'key-2')
+  })
+
+  it('错误原样抛出（不重试、不包装）', async () => {
+    const port = createPagesClientPort()
+    const failure = Object.assign(new Error('服务不可用'), { code: 'unavailable', retryable: true })
+    clientMocks.getServiceDetail.mockRejectedValueOnce(failure)
+    clientMocks.runTask.mockRejectedValueOnce(failure)
+
+    await expect(port.getServiceDetail('s1')).rejects.toBe(failure)
+    await expect(port.runTask('t1')).rejects.toBe(failure)
+    expect(clientMocks.getServiceDetail).toHaveBeenCalledTimes(1)
+    expect(clientMocks.runTask).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('subscribeNavigateEvents（pm-navigate 路由订阅）', () => {
+  type EventHandler = (event: { payload: unknown }) => void
+
+  function captureListen() {
+    let captured: EventHandler | null = null
+    const unlisten = vi.fn()
+    listenMock.mockImplementation((_event: string, handler: EventHandler) => {
+      captured = handler
+      return Promise.resolve(unlisten)
+    })
+    return { current: () => captured, unlisten }
+  }
+
+  it('订阅 pm-navigate，只接受非空字符串载荷，退订后忽略后续事件', async () => {
+    const listen = captureListen()
+    const onNavigate = vi.fn()
+    const stop = subscribeNavigateEvents(onNavigate)
+    await flushMicrotasks()
+
+    expect(listenMock).toHaveBeenCalledWith('pm-navigate', expect.any(Function))
+    const handler = listen.current()
+    expect(handler).not.toBeNull()
+    if (!handler) return
+
+    handler({ payload: '/tasks/t1' })
+    expect(onNavigate).toHaveBeenCalledWith('/tasks/t1')
+
+    handler({ payload: '' })
+    handler({ payload: null })
+    handler({ payload: 42 })
+    handler({ payload: { path: '/activity' } })
+    expect(onNavigate).toHaveBeenCalledTimes(1)
+
+    stop()
+    expect(listen.unlisten).toHaveBeenCalledTimes(1)
+    handler({ payload: '/activity' })
+    expect(onNavigate).toHaveBeenCalledTimes(1)
+  })
+
+  it('退订发生在监听注册完成前：注册完成后立即退订', async () => {
+    const deferred: { resolve?: (stop: () => void) => void } = {}
+    listenMock.mockImplementation(
+      () =>
+        new Promise<() => void>((resolve) => {
+          deferred.resolve = resolve
+        }),
+    )
+    const stop = subscribeNavigateEvents(vi.fn())
+    stop()
+
+    const lateUnlisten = vi.fn()
+    deferred.resolve?.(lateUnlisten)
+    await flushMicrotasks()
+    expect(lateUnlisten).toHaveBeenCalledTimes(1)
+  })
+
+  it('没有 Tauri 事件桥时静默忽略且退订不抛错', async () => {
+    listenMock.mockRejectedValue(new Error('window.__TAURI_INTERNALS__ is not defined'))
+    const stop = subscribeNavigateEvents(vi.fn())
+    expect(() => stop()).not.toThrow()
+    await flushMicrotasks()
+    expect(listenMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('重复调用退订函数只退订一次', async () => {
+    const { unlisten } = captureListen()
+    const stop = subscribeNavigateEvents(vi.fn())
+    await flushMicrotasks()
+    stop()
+    stop()
+    expect(unlisten).toHaveBeenCalledTimes(1)
+  })
+})
