@@ -304,6 +304,7 @@ pub struct ServiceNotificationRequest {
 }
 
 pub type ServiceNotificationListener = Arc<dyn Fn(&ServiceNotificationRequest) + Send + Sync>;
+pub type ServiceEventHook = Arc<dyn Fn(&ServiceSupervisorEvent) + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // Components / host wiring
@@ -363,6 +364,7 @@ struct ServiceHostContext {
     clock: Arc<dyn ServiceClock>,
     factory: Arc<dyn ServiceProcessFactory>,
     wait_budget: Option<StdDuration>,
+    event_hook: Mutex<Option<ServiceEventHook>>,
     listeners: Mutex<Vec<(u64, ServiceNotificationListener)>>,
     next_listener_id: AtomicU64,
 }
@@ -836,6 +838,18 @@ impl ServiceSupervisorHost for ServiceHost {
     }
 
     fn on_event(&self, event: ServiceSupervisorEvent) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .ctx
+                .event_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(&event);
+            }
+        }
         match event {
             ServiceSupervisorEvent::ProcessStarted { session_id, pid } => {
                 let ts = format_ts(self.ctx.clock.now());
@@ -1089,6 +1103,7 @@ impl ServiceService {
             clock: components.clock,
             factory: components.factory,
             wait_budget,
+            event_hook: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
             next_listener_id: AtomicU64::new(1),
         });
@@ -1261,6 +1276,16 @@ impl ServiceService {
     pub fn database(&self) -> Arc<Database> {
         self.inner.ctx.db.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_event_hook(&self, hook: ServiceEventHook) {
+        *self
+            .inner
+            .ctx
+            .event_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
 }
 
 #[cfg(test)]
@@ -1399,6 +1424,7 @@ mod tests {
     struct FakeFactory {
         inner: Mutex<FakeFactoryInner>,
         next_pid: AtomicU32,
+        launch_barrier: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     struct FakeFactoryInner {
@@ -1414,7 +1440,15 @@ mod tests {
                     fail_launches: false,
                 }),
                 next_pid: AtomicU32::new(4000),
+                launch_barrier: Mutex::new(None),
             }
+        }
+
+        fn block_next_launch(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *self.launch_barrier.lock().unwrap() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
         }
 
         fn launch_count(&self) -> usize {
@@ -1511,6 +1545,11 @@ mod tests {
             spec: ServiceLaunchSpec,
             observer: ServiceProcessObserver,
         ) -> Result<Box<dyn ServiceProcessHandle>, String> {
+            let barrier = self.launch_barrier.lock().unwrap().take();
+            if let Some((entered, release)) = barrier {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             let mut inner = self.inner.lock().unwrap();
             if inner.fail_launches {
                 return Err("fake spawn failure".to_string());
@@ -1773,6 +1812,20 @@ mod tests {
             }
             std::thread::sleep(StdDuration::from_millis(5));
         }
+    }
+
+    fn spawn_restart(
+        service: ServiceService,
+        registration_id: String,
+    ) -> (
+        mpsc::Receiver<Result<ServiceSnapshot, ServiceError>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(service.restart(&registration_id));
+        });
+        (rx, handle)
     }
 
     struct RealFixtureHarness {
@@ -2889,18 +2942,28 @@ mod tests {
             .start(&registration_id, ServiceTrigger::Manual)
             .unwrap();
         let session_a = first.session_id.unwrap();
-        let started = Instant::now();
-        let error = service.restart(&registration_id).unwrap_err();
-        let elapsed = started.elapsed();
+        let (result_rx, handle) = spawn_restart(service.clone(), registration_id.clone());
+        // Barrier: actor has accepted the stop and is waiting for the old
+        // session to exit; it cannot claim the restart before that.
+        wait_until("old stop accepted".into(), || {
+            let snapshot = service.snapshot(&registration_id).unwrap().unwrap();
+            let reasons = harness.factory.cancel_reasons(&session_a);
+            if snapshot.state == ServiceState::Stopping && reasons.contains(&CancelReason::Restart)
+            {
+                Some(())
+            } else {
+                None
+            }
+        });
+        let error = result_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("restart timeout result")
+            .unwrap_err();
         assert!(
             error.message.contains("timed out"),
             "expected response timeout, got {error:?}"
         );
-        assert!(
-            elapsed >= StdDuration::from_millis(60),
-            "elapsed {elapsed:?}"
-        );
-        assert!(elapsed < StdDuration::from_secs(2), "elapsed {elapsed:?}");
+        handle.join().unwrap();
         assert_eq!(harness.snapshot().state, ServiceState::Stopping);
         assert_eq!(harness.factory.launch_count(), 1);
 
@@ -2910,8 +2973,9 @@ mod tests {
         harness.clock.advance_secs(300);
         let stopped = harness.wait_state(ServiceState::Stopped);
         assert_eq!(stopped.state, ServiceState::Stopped);
-        std::thread::sleep(StdDuration::from_millis(100));
-        let snapshot = harness.snapshot();
+        let snapshot = wait_until("actor settled after abandoned restart".into(), || {
+            service.snapshot(&registration_id).ok().flatten()
+        });
         assert_eq!(snapshot.state, ServiceState::Stopped);
         assert_eq!(
             harness.factory.launch_count(),
@@ -2930,6 +2994,298 @@ mod tests {
             harness.factory.cancel_reasons(&session_a),
             vec![CancelReason::Restart]
         );
+    }
+
+    #[test]
+    fn restart_timeout_wins_direct_path_before_actor_claims() {
+        let harness = Harness::new_with_wait_budget(
+            "timeout-direct",
+            policy_with(true, 1, &[60]),
+            StdDuration::from_millis(80),
+        );
+        let service = harness.service.clone();
+        let registration_id = harness.registration_id.clone();
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session0 = first.session_id.unwrap();
+        harness.factory.exit(&session0, 1);
+        harness.wait_state(ServiceState::WaitingRestart);
+
+        // Deterministic barrier: the direct WaitingRestart branch emits its
+        // stopping projection before claiming the restart. Block there until
+        // the short caller budget has elapsed.
+        let (hook_entered_tx, hook_entered_rx) = mpsc::channel();
+        let (hook_release_tx, hook_release_rx) = mpsc::channel();
+        let hook_release_rx = Mutex::new(hook_release_rx);
+        service.set_test_event_hook(Arc::new(move |event| {
+            if matches!(event, ServiceSupervisorEvent::Stopped { .. }) {
+                let _ = hook_entered_tx.send(());
+                let _ = hook_release_rx.lock().unwrap().recv();
+            }
+        }));
+        let (result_rx, handle) = spawn_restart(service.clone(), registration_id.clone());
+        hook_entered_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("actor reached stopping projection before claim");
+        let error = result_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("restart timeout result")
+            .unwrap_err();
+        assert!(
+            error.message.contains("timed out"),
+            "expected timeout to win, got {error:?}"
+        );
+        handle.join().unwrap();
+        hook_release_tx.send(()).unwrap();
+        let snapshot = wait_until("actor settled after direct timeout".into(), || {
+            service.snapshot(&registration_id).ok().flatten()
+        });
+        assert_eq!(snapshot.state, ServiceState::Stopped);
+        assert_eq!(
+            harness.factory.launch_count(),
+            1,
+            "timeout must win before any new chain can start"
+        );
+        assert_eq!(sessions(&harness.env.db).len(), 1);
+        assert_eq!(chains(&harness.env.db).len(), 1);
+        assert_eq!(text(&chains(&harness.env.db)[0], "state"), "cancelled");
+        assert_eq!(text(&sessions(&harness.env.db)[0], "state"), "stopped");
+    }
+
+    #[test]
+    fn restart_claimed_before_timeout_direct_returns_actual_start() {
+        let harness = Harness::new_with_wait_budget(
+            "claimed-direct",
+            base_policy(),
+            StdDuration::from_millis(500),
+        );
+        let service = harness.service.clone();
+        let registration_id = harness.registration_id.clone();
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session0 = first.session_id.unwrap();
+        let chain0 = first.recovery_chain_id.unwrap();
+        service.stop(&registration_id).unwrap();
+        harness.factory.exit(&session0, 0);
+        harness.wait_state(ServiceState::Stopped);
+
+        let (entered_rx, release_tx) = harness.factory.block_next_launch();
+        let (result_rx, handle) = spawn_restart(service.clone(), registration_id.clone());
+        entered_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("actor claimed the restart and reached launch");
+        assert!(
+            result_rx
+                .recv_timeout(StdDuration::from_millis(700))
+                .is_err(),
+            "after claiming, the caller must wait for the actual result instead of returning a false timeout"
+        );
+        release_tx.send(()).unwrap();
+        let restarted = result_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("actual restart result")
+            .expect("restart succeeds");
+        handle.join().unwrap();
+        assert_eq!(restarted.state, ServiceState::Starting);
+        let session1 = restarted.session_id.clone().unwrap();
+        let chain1 = restarted.recovery_chain_id.clone().unwrap();
+        assert_ne!(session0, session1);
+        assert_ne!(chain0, chain1);
+        assert_eq!(harness.factory.launch_count(), 2);
+        assert_eq!(sessions(&harness.env.db).len(), 2);
+        assert_eq!(chains(&harness.env.db).len(), 2);
+        let snapshot = wait_until("claimed direct restart settled".into(), || {
+            service.snapshot(&registration_id).ok().flatten()
+        });
+        assert_eq!(snapshot.state, ServiceState::Starting);
+        assert_eq!(snapshot.session_id.as_deref(), Some(session1.as_str()));
+        assert_eq!(harness.factory.launch_count(), 2, "no duplicate launch");
+
+        service.stop(&registration_id).unwrap();
+        harness.factory.exit(&session1, 0);
+        harness.wait_state(ServiceState::Stopped);
+    }
+
+    #[test]
+    fn restart_claimed_before_timeout_delayed_returns_actual_start() {
+        let mut policy = base_policy();
+        policy.stop_grace_seconds = 300;
+        let harness =
+            Harness::new_with_wait_budget("claimed-delayed", policy, StdDuration::from_millis(500));
+        let service = harness.service.clone();
+        let registration_id = harness.registration_id.clone();
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session0 = first.session_id.unwrap();
+        let chain0 = first.recovery_chain_id.unwrap();
+        harness
+            .factory
+            .emit_ready(&session0, "http://127.0.0.1:7100");
+        harness.wait_state(ServiceState::Ready);
+
+        let (entered_rx, release_tx) = harness.factory.block_next_launch();
+        let (result_rx, handle) = spawn_restart(service.clone(), registration_id.clone());
+        wait_until("delayed restart stopping".into(), || {
+            let snapshot = service.snapshot(&registration_id).unwrap().unwrap();
+            let reasons = harness.factory.cancel_reasons(&session0);
+            if snapshot.state == ServiceState::Stopping && reasons.contains(&CancelReason::Restart)
+            {
+                Some(())
+            } else {
+                None
+            }
+        });
+        harness.clock.advance_secs(300);
+        entered_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("actor claimed the delayed restart and reached launch");
+        assert!(
+            result_rx
+                .recv_timeout(StdDuration::from_millis(700))
+                .is_err(),
+            "after claiming the delayed restart, the caller must wait for the actual result"
+        );
+        release_tx.send(()).unwrap();
+        let restarted = result_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("actual delayed restart result")
+            .expect("delayed restart succeeds");
+        handle.join().unwrap();
+        assert_eq!(restarted.state, ServiceState::Starting);
+        let session1 = restarted.session_id.clone().unwrap();
+        let chain1 = restarted.recovery_chain_id.clone().unwrap();
+        assert_ne!(session0, session1);
+        assert_ne!(chain0, chain1);
+        assert_eq!(harness.factory.launch_count(), 2);
+        let rows = sessions(&harness.env.db);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(text(&rows[0], "state"), "stopped");
+        assert_eq!(text(&rows[1], "state"), "starting");
+        assert_eq!(chains(&harness.env.db).len(), 2);
+        let snapshot = wait_until("claimed delayed restart settled".into(), || {
+            service.snapshot(&registration_id).ok().flatten()
+        });
+        assert_eq!(snapshot.state, ServiceState::Starting);
+        assert_eq!(snapshot.session_id.as_deref(), Some(session1.as_str()));
+        assert_eq!(harness.factory.launch_count(), 2, "no duplicate launch");
+
+        service.stop(&registration_id).unwrap();
+        harness.factory.exit(&session1, 0);
+        harness.wait_state(ServiceState::Stopped);
+    }
+
+    #[test]
+    fn restart_persist_failure_propagates_actual_error_direct() {
+        let harness = Harness::new("persist-fail-direct", base_policy());
+        let service = harness.service.clone();
+        let registration_id = harness.registration_id.clone();
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session0 = first.session_id.unwrap();
+        service.stop(&registration_id).unwrap();
+        harness.factory.exit(&session0, 0);
+        harness.wait_state(ServiceState::Stopped);
+        harness
+            .env
+            .db
+            .with_write_txn(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_service_restart_activity
+                     BEFORE INSERT ON activities
+                     WHEN NEW.kind = 'service_starting'
+                     BEGIN SELECT RAISE(ABORT, 'restart activity failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before_sessions = sessions(&harness.env.db).len();
+        let before_chains = chains(&harness.env.db).len();
+        let error = service.restart(&registration_id).unwrap_err();
+        assert!(
+            !error.message.contains("timed out"),
+            "persist failure must surface the actual error, got {error:?}"
+        );
+        assert!(
+            error.message.contains("restart activity failure")
+                || error.message.contains("failed to persist"),
+            "unexpected error {error:?}"
+        );
+        assert_eq!(harness.factory.launch_count(), 1);
+        assert_eq!(sessions(&harness.env.db).len(), before_sessions);
+        assert_eq!(chains(&harness.env.db).len(), before_chains);
+        let snapshot = harness.snapshot();
+        assert_eq!(snapshot.state, ServiceState::Stopped);
+        assert!(snapshot.recovery_chain_id.is_none());
+    }
+
+    #[test]
+    fn delayed_restart_persist_failure_propagates_without_duplicate_start() {
+        let harness = Harness::new("persist-fail-delayed", base_policy());
+        let service = harness.service.clone();
+        let registration_id = harness.registration_id.clone();
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session0 = first.session_id.unwrap();
+        harness
+            .factory
+            .emit_ready(&session0, "http://127.0.0.1:7200");
+        harness.wait_state(ServiceState::Ready);
+        harness
+            .env
+            .db
+            .with_write_txn(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_service_restart_activity
+                     BEFORE INSERT ON activities
+                     WHEN NEW.kind = 'service_starting'
+                     BEGIN SELECT RAISE(ABORT, 'restart activity failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (result_rx, handle) = spawn_restart(service.clone(), registration_id.clone());
+        wait_until("delayed persist failure stop".into(), || {
+            let snapshot = service.snapshot(&registration_id).unwrap().unwrap();
+            let reasons = harness.factory.cancel_reasons(&session0);
+            if snapshot.state == ServiceState::Stopping && reasons.contains(&CancelReason::Restart)
+            {
+                Some(())
+            } else {
+                None
+            }
+        });
+        harness.factory.exit(&session0, 0);
+        let error = result_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("delayed persist failure result")
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(
+            !error.message.contains("timed out"),
+            "delayed persist failure must surface the actual error, got {error:?}"
+        );
+        assert!(
+            error.message.contains("restart activity failure")
+                || error.message.contains("failed to persist"),
+            "unexpected error {error:?}"
+        );
+        assert_eq!(harness.factory.launch_count(), 1);
+        assert_eq!(sessions(&harness.env.db).len(), 1);
+        assert_eq!(chains(&harness.env.db).len(), 1);
+        let snapshot = wait_until("delayed persist failure settled".into(), || {
+            service.snapshot(&registration_id).ok().flatten()
+        });
+        assert_eq!(snapshot.state, ServiceState::Stopped);
+        assert!(
+            harness.notifications().is_empty(),
+            "manual restart persistence failure must not notify as a crash"
+        );
+        assert_eq!(text(&sessions(&harness.env.db)[0], "state"), "stopped");
     }
 
     #[test]

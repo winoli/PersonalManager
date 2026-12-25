@@ -20,7 +20,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -433,13 +433,61 @@ struct PendingExit {
     detail: Option<String>,
 }
 
+const RESTART_GATE_PENDING: u8 = 0;
+const RESTART_GATE_CLAIMED: u8 = 1;
+const RESTART_GATE_ABANDONED: u8 = 2;
+
+/// Single atomic decision point for one manual restart request: either the
+/// caller's timeout wins (`Pending -> Abandoned`, forbidding any later start)
+/// or the actor commits to starting the new chain (`Pending -> Claimed`, in
+/// which case the caller must wait for the actor's actual result instead of
+/// reporting a false timeout). Lock-free; no lock is held over DB or process
+/// work.
+struct RestartGate {
+    state: AtomicU8,
+}
+
+impl RestartGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicU8::new(RESTART_GATE_PENDING),
+        })
+    }
+
+    fn try_claim(&self) -> bool {
+        self.state
+            .compare_exchange(
+                RESTART_GATE_PENDING,
+                RESTART_GATE_CLAIMED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn try_abandon(&self) -> bool {
+        self.state
+            .compare_exchange(
+                RESTART_GATE_PENDING,
+                RESTART_GATE_ABANDONED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == RESTART_GATE_ABANDONED
+    }
+}
+
 struct PendingRestart {
     policy: SupervisorPolicy,
     trigger: ServiceTrigger,
     response: Sender<Result<ServiceSnapshot, String>>,
-    /// Set by the caller when its response wait timed out, so the actor will
-    /// not start a new chain after the caller already observed a failure.
-    abandoned: Arc<AtomicBool>,
+    /// Shared caller/actor decision gate; claimed only when the old session has
+    /// exited and the new chain is about to start.
+    gate: Arc<RestartGate>,
 }
 
 enum Command {
@@ -455,7 +503,7 @@ enum Command {
     Restart {
         policy: SupervisorPolicy,
         response: Sender<Result<ServiceSnapshot, String>>,
-        abandoned: Arc<AtomicBool>,
+        gate: Arc<RestartGate>,
     },
     Snapshot {
         response: Sender<Result<ServiceSnapshot, String>>,
@@ -548,20 +596,36 @@ impl ServiceSupervisor {
 
     pub fn restart(&self, policy: &SupervisorPolicy) -> Result<ServiceSnapshot, String> {
         let policy = policy.clone();
-        let abandoned = Arc::new(AtomicBool::new(false));
+        let gate = RestartGate::new();
         let (response_tx, response_rx) = mpsc::channel();
         self.sender
             .send(Message::Command(Command::Restart {
                 policy,
                 response: response_tx,
-                abandoned: abandoned.clone(),
+                gate: gate.clone(),
             }))
             .map_err(|_| "service supervisor stopped".to_string())?;
         match response_rx.recv_timeout(self.wait_budget) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
-                abandoned.store(true, Ordering::SeqCst);
-                Err("service supervisor response timed out".to_string())
+                if gate.try_abandon() {
+                    match response_rx.try_recv() {
+                        Ok(result) => result,
+                        Err(TryRecvError::Disconnected) => {
+                            Err("service supervisor stopped".to_string())
+                        }
+                        Err(TryRecvError::Empty) => {
+                            Err("service supervisor response timed out".to_string())
+                        }
+                    }
+                } else {
+                    // The actor already claimed the restart commitment; the
+                    // caller must return the actual result, never a false
+                    // timeout while the new chain starts.
+                    response_rx
+                        .recv()
+                        .map_err(|_| "service supervisor stopped".to_string())?
+                }
             }
             Err(RecvTimeoutError::Disconnected) => Err("service supervisor stopped".to_string()),
         }
@@ -770,9 +834,9 @@ impl Actor {
             Command::Restart {
                 policy,
                 response,
-                abandoned,
+                gate,
             } => {
-                self.handle_restart(policy, response, abandoned, now);
+                self.handle_restart(policy, response, gate, now);
             }
             Command::Snapshot { response } => {
                 let _ = response.send(Ok(self.snapshot()));
@@ -1086,10 +1150,10 @@ impl Actor {
         &mut self,
         policy: SupervisorPolicy,
         response: Sender<Result<ServiceSnapshot, String>>,
-        abandoned: Arc<AtomicBool>,
+        gate: Arc<RestartGate>,
         now: DateTime<Utc>,
     ) {
-        if abandoned.load(Ordering::SeqCst) {
+        if gate.is_abandoned() {
             let _ = response.send(Err("manual restart abandoned".to_string()));
             return;
         }
@@ -1109,7 +1173,7 @@ impl Actor {
                     policy,
                     trigger: ServiceTrigger::Restart,
                     response,
-                    abandoned,
+                    gate,
                 });
             }
             ServiceState::Stopping => {
@@ -1121,7 +1185,7 @@ impl Actor {
                     policy,
                     trigger: ServiceTrigger::Restart,
                     response,
-                    abandoned,
+                    gate,
                 });
             }
             ServiceState::WaitingRestart => {
@@ -1132,6 +1196,10 @@ impl Actor {
                 self.backoff_deadline = None;
                 self.next_restart_at = None;
                 self.emit_stopped(self.last_exit_code, None, None, now, true);
+                if !gate.try_claim() {
+                    let _ = response.send(Err("manual restart abandoned".to_string()));
+                    return;
+                }
                 let result = self
                     .start_new_chain(policy, ServiceTrigger::Restart, now)
                     .map(|_| self.snapshot());
@@ -1141,6 +1209,10 @@ impl Actor {
             | ServiceState::StartFailed
             | ServiceState::Crashed
             | ServiceState::RestartFailed => {
+                if !gate.try_claim() {
+                    let _ = response.send(Err("manual restart abandoned".to_string()));
+                    return;
+                }
                 let result = self
                     .start_new_chain(policy, ServiceTrigger::Restart, now)
                     .map(|_| self.snapshot());
@@ -1462,7 +1534,7 @@ impl Actor {
                 false,
             );
             if let Some(pending_restart) = self.pending_restart.take() {
-                if pending_restart.abandoned.load(Ordering::SeqCst) {
+                if !pending_restart.gate.try_claim() {
                     let _ = pending_restart.response.send(Err(
                         "manual restart abandoned after caller timeout".to_string(),
                     ));
@@ -1628,6 +1700,27 @@ mod tests {
             parser_context: EventContext::new(ProtocolVersion::new(1, 0), ScriptKind::Service),
         };
         (spec, log_file, cancel_file)
+    }
+
+    #[test]
+    fn restart_gate_cas_has_a_single_winner() {
+        let claimed_first = RestartGate::new();
+        assert!(claimed_first.try_claim());
+        assert!(
+            !claimed_first.try_abandon(),
+            "timeout must lose once the actor claimed"
+        );
+        assert!(!claimed_first.try_claim());
+        assert!(!claimed_first.is_abandoned());
+
+        let abandoned_first = RestartGate::new();
+        assert!(abandoned_first.try_abandon());
+        assert!(
+            !abandoned_first.try_claim(),
+            "actor must not start once the timeout won"
+        );
+        assert!(abandoned_first.is_abandoned());
+        assert!(!abandoned_first.try_abandon());
     }
 
     #[test]
