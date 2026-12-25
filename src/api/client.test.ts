@@ -4,7 +4,9 @@ import { invoke } from '@tauri-apps/api/core'
 
 import {
   IpcErrorException,
+  applyConfigImport,
   cancelQueuedRequest,
+  exportConfig,
   getActivityPage,
   getAppearanceSettings,
   getDashboard,
@@ -17,6 +19,7 @@ import {
   markNotificationsRead,
   parseIpcError,
   precheckRegistration,
+  previewConfigImport,
   registerPackage,
   restartService,
   runTask,
@@ -146,6 +149,37 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('mark_notification_ids_read', { ids: [3, 5] })
 
     expect(invokeMock).toHaveBeenCalledTimes(5)
+  })
+
+  it('binds config export, preview and apply commands', async () => {
+    invokeMock.mockResolvedValue(undefined)
+
+    await exportConfig()
+    expect(invokeMock).toHaveBeenLastCalledWith('export_config', undefined)
+
+    await previewConfigImport('{"formatVersion":3}')
+    expect(invokeMock).toHaveBeenLastCalledWith('preview_config_import', {
+      content: '{"formatVersion":3}',
+    })
+
+    const request = {
+      content: '{"formatVersion":3}',
+      previewToken: 'token-1',
+      applySettings: true,
+      decisions: [
+        {
+          index: 0,
+          action: 'add' as const,
+          directory: null,
+          trustConfirmed: true,
+          autoStartConfirmed: false,
+        },
+      ],
+    }
+    await applyConfigImport(request)
+    expect(invokeMock).toHaveBeenLastCalledWith('apply_config_import', { request })
+
+    expect(invokeMock).toHaveBeenCalledTimes(3)
   })
 
   it('normalizes structured, stringified, and transport errors to IpcErrorException', async () => {

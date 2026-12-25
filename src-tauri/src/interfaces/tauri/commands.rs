@@ -11,6 +11,10 @@
 //! one stable JSON shape ([`IpcError`]) with a machine-readable snake_case
 //! `code`, a human message, a source `detail`, and `retryable`.
 
+use crate::application::config_service::{
+    ConfigError, ConfigErrorCode, ConfigImportApplyRequest, ConfigImportPreview, ConfigImportResult,
+    ConfigService,
+};
 use crate::application::read_models::{
     ActivityPage, ActivityQuery, AllowedAction, AppearanceSettings, DashboardSnapshot,
     ExecutionCard, ExecutionDetail, NotificationPage, NotificationQuery, NotificationReadState,
@@ -147,6 +151,31 @@ impl From<ReadModelError> for IpcError {
             ReadModelErrorCode::Storage => (IpcErrorCode::Storage, "storage"),
         };
         Self::new(code, error.message).with_detail(detail)
+    }
+}
+
+impl From<ConfigError> for IpcError {
+    fn from(error: ConfigError) -> Self {
+        let (code, detail, retryable) = match error.code {
+            ConfigErrorCode::Validation => (
+                IpcErrorCode::Validation,
+                error.detail.unwrap_or_else(|| "validation".to_string()),
+                false,
+            ),
+            ConfigErrorCode::Conflict => (
+                IpcErrorCode::Conflict,
+                error.detail.unwrap_or_else(|| "conflict".to_string()),
+                true,
+            ),
+            ConfigErrorCode::Storage => (
+                IpcErrorCode::Storage,
+                error.detail.unwrap_or_else(|| "storage".to_string()),
+                false,
+            ),
+        };
+        Self::new(code, error.message)
+            .with_detail(detail)
+            .retryable(retryable)
     }
 }
 
@@ -548,6 +577,30 @@ impl AppState {
             .map_err(Into::into)
     }
 
+    pub fn export_config(&self) -> Result<Value, IpcError> {
+        let db = self.lifecycle.database();
+        ConfigService::new(db.as_ref())
+            .export_config()
+            .map_err(Into::into)
+    }
+
+    pub fn preview_config_import(&self, content: &str) -> Result<ConfigImportPreview, IpcError> {
+        let db = self.lifecycle.database();
+        ConfigService::new(db.as_ref())
+            .preview_import(content)
+            .map_err(Into::into)
+    }
+
+    pub fn apply_config_import(
+        &self,
+        request: ConfigImportApplyRequest,
+    ) -> Result<ConfigImportResult, IpcError> {
+        let db = self.lifecycle.database();
+        ConfigService::new(db.as_ref())
+            .apply_import(&request)
+            .map_err(Into::into)
+    }
+
     // -- Writes -------------------------------------------------------------
 
     pub fn update_appearance_settings(
@@ -837,6 +890,27 @@ pub async fn get_notifications(
 }
 
 #[tauri::command]
+pub async fn export_config(state: tauri::State<'_, AppState>) -> Result<Value, IpcError> {
+    run_blocking(state, |app| app.export_config()).await
+}
+
+#[tauri::command]
+pub async fn preview_config_import(
+    state: tauri::State<'_, AppState>,
+    content: String,
+) -> Result<ConfigImportPreview, IpcError> {
+    run_blocking(state, move |app| app.preview_config_import(&content)).await
+}
+
+#[tauri::command]
+pub async fn apply_config_import(
+    state: tauri::State<'_, AppState>,
+    request: ConfigImportApplyRequest,
+) -> Result<ConfigImportResult, IpcError> {
+    run_blocking(state, move |app| app.apply_config_import(request)).await
+}
+
+#[tauri::command]
 pub async fn update_appearance_settings(
     state: tauri::State<'_, AppState>,
     request: UpdateAppearanceSettingsRequest,
@@ -946,6 +1020,7 @@ pub async fn restart_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::config_service::{ConfigImportAction, ConfigImportDecision};
     use crate::application::read_models::SummaryKind;
     use crate::application::task_service::{
         AttemptJob, Clock, ExecutorError, ExecutorOutcome, RunControl, ScriptExecutor,
@@ -1618,6 +1693,110 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(page_error.code, IpcErrorCode::Validation);
+    }
+
+    // -- Config export / import -------------------------------------------
+
+    #[test]
+    fn config_commands_export_preview_apply_and_map_errors() {
+        let env = TestEnv::new("config-commands");
+        let exported = env.app.export_config().unwrap();
+        assert_eq!(exported["formatVersion"], 3);
+        assert!(exported["settings"].is_object());
+        assert!(exported["registrations"].is_array());
+
+        let pkg = TempPackage::task("cfg");
+        let content = json!({
+            "formatVersion": 3,
+            "exportedAt": "2026-12-24T08:00:00Z",
+            "settings": { "theme": "notion-linear", "density": "compact" },
+            "registrations": [{
+                "manifestId": "pm.test.commands.cfg",
+                "directory": pkg.root.to_string_lossy(),
+                "displayName": "Imported Commands Task",
+                "kind": "task",
+                "taskPolicy": { "maxRetries": 2 }
+            }]
+        })
+        .to_string();
+        let preview = env.app.preview_config_import(&content).unwrap();
+        assert_eq!(preview.format_version, 3);
+        assert!(preview.can_apply);
+        assert!(preview.unsupported_modules.is_empty());
+        let result = env
+            .app
+            .apply_config_import(ConfigImportApplyRequest {
+                content: content.clone(),
+                preview_token: preview.preview_token.clone(),
+                apply_settings: true,
+                decisions: vec![ConfigImportDecision {
+                    index: 0,
+                    action: ConfigImportAction::Add,
+                    directory: None,
+                    trust_confirmed: true,
+                    auto_start_confirmed: false,
+                }],
+            })
+            .unwrap();
+        assert!(result.applied_settings);
+        assert_eq!(result.registrations[0].action, ConfigImportAction::Add);
+        assert!(result.registrations[0].registration_id.is_some());
+        let settings = env.app.get_appearance_settings().unwrap();
+        assert_eq!(settings.theme, "notion-linear");
+        assert_eq!(settings.density, "compact");
+
+        let invalid = env.app.preview_config_import("{not json").unwrap_err();
+        assert_eq!(invalid.code, IpcErrorCode::Validation);
+        assert_eq!(invalid.detail.as_deref(), Some("invalid_json"));
+        assert!(!invalid.retryable);
+
+        // Package changed after preview -> conflict mapping with retryable.
+        let second = TempPackage::task("cfg2");
+        let content2 = json!({
+            "formatVersion": 3,
+            "exportedAt": "2026-12-24T08:00:00Z",
+            "settings": {},
+            "registrations": [{
+                "manifestId": "pm.test.commands.cfg2",
+                "directory": second.root.to_string_lossy(),
+                "displayName": "Second",
+                "kind": "task"
+            }]
+        })
+        .to_string();
+        let preview2 = env.app.preview_config_import(&content2).unwrap();
+        fs::write(
+            second.root.join("manifest.json"),
+            json!({
+                "manifestVersion": 1,
+                "protocolVersion": "1.0",
+                "id": "pm.test.commands.cfg2",
+                "name": "Changed After Preview",
+                "version": "1.0.0",
+                "kind": "task",
+                "entry": { "executable": "./run.exe", "args": ["--fixture"], "workingDirectory": "." }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stale = env
+            .app
+            .apply_config_import(ConfigImportApplyRequest {
+                content: content2,
+                preview_token: preview2.preview_token,
+                apply_settings: false,
+                decisions: vec![ConfigImportDecision {
+                    index: 0,
+                    action: ConfigImportAction::Add,
+                    directory: None,
+                    trust_confirmed: true,
+                    auto_start_confirmed: false,
+                }],
+            })
+            .unwrap_err();
+        assert_eq!(stale.code, IpcErrorCode::Conflict);
+        assert_eq!(stale.detail.as_deref(), Some("preview_stale"));
+        assert!(stale.retryable);
     }
 
     // -- Registration precheck / trust -------------------------------------

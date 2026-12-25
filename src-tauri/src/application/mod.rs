@@ -1,3 +1,4 @@
+pub mod config_service;
 pub mod read_models;
 pub mod registration_service;
 pub mod request_repository;

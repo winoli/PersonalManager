@@ -668,6 +668,144 @@ export interface UpdateAppearanceSettingsRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Config export / import DTOs (schemas/config-export, doc/02 §16)
+// ---------------------------------------------------------------------------
+
+export type ConfigImportAction = 'skip' | 'add' | 'update_policy' | 'relocate'
+
+export interface ConfigUnsupportedModule {
+  path: string
+  reason: string
+}
+
+export interface ConfigSettingChange {
+  field: string
+  current: unknown
+  incoming: unknown
+}
+
+export interface ConfigThemeFallback {
+  field: string
+  requested: string
+  applied: string
+}
+
+export interface ConfigConflictRef {
+  registrationId: string
+  manifestId: string
+  path: string
+}
+
+export interface ConfigServicePolicyDto {
+  autoStart: boolean
+  readyTimeoutSeconds: number
+  maxRestarts: number
+  restartBackoffSeconds: number[]
+  stableResetSeconds: number
+  stopGraceSeconds: number
+  autoRestart: boolean
+}
+
+export interface ConfigImportPreviewItem {
+  index: number
+  manifestId: string
+  directory: string
+  displayName: string
+  kind: RegistrationKind
+  directoryAvailable: boolean
+  directoryError?: string
+  canonicalPath?: string
+  detectedManifestId?: string
+  detectedKind?: RegistrationKind
+  detectedVersion?: string
+  packageFingerprint?: string
+  manifestMatches: boolean
+  manifestIdConflict?: ConfigConflictRef
+  pathConflict?: ConfigConflictRef
+  existingRegistrationId?: string
+  existingPath?: string
+  existingDirectoryAvailable: boolean
+  existingPackageFingerprint?: string
+  hasSchedule: boolean
+  enabledSchedule?: boolean
+  taskPolicy?: TaskPolicyDto
+  servicePolicy?: ConfigServicePolicyDto
+  autoStartRequested: boolean
+  requiresTrustConfirmation: boolean
+  allowedDecisions: ConfigImportAction[]
+}
+
+export interface ConfigImportPreview {
+  formatVersion: number
+  exportedAt?: string
+  previewToken: string
+  settingsDiff: ConfigSettingChange[]
+  themeFallbacks: ConfigThemeFallback[]
+  registrations: ConfigImportPreviewItem[]
+  unsupportedModules: ConfigUnsupportedModule[]
+  canApply: boolean
+}
+
+export interface ConfigImportDecision {
+  index: number
+  action: ConfigImportAction
+  directory?: string | null
+  trustConfirmed?: boolean
+  autoStartConfirmed?: boolean
+}
+
+export interface ConfigImportApplyRequest {
+  content: string
+  previewToken: string
+  applySettings?: boolean
+  decisions?: ConfigImportDecision[]
+}
+
+export interface ConfigImportAppliedItem {
+  index: number
+  manifestId: string
+  action: ConfigImportAction
+  registrationId?: string
+  directory?: string
+  trusted: boolean
+  autoStart: boolean
+}
+
+export interface ConfigImportResult {
+  revision: number
+  appliedSettings: boolean
+  registrations: ConfigImportAppliedItem[]
+  suppressedAutoStart: string[]
+}
+
+export interface ConfigExportSettings {
+  theme: ThemePreference
+  preferredLightTheme: BuiltInThemeId
+  preferredDarkTheme: BuiltInThemeId
+  density: Density
+  [key: string]: unknown
+}
+
+export interface ConfigExportRegistration {
+  manifestId: string
+  directory: string
+  displayName: string
+  kind: RegistrationKind
+  enabledSchedule?: boolean
+  schedule?: Record<string, unknown>
+  taskPolicy?: TaskPolicyDto
+  servicePolicy?: ConfigServicePolicyDto
+  [key: string]: unknown
+}
+
+export interface ConfigExportDocument {
+  formatVersion: 3
+  exportedAt: string
+  settings: ConfigExportSettings
+  registrations: ConfigExportRegistration[]
+}
+
+// ---------------------------------------------------------------------------
 // Command request / response DTOs
 // ---------------------------------------------------------------------------
 
@@ -787,6 +925,9 @@ export const IPC_COMMANDS = {
   getAppearanceSettings: 'get_appearance_settings',
   searchShell: 'search_shell',
   getNotificationPage: 'get_notifications',
+  exportConfig: 'export_config',
+  previewConfigImport: 'preview_config_import',
+  applyConfigImport: 'apply_config_import',
   updateAppearanceSettings: 'update_appearance_settings',
   markNotificationsRead: 'mark_notifications_read',
   markNotificationIdsRead: 'mark_notification_ids_read',
@@ -845,6 +986,20 @@ export function searchShell(
 
 export function getNotificationPage(query: NotificationQuery = {}): Promise<NotificationPage> {
   return call<NotificationPage>(IPC_COMMANDS.getNotificationPage, { query })
+}
+
+// -- Config export / import -----------------------------------------------
+
+export function exportConfig(): Promise<ConfigExportDocument> {
+  return call<ConfigExportDocument>(IPC_COMMANDS.exportConfig)
+}
+
+export function previewConfigImport(content: string): Promise<ConfigImportPreview> {
+  return call<ConfigImportPreview>(IPC_COMMANDS.previewConfigImport, { content })
+}
+
+export function applyConfigImport(request: ConfigImportApplyRequest): Promise<ConfigImportResult> {
+  return call<ConfigImportResult>(IPC_COMMANDS.applyConfigImport, { request })
 }
 
 // -- Appearance / notifications / registration ---------------------------
