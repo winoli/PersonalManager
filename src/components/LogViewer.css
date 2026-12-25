@@ -1,0 +1,461 @@
+/* ==========================================================================
+   虚拟日志查看器（doc/04 §6.1）
+   仅使用主题语义令牌与日志令牌；日志区域着色只读取 --bg-log 与 --log-* 系列。
+   ========================================================================== */
+
+.pm-log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  font-family: var(--font-ui);
+  color: var(--text-primary);
+}
+
+/* --------------------------------------------------------------------------
+   降级警告条（常驻，位于日志视口之外）
+   -------------------------------------------------------------------------- */
+
+.pm-log__degraded {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--status-warning);
+  border-left-width: 3px;
+  border-radius: var(--radius-md);
+  background: var(--status-warning-soft);
+  color: var(--status-warning-text);
+  font-size: var(--font-compact-size);
+  line-height: var(--font-compact-line);
+}
+
+.pm-log__degraded > svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.pm-log__degradedBody {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pm-log__degradedTitle {
+  font-weight: 600;
+}
+
+.pm-log__degradedReason,
+.pm-log__degradedTime {
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+/* --------------------------------------------------------------------------
+   工具栏
+   -------------------------------------------------------------------------- */
+
+.pm-log__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.pm-log__filters {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-hover);
+}
+
+.pm-log__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  white-space: nowrap;
+  transition:
+    background var(--motion-fast) ease,
+    color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease;
+}
+
+.pm-log__chip:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.pm-log__chip[aria-pressed="true"] {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-button-secondary);
+}
+
+.pm-log__chipDot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.pm-log__chip[data-stream="stdout"] .pm-log__chipDot {
+  background: var(--log-stdout);
+}
+
+.pm-log__chip[data-stream="stderr"] .pm-log__chipDot {
+  background: var(--log-stderr);
+}
+
+.pm-log__chip[data-stream="protocol"] .pm-log__chipDot {
+  background: var(--log-protocol);
+}
+
+.pm-log__chip[data-stream="warning"] .pm-log__chipDot {
+  background: var(--log-warning);
+}
+
+.pm-log__chipCount {
+  color: var(--text-muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-log__search {
+  display: inline-flex;
+  flex: 1 1 220px;
+  align-items: center;
+  gap: 2px;
+  min-width: 180px;
+  max-width: 380px;
+  height: 30px;
+  padding: 0 2px 0 0;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  transition:
+    border-color var(--motion-fast) ease,
+    box-shadow var(--motion-fast) ease;
+}
+
+.pm-log__search:focus-within {
+  border-color: var(--accent-primary);
+}
+
+.pm-log__searchInput {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 var(--space-2);
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-log__searchInput::placeholder {
+  color: var(--text-muted);
+}
+
+.pm-log__searchInput::-webkit-search-cancel-button {
+  display: none;
+}
+
+.pm-log__hits {
+  padding: 0 var(--space-1);
+  color: var(--text-muted);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  white-space: nowrap;
+}
+
+.pm-log__iconButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  transition:
+    background var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.pm-log__iconButton:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.pm-log__iconButton:disabled {
+  color: var(--text-disabled);
+  cursor: not-allowed;
+}
+
+.pm-log__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.pm-log__button {
+  height: 28px;
+  padding: 0 var(--space-2);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+/* --------------------------------------------------------------------------
+   元信息与复制提示
+   -------------------------------------------------------------------------- */
+
+.pm-log__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  color: var(--text-muted);
+}
+
+.pm-log__metaItem {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pm-log__copyNotice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px var(--space-1) 2px var(--space-3);
+  border-radius: var(--radius-md);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-log__copyNotice[data-kind="copied"] {
+  background: var(--status-success-soft);
+  color: var(--status-success-text);
+}
+
+.pm-log__copyNotice[data-kind="failed"] {
+  background: var(--status-error-soft);
+  color: var(--status-error-text);
+}
+
+.pm-log__copyNoticeText {
+  flex: 1;
+  min-width: 0;
+}
+
+.pm-log__copyNotice .pm-log__iconButton {
+  width: 20px;
+  height: 20px;
+  color: inherit;
+}
+
+.pm-log__copyNotice .pm-log__iconButton:hover:not(:disabled) {
+  background: transparent;
+  color: inherit;
+}
+
+/* --------------------------------------------------------------------------
+   日志视口（固定行高虚拟滚动）
+   -------------------------------------------------------------------------- */
+
+.pm-log__viewport {
+  position: relative;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-log);
+  color: var(--log-stdout);
+  font-family: var(--font-mono);
+  font-size: var(--font-log-size);
+  line-height: var(--font-log-line);
+  font-variant-ligatures: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-default) transparent;
+}
+
+.pm-log__surface {
+  position: relative;
+  min-width: 100%;
+}
+
+.pm-log__row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--icon-gap);
+  padding: 0 var(--space-3);
+  border-left: 2px solid transparent;
+  white-space: pre;
+  transition: background var(--motion-fast) ease;
+}
+
+.pm-log__row:hover {
+  background: var(--log-row-hover);
+}
+
+.pm-log__row[data-current="true"] {
+  background: var(--log-row-current);
+}
+
+.pm-log__row[data-stream="stdout"] {
+  color: var(--log-stdout);
+}
+
+.pm-log__row[data-stream="stderr"] {
+  color: var(--log-stderr);
+}
+
+.pm-log__row[data-stream="protocol"] {
+  color: var(--log-protocol);
+}
+
+.pm-log__row[data-stream="warning"] {
+  color: var(--log-warning);
+}
+
+.pm-log__time {
+  flex: none;
+  min-width: 12ch;
+  color: var(--log-timestamp);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.pm-log__time--missing {
+  display: inline-block;
+  height: 1em;
+}
+
+.pm-log__glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.pm-log__glyph[data-stream="stdout"] {
+  color: var(--log-stdout);
+}
+
+.pm-log__glyph[data-stream="stderr"] {
+  color: var(--log-stderr);
+}
+
+.pm-log__glyph[data-stream="protocol"] {
+  color: var(--log-protocol);
+}
+
+.pm-log__glyph[data-stream="warning"] {
+  color: var(--log-warning);
+}
+
+.pm-log__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.pm-log__mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: var(--log-search-hit);
+  color: var(--log-stdout);
+}
+
+.pm-log__mark[data-current-hit="true"] {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -1px;
+}
+
+/* --------------------------------------------------------------------------
+   空态、筛选为空与清理态
+   -------------------------------------------------------------------------- */
+
+.pm-log__empty,
+.pm-log__cleared {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-4);
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-log);
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.pm-log__cleared {
+  border-style: solid;
+  border-color: var(--border-subtle);
+}
+
+.pm-log__emptyIcon {
+  color: var(--text-muted);
+}
+
+.pm-log__emptyTitle,
+.pm-log__clearedTitle {
+  color: var(--text-primary);
+  font-size: var(--font-body-size);
+  line-height: var(--font-body-line);
+  font-weight: 600;
+}
+
+.pm-log__emptyBody,
+.pm-log__clearedBody {
+  max-width: 48ch;
+  color: var(--text-muted);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-log__empty .pm-button {
+  margin-top: var(--space-2);
+}
+
+@media (max-width: 760px) {
+  .pm-log__actions {
+    margin-left: 0;
+  }
+
+  .pm-log__search {
+    max-width: none;
+  }
+}
