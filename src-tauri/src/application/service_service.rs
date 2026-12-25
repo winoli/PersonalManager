@@ -1386,6 +1386,16 @@ mod tests {
         observer: ServiceProcessObserver,
         pid: u32,
         state: Mutex<FakeProcessState>,
+        terminate_barrier: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+
+    fn block_process_termination(
+        process: &Arc<FakeProcessShared>,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *process.terminate_barrier.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
     }
 
     struct FakeProcess {
@@ -1417,6 +1427,11 @@ mod tests {
         }
 
         fn finish(&mut self) -> Result<ServiceProcessOutcome, String> {
+            let barrier = self.shared.terminate_barrier.lock().unwrap().take();
+            if let Some((entered, release)) = barrier {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             let mut state = self.shared.state.lock().unwrap();
             if !state.exited {
                 state.exited = true;
@@ -1439,6 +1454,11 @@ mod tests {
         }
 
         fn force_terminate(&mut self) -> Result<ServiceProcessOutcome, String> {
+            let barrier = self.shared.terminate_barrier.lock().unwrap().take();
+            if let Some((entered, release)) = barrier {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             let mut state = self.shared.state.lock().unwrap();
             if !state.exited {
                 state.exited = true;
@@ -1598,6 +1618,7 @@ mod tests {
                     forced: false,
                     cancel_reasons: Vec::new(),
                 }),
+                terminate_barrier: Mutex::new(None),
             });
             inner.processes.push(shared.clone());
             Ok(Box::new(FakeProcess { shared }))
@@ -1834,8 +1855,16 @@ mod tests {
         }
     }
 
-    fn wait_until<T>(label: String, mut condition: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + StdDuration::from_secs(10);
+    fn wait_until<T>(label: String, condition: impl FnMut() -> Option<T>) -> T {
+        wait_until_within(label, StdDuration::from_secs(10), condition)
+    }
+
+    fn wait_until_within<T>(
+        label: String,
+        timeout: StdDuration,
+        mut condition: impl FnMut() -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(value) = condition() {
                 return value;
@@ -3695,6 +3724,247 @@ mod tests {
             "no process may launch after shutdown"
         );
         assert!(notifications.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shutdown_during_finish_consumes_pending_exit_once_and_cleans_context() {
+        let harness = Harness::new_with_wait_budget(
+            "shutdown-finish-race",
+            base_policy(),
+            StdDuration::from_millis(150),
+        );
+        let Harness {
+            env,
+            _pkg,
+            registration_id,
+            clock: _clock,
+            factory,
+            notifications,
+            service,
+        } = harness;
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session0 = first.session_id.unwrap();
+        factory.emit_ready(&session0, "http://127.0.0.1:7601");
+        wait_until_within(
+            "ready before finish race".into(),
+            StdDuration::from_secs(3),
+            || {
+                let snapshot = service.snapshot(&registration_id).ok().flatten();
+                if snapshot.map(|snapshot| snapshot.state) == Some(ServiceState::Ready) {
+                    Some(())
+                } else {
+                    None
+                }
+            },
+        );
+        let run_dir = env.data_dir.join("runs").join(&session0);
+        assert!(run_dir.join("context.json").is_file());
+        // Leave a pending restart behind: the short caller budget abandons it
+        // while the old session is stopping.
+        let restart_error = service.restart(&registration_id).unwrap_err();
+        assert!(
+            restart_error.message.contains("timed out"),
+            "unexpected restart error: {restart_error:?}"
+        );
+        wait_until_within(
+            "old session stopping".into(),
+            StdDuration::from_secs(3),
+            || {
+                let snapshot = service.snapshot(&registration_id).ok().flatten();
+                if snapshot.map(|snapshot| snapshot.state) == Some(ServiceState::Stopping) {
+                    Some(())
+                } else {
+                    None
+                }
+            },
+        );
+
+        let process = factory.process(&session0);
+        let (finish_entered_rx, finish_release_tx) = block_process_termination(&process);
+        factory.exit(&session0, 0);
+        finish_entered_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("actor blocked in finish");
+        let drop_started = Instant::now();
+        drop(service);
+        assert!(
+            drop_started.elapsed() < StdDuration::from_secs(1),
+            "Drop must stay bounded while finish is blocked; took {:?}",
+            drop_started.elapsed()
+        );
+        finish_release_tx.send(()).unwrap();
+
+        wait_until_within(
+            "shutdown finish cleanup".into(),
+            StdDuration::from_secs(3),
+            || {
+                let rows = sessions(&env.db);
+                let last = rows.last()?;
+                let kinds = activity_kinds(&env.db);
+                let stopped_count = kinds
+                    .iter()
+                    .filter(|kind| *kind == "service_stopped")
+                    .count();
+                if text(last, "state") == "stopped"
+                    && last["exit_code"].as_i64() == Some(0)
+                    && stopped_count == 1
+                    && !run_dir.exists()
+                {
+                    Some(())
+                } else {
+                    None
+                }
+            },
+        );
+        let rows = sessions(&env.db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text(&rows[0], "state"), "stopped");
+        assert_eq!(rows[0]["exit_code"].as_i64(), Some(0));
+        assert!(!run_dir.exists(), "context must be scrubbed");
+        assert_eq!(chains(&env.db).len(), 1);
+        assert_eq!(factory.launch_count(), 1, "no new chain may start");
+        let kinds = activity_kinds(&env.db);
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == "service_stopped")
+                .count(),
+            1,
+            "pending exit must be projected exactly once: {kinds:?}"
+        );
+        for forbidden in [
+            "service_crashed",
+            "service_start_failed",
+            "service_restarting",
+            "service_restart_scheduled",
+        ] {
+            assert!(
+                !kinds.iter().any(|kind| kind == forbidden),
+                "shutdown must not project {forbidden}: {kinds:?}"
+            );
+        }
+        let stopped_activity = activities(&env.db)
+            .into_iter()
+            .find(|row| text(row, "kind") == "service_stopped")
+            .unwrap();
+        let payload: Value =
+            serde_json::from_str(stopped_activity["payload_json"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["exitCode"].as_i64(), Some(0));
+        assert!(notifications.lock().unwrap().is_empty());
+        assert_eq!(
+            factory.cancel_reasons(&session0),
+            vec![CancelReason::Restart]
+        );
+    }
+
+    #[test]
+    fn shutdown_during_force_terminate_consumes_pending_exit_and_cleans_context() {
+        let mut policy = base_policy();
+        policy.stop_grace_seconds = 300;
+        let harness = Harness::new_with_wait_budget(
+            "shutdown-force-race",
+            policy,
+            StdDuration::from_millis(150),
+        );
+        let Harness {
+            env,
+            _pkg,
+            registration_id,
+            clock,
+            factory,
+            notifications,
+            service,
+        } = harness;
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session0 = first.session_id.unwrap();
+        factory.emit_ready(&session0, "http://127.0.0.1:7701");
+        wait_until_within(
+            "ready before force race".into(),
+            StdDuration::from_secs(3),
+            || {
+                let snapshot = service.snapshot(&registration_id).ok().flatten();
+                if snapshot.map(|snapshot| snapshot.state) == Some(ServiceState::Ready) {
+                    Some(())
+                } else {
+                    None
+                }
+            },
+        );
+        let run_dir = env.data_dir.join("runs").join(&session0);
+        assert!(run_dir.join("context.json").is_file());
+
+        let process = factory.process(&session0);
+        let (force_entered_rx, force_release_tx) = block_process_termination(&process);
+        let stopping = service.stop(&registration_id).unwrap();
+        assert_eq!(stopping.state, ServiceState::Stopping);
+        clock.advance_secs(300);
+        force_entered_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("actor blocked in force_terminate");
+        let drop_started = Instant::now();
+        drop(service);
+        assert!(
+            drop_started.elapsed() < StdDuration::from_secs(1),
+            "Drop must stay bounded while force_terminate is blocked; took {:?}",
+            drop_started.elapsed()
+        );
+        force_release_tx.send(()).unwrap();
+
+        let expected_code = JOB_TERMINATED_EXIT_CODE as i64;
+        wait_until_within(
+            "shutdown force cleanup".into(),
+            StdDuration::from_secs(3),
+            || {
+                let rows = sessions(&env.db);
+                let last = rows.last()?;
+                let kinds = activity_kinds(&env.db);
+                let stopped_count = kinds
+                    .iter()
+                    .filter(|kind| *kind == "service_stopped")
+                    .count();
+                if text(last, "state") == "stopped"
+                    && last["exit_code"].as_i64() == Some(expected_code)
+                    && stopped_count == 1
+                    && !run_dir.exists()
+                {
+                    Some(())
+                } else {
+                    None
+                }
+            },
+        );
+        let rows = sessions(&env.db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text(&rows[0], "state"), "stopped");
+        assert_eq!(rows[0]["exit_code"].as_i64(), Some(expected_code));
+        assert!(!run_dir.exists(), "context must be scrubbed");
+        assert_eq!(chains(&env.db).len(), 1);
+        assert_eq!(factory.launch_count(), 1, "no new chain may start");
+        let kinds = activity_kinds(&env.db);
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == "service_stopped")
+                .count(),
+            1,
+            "forced exit must be projected exactly once: {kinds:?}"
+        );
+        assert!(!kinds.iter().any(|kind| kind == "service_crashed"));
+        assert!(!kinds.iter().any(|kind| kind == "service_start_failed"));
+        assert!(!kinds.iter().any(|kind| kind == "service_restarting"));
+        let stopped_activity = activities(&env.db)
+            .into_iter()
+            .find(|row| text(row, "kind") == "service_stopped")
+            .unwrap();
+        let payload: Value =
+            serde_json::from_str(stopped_activity["payload_json"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["exitCode"].as_i64(), Some(expected_code));
+        assert!(notifications.lock().unwrap().is_empty());
+        assert_eq!(factory.cancel_reasons(&session0), vec![CancelReason::User]);
     }
 
     #[test]

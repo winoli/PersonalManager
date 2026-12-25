@@ -952,6 +952,40 @@ impl Actor {
         }
     }
 
+    fn shutdown_stop_from_pending(&mut self, pending: PendingExit, now: DateTime<Utc>) {
+        let PendingExit { outcome, detail } = pending;
+        let state = self.machine.state();
+        self.process = None;
+        self.pid = None;
+        self.pending_exit = None;
+        self.ready_deadline = None;
+        self.stable_deadline = None;
+        self.stop_deadline = None;
+        self.stop_reason = None;
+        self.backoff_deadline = None;
+        self.next_restart_at = None;
+        self.ready = None;
+        if matches!(
+            state,
+            ServiceState::Starting
+                | ServiceState::RunningNotReady
+                | ServiceState::Ready
+                | ServiceState::Stopping
+        ) {
+            if state != ServiceState::Stopping {
+                let _ = self.machine.transition(ServiceState::Stopping);
+            }
+            let _ = self.machine.transition(ServiceState::Stopped);
+            self.emit_stopped(
+                Some(outcome.exit_code),
+                outcome.stop_mode,
+                detail.or_else(|| Some("service supervisor shut down".to_string())),
+                now,
+                false,
+            );
+        }
+    }
+
     fn perform_shutdown_cleanup(&mut self, now: DateTime<Utc>) {
         if self.shutdown {
             return;
@@ -960,6 +994,14 @@ impl Actor {
             let _ = pending
                 .response
                 .send(Err("service supervisor is shutting down".to_string()));
+        }
+        if let Some(pending) = self.pending_exit.take() {
+            // The process already exited (finish/force returned while shutdown
+            // raced): consume its outcome exactly once through the shutdown
+            // projection so Stopped/Activity and context cleanup still happen.
+            self.shutdown_stop_from_pending(pending, now);
+            self.shutdown = true;
+            return;
         }
         let state = self.machine.state();
         if let Some(mut process) = self.process.take() {
@@ -975,33 +1017,7 @@ impl Actor {
                     Some(error),
                 ),
             };
-            if matches!(
-                state,
-                ServiceState::Starting
-                    | ServiceState::RunningNotReady
-                    | ServiceState::Ready
-                    | ServiceState::Stopping
-            ) {
-                if state != ServiceState::Stopping {
-                    let _ = self.machine.transition(ServiceState::Stopping);
-                }
-                let _ = self.machine.transition(ServiceState::Stopped);
-                self.ready_deadline = None;
-                self.stable_deadline = None;
-                self.stop_deadline = None;
-                self.stop_reason = None;
-                self.backoff_deadline = None;
-                self.next_restart_at = None;
-                self.ready = None;
-                self.pid = None;
-                self.emit_stopped(
-                    Some(outcome.exit_code),
-                    outcome.stop_mode,
-                    detail.or_else(|| Some("service supervisor shut down".to_string())),
-                    now,
-                    false,
-                );
-            }
+            self.shutdown_stop_from_pending(PendingExit { outcome, detail }, now);
         } else if state == ServiceState::WaitingRestart {
             let _ = self.machine.transition(ServiceState::Stopped);
             self.backoff_deadline = None;
@@ -1683,16 +1699,28 @@ impl Actor {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+        if self.shutdown_requested() {
+            let now = self.clock.now();
+            self.perform_shutdown_cleanup(now);
+            return;
+        }
         if let Some(pending) = self.pending_exit.take() {
-            if self.shutdown {
-                return;
-            }
             let now = self.clock.now();
             self.finalize_process_exit(pending, now);
         }
     }
 
     fn finalize_process_exit(&mut self, pending: PendingExit, now: DateTime<Utc>) {
+        if self.shutdown_requested() {
+            if let Some(pending_restart) = self.pending_restart.take() {
+                let _ = pending_restart
+                    .response
+                    .send(Err("service supervisor is shutting down".to_string()));
+            }
+            self.shutdown_stop_from_pending(pending, now);
+            self.shutdown = true;
+            return;
+        }
         let PendingExit { outcome, detail } = pending;
         let state = self.machine.state();
         self.process = None;
