@@ -20,7 +20,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -44,6 +44,23 @@ pub fn response_wait_budget() -> StdDuration {
 }
 
 const FORCE_TERMINATE_DRAIN_TIMEOUT: StdDuration = StdDuration::from_secs(2);
+/// Upper bound for waiting on a result after the actor already claimed a
+/// manual restart. If exceeded, the typed accepted-pending result is returned.
+const CLAIMED_RESULT_WAIT_MAX: StdDuration = StdDuration::from_secs(5);
+/// Upper bound for Drop waiting for the actor to finish shutdown cleanup. The
+/// shutdown flag is still set immediately; a blocked actor cleans up late.
+const MAX_SHUTDOWN_JOIN_BUDGET: StdDuration = StdDuration::from_secs(2);
+
+/// Returned when a claimed restart did not produce its final result within the
+/// bounded follow-up wait. The restart is accepted but its outcome is unknown
+/// to the caller and must be confirmed via snapshots.
+pub const RESTART_ACCEPTED_PENDING_CODE: &str = "restart_accepted_pending_confirmation";
+
+pub fn restart_accepted_pending_message() -> String {
+    format!(
+        "{RESTART_ACCEPTED_PENDING_CODE}: service restart accepted; result pending confirmation"
+    )
+}
 
 /// Service trigger source persisted in `service_sessions.trigger_type` and
 /// mapped into the runtime context (doc/03 §7.1).
@@ -525,7 +542,10 @@ enum Message {
 pub struct ServiceSupervisor {
     sender: Sender<Message>,
     join: Mutex<Option<JoinHandle<()>>>,
+    done: Mutex<Option<Receiver<()>>>,
     wait_budget: StdDuration,
+    shutdown_budget: StdDuration,
+    shutdown_flag: Arc<AtomicBool>,
 }
 
 impl ServiceSupervisor {
@@ -548,7 +568,16 @@ impl ServiceSupervisor {
         wait_budget: StdDuration,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
-        let actor = Actor::new(host, factory, clock, sender.clone());
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let actor = Actor::new(
+            host,
+            factory,
+            clock,
+            sender.clone(),
+            shutdown_flag.clone(),
+            done_tx,
+        );
         let join = thread::Builder::new()
             .name("pm-service-supervisor".to_string())
             .spawn(move || actor.run(receiver))
@@ -556,7 +585,10 @@ impl ServiceSupervisor {
         Self {
             sender,
             join: Mutex::new(Some(join)),
+            done: Mutex::new(Some(done_rx)),
             wait_budget,
+            shutdown_budget: wait_budget.min(MAX_SHUTDOWN_JOIN_BUDGET),
+            shutdown_flag,
         }
     }
 
@@ -619,12 +651,16 @@ impl ServiceSupervisor {
                         }
                     }
                 } else {
-                    // The actor already claimed the restart commitment; the
-                    // caller must return the actual result, never a false
-                    // timeout while the new chain starts.
-                    response_rx
-                        .recv()
-                        .map_err(|_| "service supervisor stopped".to_string())?
+                    // The actor already claimed the restart commitment. Wait
+                    // only a bounded follow-up window for the actual result;
+                    // never block forever and never pretend the start failed.
+                    let claimed_budget = self.wait_budget.min(CLAIMED_RESULT_WAIT_MAX);
+                    match response_rx.recv_timeout(claimed_budget) {
+                        Ok(result) => result,
+                        Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+                            Err(restart_accepted_pending_message())
+                        }
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => Err("service supervisor stopped".to_string()),
@@ -638,16 +674,42 @@ impl ServiceSupervisor {
 
 impl Drop for ServiceSupervisor {
     fn drop(&mut self) {
+        // Signal shutdown out-of-band so a blocked actor observes it as soon as
+        // its current host/factory call returns; the queued Shutdown command
+        // only wakes an idle actor quickly.
+        self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = self
             .sender
             .send(Message::Command(Command::Shutdown { response: None }));
-        if let Some(join) = self
-            .join
+        let completed = match self
+            .done
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
         {
-            let _ = join.join();
+            Some(done) => !matches!(
+                done.recv_timeout(self.shutdown_budget),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            None => true,
+        };
+        if completed {
+            if let Some(join) = self
+                .join
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = join.join();
+            }
+        } else {
+            // Detach the still-running actor; it owns the cleanup path and will
+            // exit as soon as the blocking call returns.
+            let _ = self
+                .join
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
         }
     }
 }
@@ -657,6 +719,8 @@ struct Actor {
     factory: Arc<dyn ServiceProcessFactory>,
     clock: Arc<dyn ServiceClock>,
     tx: Sender<Message>,
+    shutdown_flag: Arc<AtomicBool>,
+    done: Option<Sender<()>>,
     policy: SupervisorPolicy,
     machine: ServiceStateMachine,
     recovery: RecoveryState,
@@ -683,6 +747,8 @@ impl Actor {
         factory: Arc<dyn ServiceProcessFactory>,
         clock: Arc<dyn ServiceClock>,
         tx: Sender<Message>,
+        shutdown_flag: Arc<AtomicBool>,
+        done: Sender<()>,
     ) -> Self {
         let policy = SupervisorPolicy::default();
         let recovery = RecoveryState::new_chain(
@@ -695,6 +761,8 @@ impl Actor {
             factory,
             clock,
             tx,
+            shutdown_flag,
+            done: Some(done),
             policy: policy.clone(),
             machine: ServiceStateMachine::new().with_auto_restart(policy.auto_restart_enabled),
             recovery,
@@ -731,6 +799,16 @@ impl Actor {
         }
     }
 
+    fn shutdown_requested(&self) -> bool {
+        self.shutdown || self.shutdown_flag.load(Ordering::SeqCst)
+    }
+
+    fn signal_done(&mut self) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
+        }
+    }
+
     fn reset_to_stopped(&mut self) {
         self.machine =
             ServiceStateMachine::new().with_auto_restart(self.policy.auto_restart_enabled);
@@ -756,8 +834,19 @@ impl Actor {
 
     fn run(mut self, receiver: Receiver<Message>) {
         loop {
+            if self.shutdown_requested() && !self.shutdown {
+                let now = self.clock.now();
+                self.perform_shutdown_cleanup(now);
+            }
+            if self.shutdown {
+                break;
+            }
             if self.pending_exit.is_some() {
                 self.drain_and_finalize(&receiver);
+                if self.shutdown_requested() && !self.shutdown {
+                    let now = self.clock.now();
+                    self.perform_shutdown_cleanup(now);
+                }
                 if self.shutdown {
                     break;
                 }
@@ -766,6 +855,10 @@ impl Actor {
             match receiver.try_recv() {
                 Ok(message) => {
                     self.handle_message(message);
+                    if self.shutdown_requested() && !self.shutdown {
+                        let now = self.clock.now();
+                        self.perform_shutdown_cleanup(now);
+                    }
                     if self.shutdown {
                         break;
                     }
@@ -785,12 +878,20 @@ impl Actor {
             if self.pending_exit.is_some() {
                 continue;
             }
+            if self.shutdown_requested() && !self.shutdown {
+                let now = self.clock.now();
+                self.perform_shutdown_cleanup(now);
+            }
             if self.shutdown {
                 break;
             }
             match receiver.recv_timeout(POLL_INTERVAL) {
                 Ok(message) => {
                     self.handle_message(message);
+                    if self.shutdown_requested() && !self.shutdown {
+                        let now = self.clock.now();
+                        self.perform_shutdown_cleanup(now);
+                    }
                     if self.shutdown {
                         break;
                     }
@@ -802,6 +903,7 @@ impl Actor {
                 }
             }
         }
+        self.signal_done();
     }
 
     fn handle_message(&mut self, message: Message) {
@@ -842,70 +944,77 @@ impl Actor {
                 let _ = response.send(Ok(self.snapshot()));
             }
             Command::Shutdown { response } => {
-                if let Some(pending) = self.pending_restart.take() {
-                    let _ = pending
-                        .response
-                        .send(Err("service supervisor is shutting down".to_string()));
-                }
-                let state = self.machine.state();
-                if let Some(mut process) = self.process.take() {
-                    let (outcome, detail) = match process.force_terminate() {
-                        Ok(outcome) => (outcome, None),
-                        Err(error) => (
-                            ServiceProcessOutcome {
-                                exit_code: -1,
-                                stop_mode: None,
-                                logging_degraded: false,
-                                log_truncated: false,
-                            },
-                            Some(error),
-                        ),
-                    };
-                    if matches!(
-                        state,
-                        ServiceState::Starting
-                            | ServiceState::RunningNotReady
-                            | ServiceState::Ready
-                            | ServiceState::Stopping
-                    ) {
-                        if state != ServiceState::Stopping {
-                            let _ = self.machine.transition(ServiceState::Stopping);
-                        }
-                        let _ = self.machine.transition(ServiceState::Stopped);
-                        self.ready_deadline = None;
-                        self.stable_deadline = None;
-                        self.stop_deadline = None;
-                        self.stop_reason = None;
-                        self.backoff_deadline = None;
-                        self.next_restart_at = None;
-                        self.ready = None;
-                        self.pid = None;
-                        self.emit_stopped(
-                            Some(outcome.exit_code),
-                            outcome.stop_mode,
-                            detail.or_else(|| Some("service supervisor shut down".to_string())),
-                            now,
-                            false,
-                        );
-                    }
-                } else if state == ServiceState::WaitingRestart {
-                    let _ = self.machine.transition(ServiceState::Stopped);
-                    self.backoff_deadline = None;
-                    self.next_restart_at = None;
-                    self.emit_stopped(
-                        self.last_exit_code,
-                        None,
-                        Some("service supervisor shut down".to_string()),
-                        now,
-                        true,
-                    );
-                }
-                self.shutdown = true;
+                self.perform_shutdown_cleanup(now);
                 if let Some(response) = response {
                     let _ = response.send(());
                 }
             }
         }
+    }
+
+    fn perform_shutdown_cleanup(&mut self, now: DateTime<Utc>) {
+        if self.shutdown {
+            return;
+        }
+        if let Some(pending) = self.pending_restart.take() {
+            let _ = pending
+                .response
+                .send(Err("service supervisor is shutting down".to_string()));
+        }
+        let state = self.machine.state();
+        if let Some(mut process) = self.process.take() {
+            let (outcome, detail) = match process.force_terminate() {
+                Ok(outcome) => (outcome, None),
+                Err(error) => (
+                    ServiceProcessOutcome {
+                        exit_code: -1,
+                        stop_mode: None,
+                        logging_degraded: false,
+                        log_truncated: false,
+                    },
+                    Some(error),
+                ),
+            };
+            if matches!(
+                state,
+                ServiceState::Starting
+                    | ServiceState::RunningNotReady
+                    | ServiceState::Ready
+                    | ServiceState::Stopping
+            ) {
+                if state != ServiceState::Stopping {
+                    let _ = self.machine.transition(ServiceState::Stopping);
+                }
+                let _ = self.machine.transition(ServiceState::Stopped);
+                self.ready_deadline = None;
+                self.stable_deadline = None;
+                self.stop_deadline = None;
+                self.stop_reason = None;
+                self.backoff_deadline = None;
+                self.next_restart_at = None;
+                self.ready = None;
+                self.pid = None;
+                self.emit_stopped(
+                    Some(outcome.exit_code),
+                    outcome.stop_mode,
+                    detail.or_else(|| Some("service supervisor shut down".to_string())),
+                    now,
+                    false,
+                );
+            }
+        } else if state == ServiceState::WaitingRestart {
+            let _ = self.machine.transition(ServiceState::Stopped);
+            self.backoff_deadline = None;
+            self.next_restart_at = None;
+            self.emit_stopped(
+                self.last_exit_code,
+                None,
+                Some("service supervisor shut down".to_string()),
+                now,
+                true,
+            );
+        }
+        self.shutdown = true;
     }
 
     fn handle_start(
@@ -935,6 +1044,28 @@ impl Actor {
         self.policy = policy;
     }
 
+    fn abort_shutdown_start(
+        &mut self,
+        exit_code: Option<i64>,
+        stop_mode: Option<StopMode>,
+        detail: Option<String>,
+        now: DateTime<Utc>,
+    ) {
+        if let (Some(session_id), Some(chain_id)) = (self.session_id.clone(), self.chain_id.clone())
+        {
+            self.host.on_event(ServiceSupervisorEvent::Stopped {
+                session_id,
+                recovery_chain_id: chain_id,
+                exit_code,
+                stop_mode,
+                detail: Some(detail.unwrap_or_else(|| "service supervisor shut down".to_string())),
+                at: now,
+                recovery_cancelled: false,
+            });
+        }
+        self.reset_to_stopped();
+    }
+
     /// Caller has already entered `Starting` and set `chain_id`. Generates a
     /// fresh session id, persists the starting record, builds the launch
     /// context, then spawns the process outside any transaction.
@@ -944,6 +1075,10 @@ impl Actor {
         create_chain: bool,
         now: DateTime<Utc>,
     ) -> Result<(), String> {
+        if self.shutdown_requested() {
+            self.reset_to_stopped();
+            return Err("service supervisor shut down".to_string());
+        }
         let session_id = Uuid::new_v4().to_string();
         let chain_id = self
             .chain_id
@@ -969,6 +1104,10 @@ impl Actor {
             started_at: now,
         };
         if let Err(error) = self.host.persist_session_start(&request) {
+            if self.shutdown_requested() {
+                self.reset_to_stopped();
+                return Err("service supervisor shut down".to_string());
+            }
             tracing::error!(%error, session_id = %session_id, "failed to persist service session start");
             if create_chain {
                 self.reset_to_stopped();
@@ -981,9 +1120,17 @@ impl Actor {
             );
             return Ok(());
         }
+        if self.shutdown_requested() {
+            self.abort_shutdown_start(None, None, None, now);
+            return Err("service supervisor shut down".to_string());
+        }
         let spec = match self.host.build_launch(&request) {
             Ok(spec) => spec,
             Err(error) => {
+                if self.shutdown_requested() {
+                    self.abort_shutdown_start(None, None, None, now);
+                    return Err("service supervisor shut down".to_string());
+                }
                 self.classify_failure(
                     Some(format!("failed to prepare service launch: {error}")),
                     None,
@@ -992,6 +1139,10 @@ impl Actor {
                 return Ok(());
             }
         };
+        if self.shutdown_requested() {
+            self.abort_shutdown_start(None, None, None, now);
+            return Err("service supervisor shut down".to_string());
+        }
         let sender = self.tx.clone();
         let observer_session = session_id.clone();
         let observer: ServiceProcessObserver = Arc::new(move |event| {
@@ -1001,7 +1152,15 @@ impl Actor {
             });
         });
         match self.factory.launch(spec, observer) {
-            Ok(handle) => {
+            Ok(mut handle) => {
+                if self.shutdown_requested() {
+                    let (exit_code, stop_mode, detail) = match handle.force_terminate() {
+                        Ok(outcome) => (Some(outcome.exit_code), outcome.stop_mode, None),
+                        Err(error) => (None, None, Some(error)),
+                    };
+                    self.abort_shutdown_start(exit_code, stop_mode, detail, now);
+                    return Err("service supervisor shut down".to_string());
+                }
                 let pid = handle.pid();
                 let started_at = self.clock.now();
                 self.process = Some(handle);
@@ -1014,9 +1173,16 @@ impl Actor {
                 );
                 self.host
                     .on_event(ServiceSupervisorEvent::ProcessStarted { session_id, pid });
+                if self.shutdown_requested() {
+                    return Err("service supervisor shut down".to_string());
+                }
                 Ok(())
             }
             Err(error) => {
+                if self.shutdown_requested() {
+                    self.abort_shutdown_start(None, None, None, now);
+                    return Err("service supervisor shut down".to_string());
+                }
                 self.classify_failure(
                     Some(format!("failed to start service process: {error}")),
                     None,
@@ -1146,6 +1312,16 @@ impl Actor {
         }
     }
 
+    fn claim_restart_gate(&self, gate: &RestartGate) -> Result<(), String> {
+        if self.shutdown_requested() {
+            return Err("service supervisor is shutting down".to_string());
+        }
+        if !gate.try_claim() {
+            return Err("manual restart abandoned".to_string());
+        }
+        Ok(())
+    }
+
     fn handle_restart(
         &mut self,
         policy: SupervisorPolicy,
@@ -1153,6 +1329,10 @@ impl Actor {
         gate: Arc<RestartGate>,
         now: DateTime<Utc>,
     ) {
+        if self.shutdown_requested() {
+            let _ = response.send(Err("service supervisor is shutting down".to_string()));
+            return;
+        }
         if gate.is_abandoned() {
             let _ = response.send(Err("manual restart abandoned".to_string()));
             return;
@@ -1196,8 +1376,8 @@ impl Actor {
                 self.backoff_deadline = None;
                 self.next_restart_at = None;
                 self.emit_stopped(self.last_exit_code, None, None, now, true);
-                if !gate.try_claim() {
-                    let _ = response.send(Err("manual restart abandoned".to_string()));
+                if let Err(error) = self.claim_restart_gate(&gate) {
+                    let _ = response.send(Err(error));
                     return;
                 }
                 let result = self
@@ -1209,8 +1389,8 @@ impl Actor {
             | ServiceState::StartFailed
             | ServiceState::Crashed
             | ServiceState::RestartFailed => {
-                if !gate.try_claim() {
-                    let _ = response.send(Err("manual restart abandoned".to_string()));
+                if let Err(error) = self.claim_restart_gate(&gate) {
+                    let _ = response.send(Err(error));
                     return;
                 }
                 let result = self
@@ -1534,7 +1714,11 @@ impl Actor {
                 false,
             );
             if let Some(pending_restart) = self.pending_restart.take() {
-                if !pending_restart.gate.try_claim() {
+                if self.shutdown_requested() {
+                    let _ = pending_restart
+                        .response
+                        .send(Err("service supervisor is shutting down".to_string()));
+                } else if !pending_restart.gate.try_claim() {
                     let _ = pending_restart.response.send(Err(
                         "manual restart abandoned after caller timeout".to_string(),
                     ));
@@ -1548,6 +1732,12 @@ impl Actor {
         } else {
             self.classify_failure(detail, Some(outcome.exit_code), now);
         }
+    }
+}
+
+impl Drop for Actor {
+    fn drop(&mut self) {
+        self.signal_done();
     }
 }
 
