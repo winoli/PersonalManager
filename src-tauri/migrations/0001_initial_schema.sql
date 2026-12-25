@@ -543,6 +543,20 @@ CREATE INDEX IF NOT EXISTS ix_activities_entity
     ON activities (entity_type, entity_id);
 
 -- ---------------------------------------------------------------------------
+-- Per-notification read state (doc/02 §15, doc/04 §7.3): the notification
+-- centre marks arbitrary notification activities read individually. Rows only
+-- exist for notification activities (`notify` / `notification`), cascade with
+-- activity history cleanup, and combine with the monotonic read-through cursor
+-- in `settings` (mark-all / mark-through). A notification is read when its id
+-- is at or below the cursor OR it has a row here.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS notification_reads (
+    activity_id INTEGER PRIMARY KEY
+        REFERENCES activities (id) ON DELETE CASCADE,
+    read_at     TEXT NOT NULL
+);
+
+-- ---------------------------------------------------------------------------
 -- Application settings (doc/01 §6.10, doc/02 §13.1): key → JSON value;
 -- export treats this table separately from registrations (doc/01 §6.9).
 --

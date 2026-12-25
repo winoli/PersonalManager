@@ -416,6 +416,53 @@ export interface NotificationReadState {
   latestNotificationId: number | null
 }
 
+export interface NotificationQuery {
+  /** Cursor: only notifications with `id < beforeId` are returned. */
+  beforeId?: number | null
+  limit?: number | null
+}
+
+export interface NotificationItem {
+  id: number
+  title: string
+  body: string | null
+  level: ActivitySeverity
+  createdAt: string
+  read: boolean
+  targetPath: string | null
+}
+
+export interface NotificationPage {
+  revision: number
+  items: NotificationItem[]
+  nextCursor: number | null
+  unreadCount: number
+  latestNotificationId: number | null
+}
+
+export type ShellSearchCategory =
+  | 'registration'
+  | 'pluginPage'
+  | 'modelAlias'
+  | 'caller'
+  | 'activity'
+
+export interface ShellSearchResult {
+  id: string
+  category: ShellSearchCategory
+  title: string
+  subtitle?: string
+  path: string
+  icon?: string
+  kind?: RegistrationKind
+}
+
+export interface ShellSearchResponse {
+  query: string
+  results: ShellSearchResult[]
+  truncated: boolean
+}
+
 export interface TaskPolicyDto {
   timeoutSeconds: number | null
   maxRetries: number
@@ -738,8 +785,11 @@ export const IPC_COMMANDS = {
   getServiceDetail: 'get_service_detail',
   getExecutionDetail: 'get_execution_detail',
   getAppearanceSettings: 'get_appearance_settings',
+  searchShell: 'search_shell',
+  getNotificationPage: 'get_notifications',
   updateAppearanceSettings: 'update_appearance_settings',
   markNotificationsRead: 'mark_notifications_read',
+  markNotificationIdsRead: 'mark_notification_ids_read',
   precheckRegistration: 'precheck_registration',
   registerPackage: 'register_package',
   runTask: 'run_task',
@@ -783,6 +833,20 @@ export function getAppearanceSettings(): Promise<AppearanceSettings> {
   return call<AppearanceSettings>(IPC_COMMANDS.getAppearanceSettings)
 }
 
+export function searchShell(
+  query: string,
+  limit?: number | null,
+): Promise<ShellSearchResponse> {
+  return call<ShellSearchResponse>(IPC_COMMANDS.searchShell, {
+    query,
+    limit: limit ?? null,
+  })
+}
+
+export function getNotificationPage(query: NotificationQuery = {}): Promise<NotificationPage> {
+  return call<NotificationPage>(IPC_COMMANDS.getNotificationPage, { query })
+}
+
 // -- Appearance / notifications / registration ---------------------------
 
 export function updateAppearanceSettings(
@@ -796,6 +860,12 @@ export function markNotificationsRead(
 ): Promise<NotificationReadState> {
   return call<NotificationReadState>(IPC_COMMANDS.markNotificationsRead, {
     throughActivityId: throughActivityId ?? null,
+  })
+}
+
+export function markNotificationIdsRead(ids: readonly number[]): Promise<NotificationReadState> {
+  return call<NotificationReadState>(IPC_COMMANDS.markNotificationIdsRead, {
+    ids: [...ids],
   })
 }
 

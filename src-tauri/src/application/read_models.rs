@@ -15,17 +15,23 @@ use crate::application::task_service::{ProgressInfo, StageInfo};
 use crate::domain::schedule::ScheduleSpec;
 use crate::domain::service_state::ServiceState;
 use crate::domain::types::{AttemptState, ExecutionState, FailureReason, OverlapPolicy};
-use crate::infrastructure::db::{Database, DbError, ReadRow};
+use crate::infrastructure::db::{now_rfc3339, Database, DbError, ReadRow};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
 pub const DEFAULT_ACTIVITY_PAGE_LIMIT: u32 = 50;
 pub const MAX_ACTIVITY_PAGE_LIMIT: u32 = 200;
+pub const DEFAULT_NOTIFICATION_PAGE_LIMIT: u32 = 50;
+pub const MAX_NOTIFICATION_PAGE_LIMIT: u32 = 200;
+pub const DEFAULT_SEARCH_LIMIT: u32 = 20;
+pub const MAX_SEARCH_LIMIT: u32 = 50;
+pub const MAX_SEARCH_QUERY_CHARS: usize = 200;
 
 /// Internal `settings` key holding the high-water mark (activity id) up to
 /// which desktop notifications have been marked read. This is an internal
@@ -268,7 +274,7 @@ pub struct ExecutionCard {
     pub progress: Option<ProgressInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSchedule {
     pub schedule_id: Option<String>,
@@ -276,18 +282,6 @@ pub struct TaskSchedule {
     pub enabled: bool,
     pub last_occurrence_utc: Option<String>,
     pub next_occurrence_utc: Option<String>,
-}
-
-impl Default for TaskSchedule {
-    fn default() -> Self {
-        Self {
-            schedule_id: None,
-            spec: None,
-            enabled: false,
-            last_occurrence_utc: None,
-            next_occurrence_utc: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,8 +376,8 @@ pub struct ActivityItem {
     pub payload: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ActivityQuery {
     pub category: Option<ActivityCategory>,
     pub severity: Option<ActivitySeverity>,
@@ -396,20 +390,6 @@ pub struct ActivityQuery {
     pub limit: Option<u32>,
     #[serde(default)]
     pub include_removed: bool,
-}
-
-impl Default for ActivityQuery {
-    fn default() -> Self {
-        Self {
-            category: None,
-            severity: None,
-            from: None,
-            to: None,
-            before_id: None,
-            limit: None,
-            include_removed: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -429,6 +409,67 @@ pub struct NotificationReadState {
     pub read_through_id: i64,
     pub unread_notification_count: u32,
     pub latest_notification_id: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Notification centre / global search
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationQuery {
+    /// Cursor: only notification activities with `id < beforeId` are returned.
+    pub before_id: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationItem {
+    pub id: i64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub level: ActivitySeverity,
+    pub created_at: String,
+    pub read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPage {
+    pub revision: i64,
+    pub items: Vec<NotificationItem>,
+    pub next_cursor: Option<i64>,
+    pub unread_count: u32,
+    pub latest_notification_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellSearchResult {
+    pub id: String,
+    /// `registration`, `pluginPage` or `activity` (model aliases and external
+    /// callers are not persisted by the backend yet and are never fabricated).
+    pub category: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellSearchResponse {
+    pub query: String,
+    pub results: Vec<ShellSearchResult>,
+    pub truncated: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -803,9 +844,9 @@ impl ReadModels {
             &[],
         )? {
             if let Some(reg) = opt_text(&row, "registration_id") {
-                if !latest_terminal.contains_key(&reg) {
+                if let Entry::Vacant(entry) = latest_terminal.entry(reg) {
                     if let Ok(state) = parse_stored::<ExecutionState>(&text_or(&row, "state")) {
-                        latest_terminal.insert(reg, state);
+                        entry.insert(state);
                     }
                 }
             }
@@ -1120,6 +1161,270 @@ impl ReadModels {
             next_cursor,
             unread_notifications: u32_from(unread),
             latest_notification_id: latest,
+        })
+    }
+
+    // -- Notifications / search --------------------------------------------
+
+    pub fn notification_page(
+        &self,
+        query: &NotificationQuery,
+    ) -> Result<NotificationPage, ReadModelError> {
+        if let Some(before) = query.before_id {
+            if before < 0 {
+                return Err(ReadModelError::validation(
+                    "beforeId must be a non-negative activity id",
+                ));
+            }
+        }
+        let limit = query
+            .limit
+            .unwrap_or(DEFAULT_NOTIFICATION_PAGE_LIMIT)
+            .clamp(1, MAX_NOTIFICATION_PAGE_LIMIT) as usize;
+        let cursor = query.before_id;
+        let fetch = (limit + 1) as i64;
+        let rows = self.db.read_json(
+            "SELECT id, entity_type, entity_id, kind, message, payload_json, created_at
+             FROM activities
+             WHERE entity_type IN ('notify', 'notification')
+               AND (?1 IS NULL OR id < ?1)
+             ORDER BY id DESC
+             LIMIT ?2",
+            &[&cursor, &fetch],
+        )?;
+        let truncated = rows.len() > limit;
+        let read_cursor = self.notification_read_cursor()?;
+        let mut read_ids: HashSet<i64> = HashSet::new();
+        for row in self.db.read_json("SELECT activity_id FROM notification_reads", &[])? {
+            if let Some(id) = opt_int(&row, "activity_id") {
+                read_ids.insert(id);
+            }
+        }
+        let mut resolver = ActivityResolver::new(&self.db)?;
+        let mut items = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.iter().take(limit) {
+            let id = opt_int(row, "id").unwrap_or(0);
+            let item = resolver.map_row(row)?;
+            let payload = item.payload.as_ref();
+            let title = payload
+                .and_then(|p| p.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if item.message.trim().is_empty() {
+                        item.kind.clone()
+                    } else {
+                        item.message.clone()
+                    }
+                });
+            let body = payload
+                .and_then(|p| p.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            items.push(NotificationItem {
+                id,
+                title,
+                body,
+                level: item.severity,
+                created_at: item.created_at,
+                read: id <= read_cursor || read_ids.contains(&id),
+                target_path: item.navigate_to,
+            });
+        }
+        let next_cursor = if truncated {
+            items.last().map(|item| item.id)
+        } else {
+            None
+        };
+        let (unread, latest) = self.notification_stats()?;
+        let revision = self.db.current_revision()?;
+        Ok(NotificationPage {
+            revision,
+            items,
+            next_cursor,
+            unread_count: u32_from(unread),
+            latest_notification_id: latest,
+        })
+    }
+
+    pub fn search_shell(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<ShellSearchResponse, ReadModelError> {
+        let trimmed = query.trim();
+        if trimmed.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            return Err(ReadModelError::validation(format!(
+                "search query must be at most {MAX_SEARCH_QUERY_CHARS} characters"
+            )));
+        }
+        if trimmed.is_empty() {
+            return Ok(ShellSearchResponse {
+                query: String::new(),
+                results: Vec::new(),
+                truncated: false,
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT) as usize;
+        let cap = (limit + 1) as i64;
+        let pattern = like_pattern(trimmed);
+        let mut results: Vec<ShellSearchResult> = Vec::new();
+
+        let registration_rows = self.db.read_json(
+            "SELECT id, kind, manifest_id, name
+             FROM registered_scripts
+             WHERE removed_at IS NULL
+               AND (name LIKE ?1 ESCAPE '\\'
+                    OR manifest_id LIKE ?1 ESCAPE '\\'
+                    OR id LIKE ?1 ESCAPE '\\')
+             ORDER BY name COLLATE NOCASE, id
+             LIMIT ?2",
+            &[&pattern, &cap],
+        )?;
+        for row in &registration_rows {
+            let id = text_or(row, "id");
+            let kind = text_or(row, "kind");
+            let path = match kind.as_str() {
+                "task" => format!("/tasks/{id}"),
+                "service" => format!("/services/{id}"),
+                "plugin" => format!("/plugins/{id}"),
+                _ => continue,
+            };
+            let manifest_id = opt_text(row, "manifest_id");
+            let title = opt_text(row, "name")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| manifest_id.clone().unwrap_or_else(|| id.clone()));
+            results.push(ShellSearchResult {
+                id,
+                category: "registration".to_string(),
+                title,
+                subtitle: manifest_id,
+                path,
+                icon: None,
+                kind: Some(kind),
+            });
+        }
+
+        // Plugin sidebar pages come from the stored plugin manifest's real
+        // `contributions.sidebarPages` declarations (live registrations only).
+        let plugin_rows = self.db.read_json(
+            "SELECT id, manifest_id, name, manifest_json
+             FROM registered_scripts
+             WHERE removed_at IS NULL AND kind = 'plugin' AND manifest_json IS NOT NULL
+             ORDER BY name COLLATE NOCASE, id",
+            &[],
+        )?;
+        let needle = trimmed.to_lowercase();
+        let mut plugin_pages: Vec<ShellSearchResult> = Vec::new();
+        'plugins: for row in &plugin_rows {
+            let registration_id = text_or(row, "id");
+            let registration_name = opt_text(row, "name").unwrap_or_default();
+            let manifest_id = opt_text(row, "manifest_id").unwrap_or_default();
+            let Some(manifest) = opt_text(row, "manifest_json")
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            else {
+                continue;
+            };
+            let Some(pages) = manifest
+                .pointer("/contributions/sidebarPages")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for page in pages {
+                let Some(view_id) = page
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                let title = page
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .or_else(|| page.get("label").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(view_id);
+                let matches = [
+                    title.to_lowercase(),
+                    view_id.to_lowercase(),
+                    registration_name.to_lowercase(),
+                    manifest_id.to_lowercase(),
+                ]
+                .iter()
+                .any(|candidate| candidate.contains(&needle));
+                if !matches {
+                    continue;
+                }
+                let icon = page
+                    .get("icon")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                plugin_pages.push(ShellSearchResult {
+                    id: format!("{registration_id}:{view_id}"),
+                    category: "pluginPage".to_string(),
+                    title: title.to_string(),
+                    subtitle: Some(registration_name.clone()),
+                    path: format!("/plugins/{registration_id}/{view_id}"),
+                    icon,
+                    kind: Some("plugin".to_string()),
+                });
+                if plugin_pages.len() > limit {
+                    break 'plugins;
+                }
+            }
+        }
+        results.extend(plugin_pages);
+
+        let activity_rows = self.db.read_json(
+            "SELECT id, entity_type, entity_id, kind, message, payload_json, created_at
+             FROM activities
+             WHERE message LIKE ?1 ESCAPE '\\'
+                OR kind LIKE ?1 ESCAPE '\\'
+                OR entity_id LIKE ?1 ESCAPE '\\'
+             ORDER BY id DESC
+             LIMIT ?2",
+            &[&pattern, &cap],
+        )?;
+        let mut resolver = ActivityResolver::new(&self.db)?;
+        for row in &activity_rows {
+            let item = resolver.map_row(row)?;
+            let title = if item.message.trim().is_empty() {
+                item.kind.clone()
+            } else {
+                item.message.clone()
+            };
+            results.push(ShellSearchResult {
+                id: format!("activity:{}", item.id),
+                category: "activity".to_string(),
+                title,
+                subtitle: if item.kind.trim().is_empty() {
+                    None
+                } else {
+                    Some(item.kind.clone())
+                },
+                path: item
+                    .navigate_to
+                    .unwrap_or_else(|| "/activity".to_string()),
+                icon: None,
+                kind: None,
+            });
+        }
+
+        let truncated = results.len() > limit;
+        results.truncate(limit);
+        Ok(ShellSearchResponse {
+            query: trimmed.to_string(),
+            results,
+            truncated,
         })
     }
 
@@ -1816,11 +2121,99 @@ impl ReadModels {
                 Ok(())
             })?;
         }
+        self.notification_read_state()
+    }
+
+    /// Marks individual notification activities read. Only rows whose activity
+    /// is a notification (`notify` / `notification`) may be marked; any invalid
+    /// id rejects the whole batch without writing. Already-read ids are a
+    /// no-op that does not bump the revision.
+    pub fn mark_notification_ids_read(
+        &self,
+        ids: &[i64],
+    ) -> Result<NotificationReadState, ReadModelError> {
+        let mut requested: Vec<i64> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if id <= 0 {
+                return Err(ReadModelError::validation(
+                    "notification ids must be positive activity ids",
+                ));
+            }
+            requested.push(id);
+        }
+        requested.sort_unstable();
+        requested.dedup();
+        if requested.is_empty() {
+            return self.notification_read_state();
+        }
+
+        let placeholders = vec!["?"; requested.len()].join(",");
+        let params: Vec<&dyn rusqlite::ToSql> = requested
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
+        let lookup_sql =
+            format!("SELECT id, entity_type FROM activities WHERE id IN ({placeholders})");
+        let rows = self.db.read_json(&lookup_sql, &params)?;
+        let mut found: HashMap<i64, String> = HashMap::new();
+        for row in &rows {
+            if let Some(id) = opt_int(row, "id") {
+                found.insert(id, text_or(row, "entity_type"));
+            }
+        }
+        for &id in &requested {
+            match found.get(&id) {
+                None => {
+                    return Err(ReadModelError::not_found(format!(
+                        "notification activity {id} was not found"
+                    )))
+                }
+                Some(entity_type)
+                    if entity_type == "notify" || entity_type == "notification" => {}
+                Some(_) => {
+                    return Err(ReadModelError::validation(format!(
+                        "activity {id} is not a notification"
+                    )))
+                }
+            }
+        }
+
+        let cursor = self.notification_read_cursor()?;
+        let read_ids_sql =
+            format!("SELECT activity_id FROM notification_reads WHERE activity_id IN ({placeholders})");
+        let already_read: HashSet<i64> = self
+            .db
+            .read_json(&read_ids_sql, &params)?
+            .iter()
+            .filter_map(|row| opt_int(row, "activity_id"))
+            .collect();
+        let to_insert: Vec<i64> = requested
+            .into_iter()
+            .filter(|id| *id > cursor && !already_read.contains(id))
+            .collect();
+        if !to_insert.is_empty() {
+            let read_at = now_rfc3339();
+            self.db.with_write_txn(|tx| {
+                for id in &to_insert {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO notification_reads (activity_id, read_at)
+                         VALUES (?1, ?2)",
+                        params![id, &read_at],
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        self.notification_read_state()
+    }
+
+    fn notification_read_state(&self) -> Result<NotificationReadState, ReadModelError> {
+        let cursor = self.notification_read_cursor()?;
         let revision = self.db.current_revision()?;
         let (unread, latest) = self.notification_stats()?;
         Ok(NotificationReadState {
             revision,
-            read_through_id: next,
+            read_through_id: cursor,
             unread_notification_count: u32_from(unread),
             latest_notification_id: latest,
         })
@@ -1854,8 +2247,12 @@ impl ReadModels {
     fn notification_stats(&self) -> Result<(i64, Option<i64>), ReadModelError> {
         let cursor = self.notification_read_cursor()?;
         let unread_rows = self.db.read_json(
-            "SELECT COUNT(*) AS n FROM activities
-             WHERE entity_type IN ('notify', 'notification') AND id > ?1",
+            "SELECT COUNT(*) AS n FROM activities a
+             WHERE a.entity_type IN ('notify', 'notification')
+               AND a.id > ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM notification_reads r WHERE r.activity_id = a.id
+               )",
             &[&cursor],
         )?;
         let unread = unread_rows
@@ -2158,7 +2555,7 @@ impl<'a> ActivityResolver<'a> {
             .and_then(|p| p.get("entityId"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        match entity_type {
+        let (registration_id, route) = match entity_type {
             "task" => {
                 // `NotificationActivation::task` stores the registration id.
                 let route = self.route(entity_id);
@@ -2184,7 +2581,17 @@ impl<'a> ActivityResolver<'a> {
             "gateway" => (None, Some("/gateway".to_string())),
             "activity" | "system" => (None, Some("/activity".to_string())),
             _ => (None, None),
-        }
+        };
+        // Payloads written by the notification dispatcher record the host
+        // activation route; use it when entity resolution found no route.
+        let route = route.or_else(|| {
+            payload
+                .and_then(|p| p.get("route"))
+                .and_then(Value::as_str)
+                .filter(|route| route.starts_with('/'))
+                .map(str::to_string)
+        });
+        (registration_id, route)
     }
 
     fn map_row(&mut self, row: &ReadRow) -> Result<ActivityItem, ReadModelError> {
@@ -2284,6 +2691,21 @@ fn activity_category(entity_type: &str) -> ActivityCategory {
     }
 }
 
+/// Escapes `%`, `_` and `\` so user search terms are matched literally inside
+/// a `LIKE ? ESCAPE '\'` pattern.
+fn like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
 fn activity_severity(
     entity_type: &str,
     kind: &str,
@@ -2352,6 +2774,66 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    fn insert_script(
+        db: &Database,
+        id: &str,
+        kind: &str,
+        manifest_id: &str,
+        name: &str,
+        manifest_json: Option<Value>,
+        removed: bool,
+    ) {
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO registered_scripts
+                    (id, path, manifest_id, name, version, kind, manifest_json,
+                     trusted, available, removed_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '1.0.0', ?5, ?6, 1, 1, ?7,
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                params![
+                    id,
+                    format!("C:\\Scripts\\{id}"),
+                    manifest_id,
+                    name,
+                    kind,
+                    manifest_json.map(|value| value.to_string()),
+                    if removed {
+                        Some("2026-01-02T00:00:00.000Z")
+                    } else {
+                        None
+                    },
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn insert_activity_message(
+        db: &Database,
+        entity_type: &str,
+        entity_id: &str,
+        kind: &str,
+        message: &str,
+        payload: Option<Value>,
+    ) -> i64 {
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO activities (entity_type, entity_id, kind, message, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '2026-01-01T00:00:00.000Z')",
+                params![
+                    entity_type,
+                    entity_id,
+                    kind,
+                    message,
+                    payload.map(|p| p.to_string())
+                ],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap()
     }
 
     #[test]
@@ -2541,6 +3023,295 @@ mod tests {
         assert_eq!(older.items.len(), 2);
         assert!(older.items.iter().all(|item| item.id < newest));
         assert_eq!(older.next_cursor, Some(older.items[1].id));
+    }
+
+    #[test]
+    fn search_matches_registrations_plugin_pages_and_activities_without_removed_rows() {
+        let models = models();
+        let db = models.database();
+        insert_script(&db, "reg-task", "task", "demo.backup", "Daily Backup", None, false);
+        insert_script(&db, "reg-service", "service", "demo.media", "Media Server", None, false);
+        insert_script(
+            &db,
+            "reg-plugin",
+            "plugin",
+            "demo.studio",
+            "Studio Plugin",
+            Some(json!({
+                "contributions": {
+                    "sidebarPages": [{
+                        "id": "canvas",
+                        "title": "Studio Canvas",
+                        "icon": "sparkles"
+                    }]
+                }
+            })),
+            false,
+        );
+        insert_script(
+            &db,
+            "reg-removed",
+            "task",
+            "demo.removed",
+            "Removed Backup",
+            None,
+            true,
+        );
+        insert_activity_message(
+            &db,
+            "notify",
+            "reg-task",
+            "notification",
+            "Backup failed",
+            Some(json!({
+                "level": "error",
+                "entityType": "task",
+                "entityId": "reg-task"
+            })),
+        );
+        insert_activity_message(
+            &db,
+            "gateway",
+            "gateway",
+            "gateway_error",
+            "Gateway stopped",
+            None,
+        );
+
+        let backup = models.search_shell(" backup ", None).unwrap();
+        assert_eq!(backup.query, "backup");
+        assert!(!backup.truncated);
+        let entries: Vec<(&str, &str, &str)> = backup
+            .results
+            .iter()
+            .map(|item| (item.category.as_str(), item.id.as_str(), item.path.as_str()))
+            .collect();
+        assert!(entries.contains(&("registration", "reg-task", "/tasks/reg-task")));
+        let activity = backup
+            .results
+            .iter()
+            .find(|item| item.category == "activity")
+            .unwrap();
+        assert_eq!(activity.title, "Backup failed");
+        assert_eq!(activity.path, "/tasks/reg-task");
+        assert!(!backup
+            .results
+            .iter()
+            .any(|item| item.id == "reg-removed" || item.title.contains("Removed")));
+
+        let canvas = models.search_shell("canvas", None).unwrap();
+        assert_eq!(canvas.results.len(), 1);
+        let page = &canvas.results[0];
+        assert_eq!(page.category, "pluginPage");
+        assert_eq!(page.title, "Studio Canvas");
+        assert_eq!(page.path, "/plugins/reg-plugin/canvas");
+        assert_eq!(page.icon.as_deref(), Some("sparkles"));
+        assert_eq!(page.kind.as_deref(), Some("plugin"));
+
+        let studio = models.search_shell("studio plugin", None).unwrap();
+        assert!(studio
+            .results
+            .iter()
+            .any(|item| item.category == "registration" && item.id == "reg-plugin"));
+        assert!(studio
+            .results
+            .iter()
+            .any(|item| item.category == "pluginPage"
+                && item.path == "/plugins/reg-plugin/canvas"));
+
+        let limited = models.search_shell("studio", Some(1)).unwrap();
+        assert_eq!(limited.results.len(), 1);
+        assert!(limited.truncated);
+
+        let empty = models.search_shell("   ", None).unwrap();
+        assert!(empty.results.is_empty());
+        assert!(!empty.truncated);
+
+        // LIKE wildcards are matched literally, not as wildcards.
+        let wildcard = models.search_shell("%", None).unwrap();
+        assert!(wildcard.results.is_empty());
+    }
+
+    #[test]
+    fn notification_page_paginates_and_persists_per_id_read_state() {
+        let empty_models = models();
+        let empty = empty_models
+            .notification_page(&NotificationQuery::default())
+            .unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.next_cursor, None);
+        assert_eq!(empty.unread_count, 0);
+        assert_eq!(empty.latest_notification_id, None);
+
+        let models = models();
+        let db = models.database();
+        insert_script(&db, "reg-task", "task", "demo.backup", "Daily Backup", None, false);
+        let first = insert_activity_message(
+            &db,
+            "notify",
+            "reg-1",
+            "notification",
+            "First",
+            Some(json!({
+                "level": "warning",
+                "entityType": "task",
+                "entityId": "reg-task"
+            })),
+        );
+        let other = insert_activity_message(
+            &db,
+            "request",
+            "req-1",
+            "request_started",
+            "Request started",
+            None,
+        );
+        let second = insert_activity_message(
+            &db,
+            "notify",
+            "reg-1",
+            "notification",
+            "Second",
+            Some(json!({
+                "level": "error",
+                "title": "Backup failed",
+                "message": "exit code 1",
+                "entityType": "task",
+                "entityId": "reg-task"
+            })),
+        );
+        let third = insert_activity_message(
+            &db,
+            "notification",
+            "sys",
+            "notification",
+            "Third",
+            Some(json!({"level": "info"})),
+        );
+
+        let page = models.notification_page(&NotificationQuery::default()).unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.unread_count, 3);
+        assert_eq!(page.latest_notification_id, Some(third));
+        assert!(page.items.iter().all(|item| item.id != other));
+        assert_eq!(page.items[0].id, third);
+        assert!(!page.items[0].read);
+
+        let second_item = page.items.iter().find(|item| item.id == second).unwrap();
+        assert_eq!(second_item.title, "Backup failed");
+        assert_eq!(second_item.body.as_deref(), Some("exit code 1"));
+        assert_eq!(second_item.level, ActivitySeverity::Error);
+        assert_eq!(second_item.target_path.as_deref(), Some("/tasks/reg-task"));
+        let first_item = page.items.iter().find(|item| item.id == first).unwrap();
+        assert_eq!(first_item.title, "First");
+        assert_eq!(first_item.body, None);
+        assert_eq!(first_item.level, ActivitySeverity::Warning);
+        assert_eq!(first_item.target_path.as_deref(), Some("/tasks/reg-task"));
+
+        let page1 = models
+            .notification_page(&NotificationQuery {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[0].id, third);
+        assert_eq!(page1.items[1].id, second);
+        assert_eq!(page1.next_cursor, Some(second));
+        assert_eq!(page1.unread_count, 3);
+        let page2 = models
+            .notification_page(&NotificationQuery {
+                before_id: Some(second),
+                limit: Some(2),
+            })
+            .unwrap();
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].id, first);
+        assert_eq!(page2.next_cursor, None);
+        assert_eq!(page2.unread_count, 3);
+        // The non-notification activity remains outside the notification page.
+        let after_scan = models
+            .notification_page(&NotificationQuery {
+                before_id: Some(first),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_scan.items.is_empty());
+
+        let before_revision = db.current_revision().unwrap();
+        let read = models.mark_notification_ids_read(&[second]).unwrap();
+        assert_eq!(read.unread_notification_count, 2);
+        assert_eq!(read.read_through_id, 0);
+        assert_eq!(read.latest_notification_id, Some(third));
+        assert!(read.revision > before_revision);
+        assert_eq!(models.shell_navigation().unwrap().unread_notification_count, 2);
+        assert_eq!(
+            models
+                .activity_page(&ActivityQuery::default())
+                .unwrap()
+                .unread_notifications,
+            2
+        );
+        let after = models.notification_page(&NotificationQuery::default()).unwrap();
+        assert_eq!(after.unread_count, 2);
+        assert!(after.items.iter().find(|item| item.id == second).unwrap().read);
+        assert!(!after.items.iter().find(|item| item.id == third).unwrap().read);
+        assert!(!after.items.iter().find(|item| item.id == first).unwrap().read);
+
+        let same = models.mark_notification_ids_read(&[second]).unwrap();
+        assert_eq!(same.revision, read.revision, "idempotent mark must not write");
+        assert_eq!(same.unread_notification_count, 2);
+
+        assert_eq!(
+            models
+                .mark_notification_ids_read(&[other])
+                .unwrap_err()
+                .code,
+            ReadModelErrorCode::Validation
+        );
+        assert_eq!(
+            models
+                .mark_notification_ids_read(&[9_999_999])
+                .unwrap_err()
+                .code,
+            ReadModelErrorCode::NotFound
+        );
+        assert_eq!(
+            models.mark_notification_ids_read(&[-1]).unwrap_err().code,
+            ReadModelErrorCode::Validation
+        );
+        assert_eq!(
+            models
+                .notification_page(&NotificationQuery {
+                    before_id: Some(-1),
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .code,
+            ReadModelErrorCode::Validation
+        );
+        // A batch with one invalid id is atomic: the valid id is not marked.
+        assert!(models.mark_notification_ids_read(&[first, other]).is_err());
+        let after_batch = models.notification_page(&NotificationQuery::default()).unwrap();
+        assert!(!after_batch.items.iter().find(|item| item.id == first).unwrap().read);
+        assert_eq!(after_batch.unread_count, 2);
+
+        let all = models.mark_notifications_read(None).unwrap();
+        assert_eq!(all.unread_notification_count, 0);
+        let after_all = models.notification_page(&NotificationQuery::default()).unwrap();
+        assert!(after_all.items.iter().all(|item| item.read));
+
+        let fourth = insert_activity_message(
+            &db,
+            "notify",
+            "reg-2",
+            "notification",
+            "Fourth",
+            Some(json!({"level": "info"})),
+        );
+        assert_eq!(models.shell_navigation().unwrap().unread_notification_count, 1);
+        let with_fourth = models.notification_page(&NotificationQuery::default()).unwrap();
+        assert!(!with_fourth.items.iter().find(|item| item.id == fourth).unwrap().read);
     }
 
     #[test]

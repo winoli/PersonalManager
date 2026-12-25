@@ -2,17 +2,24 @@
  * Adapter from the typed IPC client (`./client`) to the shell UI contract
  * (`src/components/shell/contracts.ts`).
  *
- * Only real backend data is mapped. Capabilities without a backend command or
- * with incompatible semantics are deliberately left `undefined` so the shell
- * renders its explicit "not connected" states instead of fabricated data:
- * - `search`: no search command exists.
- * - `loadNotifications` / `markNotificationsRead` / `markAllNotificationsRead`:
- *   the backend only exposes a monotonic notification read cursor and cannot
- *   represent per-notification read state or arbitrary id sets.
- * - `reloadPlugin`: no plugin reload command exists.
- * - Plugin themes, plugin theme descriptors and resolved plugin tokens are not
- *   persisted; the theme catalog therefore exposes builtin themes only and
- *   rejects plugin theme updates explicitly.
+ * Only real backend data is mapped:
+ * - `loadNavigation` reads the shell navigation read model.
+ * - `search` queries live registrations, plugin sidebar pages declared in the
+ *   stored plugin manifests and activity rows; `modelAlias` / `caller` results
+ *   are not persisted by the backend yet and are never fabricated. An aborted
+ *   `AbortSignal` rejects with `AbortError` and suppresses the late result.
+ * - `loadNotifications` / `markNotificationsRead` / `markAllNotificationsRead`
+ *   use the notification-only paginated backend query and persisted read state
+ *   (per-id reads plus the monotonic mark-all cursor). They never treat other
+ *   activities as notifications.
+ * - `loadThemeCatalog` / `updateAppearance` map the persisted appearance
+ *   settings; plugin themes and resolved plugin tokens are not persisted yet,
+ *   so only builtin themes are exposed and plugin theme updates are rejected.
+ * - `subscribe` maps `pm-navigate` to a navigation invalidation and cleans up
+ *   the Tauri listener (including unsubscribe-before-registration).
+ *
+ * Capabilities without a backend command stay `undefined` so the shell renders
+ * its explicit "not connected" states: `reloadPlugin` has no reload command.
  */
 import { listen } from '@tauri-apps/api/event'
 import type { UnlistenFn } from '@tauri-apps/api/event'
@@ -26,7 +33,11 @@ import {
   type NavigationItem as ShellNavigationItem,
   type PluginSidebarEntry as ShellPluginSidebarEntry,
   type ShellNavigationSnapshot,
+  type ShellNotificationItem,
+  type ShellNotificationSnapshot,
   type ShellPort,
+  type ShellSearchResponse as ContractShellSearchResponse,
+  type ShellSearchResult as ContractShellSearchResult,
   type ThemeCatalogSnapshot,
   type ThemePreference,
 } from '@/components/shell/contracts'
@@ -34,14 +45,22 @@ import {
 import {
   IpcErrorException,
   getAppearanceSettings,
+  getNotificationPage,
   getShellNavigation,
+  markNotificationIdsRead,
+  markNotificationsRead as markNotificationsThrough,
+  searchShell,
   updateAppearanceSettings,
   type AppearanceSettings,
   type Density as BackendDensity,
   type IpcError,
   type NavigationItem as ClientNavigationItem,
+  type NotificationPage,
+  type NotificationQuery,
   type PluginSidebarEntry as ClientPluginSidebarEntry,
   type ShellNavigationSnapshot as ClientShellNavigationSnapshot,
+  type ShellSearchResponse as ClientShellSearchResponse,
+  type ShellSearchResult as ClientShellSearchResult,
   type ThemePreference as BackendThemePreference,
   type UpdateAppearanceSettingsRequest,
 } from './client'
@@ -198,6 +217,119 @@ function toThemeCatalog(
   }
 }
 
+function mapSearchResult(result: ClientShellSearchResult): ContractShellSearchResult {
+  const mapped: ContractShellSearchResult = {
+    id: result.id,
+    category: result.category,
+    title: result.title,
+    path: result.path,
+  }
+  if (result.subtitle !== undefined) mapped.subtitle = result.subtitle
+  if (result.icon !== undefined) mapped.icon = result.icon
+  if (result.kind !== undefined) mapped.kind = result.kind
+  return mapped
+}
+
+function mapSearchResponse(response: ClientShellSearchResponse): ContractShellSearchResponse {
+  return {
+    query: response.query,
+    results: response.results.map(mapSearchResult),
+    truncated: response.truncated,
+  }
+}
+
+function mapNotificationItem(
+  item: NotificationPage['items'][number],
+): ShellNotificationItem {
+  const mapped: ShellNotificationItem = {
+    id: String(item.id),
+    title: item.title,
+    level: item.level,
+    createdAt: item.createdAt,
+    read: item.read,
+  }
+  if (item.body !== null && item.body !== undefined && item.body.length > 0) {
+    mapped.body = item.body
+  }
+  if (item.targetPath !== null && item.targetPath !== undefined && item.targetPath.length > 0) {
+    mapped.targetPath = item.targetPath
+  }
+  return mapped
+}
+
+function mapNotificationPage(page: NotificationPage): ShellNotificationSnapshot {
+  return {
+    revision: page.revision,
+    unreadCount: page.unreadCount,
+    items: page.items.map(mapNotificationItem),
+  }
+}
+
+function abortError(): Error {
+  const error = new Error('search aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function runAbortableSearch(
+  query: string,
+  signal?: AbortSignal,
+): Promise<ClientShellSearchResponse> {
+  if (signal?.aborted) return Promise.reject(abortError())
+  if (!signal) return searchShell(query)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      reject(abortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    searchShell(query).then(
+      (response) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(response)
+      },
+      (error: unknown) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
+const NOTIFICATION_ID_PATTERN = /^[1-9]\d*$/
+
+function parseNotificationIds(ids: readonly string[]): number[] {
+  const unique = new Set<number>()
+  for (const raw of ids) {
+    if (typeof raw !== 'string' || !NOTIFICATION_ID_PATTERN.test(raw)) {
+      throw validationError(
+        `invalid notification id "${String(raw)}"`,
+        'invalid_notification_ids',
+      )
+    }
+    const value = Number(raw)
+    if (!Number.isSafeInteger(value)) {
+      throw validationError(
+        `invalid notification id "${raw}"`,
+        'invalid_notification_ids',
+      )
+    }
+    unique.add(value)
+  }
+  return Array.from(unique)
+}
+
+function toNotificationQuery(limit?: number): NotificationQuery {
+  return limit === undefined ? {} : { limit }
+}
+
 /**
  * Builds the shell data port backed by the real Tauri IPC commands.
  *
@@ -207,10 +339,34 @@ function toThemeCatalog(
  */
 export function createShellPort(options: ShellPortOptions = {}): ShellPort {
   const getSystemAppearance = options.getSystemAppearance ?? detectSystemAppearance
+  const loadNotificationSnapshot = async (limit?: number): Promise<ShellNotificationSnapshot> =>
+    mapNotificationPage(await getNotificationPage(toNotificationQuery(limit)))
 
   return {
     async loadNavigation(): Promise<ShellNavigationSnapshot> {
       return mapNavigationSnapshot(await getShellNavigation())
+    },
+
+    search(query: string, signal?: AbortSignal): Promise<ContractShellSearchResponse> {
+      return runAbortableSearch(query, signal).then(mapSearchResponse)
+    },
+
+    loadNotifications(loadOptions?: { limit?: number }): Promise<ShellNotificationSnapshot> {
+      return loadNotificationSnapshot(loadOptions?.limit)
+    },
+
+    async markNotificationsRead(ids: readonly string[]): Promise<ShellNotificationSnapshot> {
+      const numericIds = parseNotificationIds(ids)
+      if (numericIds.length === 0) {
+        return loadNotificationSnapshot()
+      }
+      await markNotificationIdsRead(numericIds)
+      return loadNotificationSnapshot()
+    },
+
+    async markAllNotificationsRead(): Promise<ShellNotificationSnapshot> {
+      await markNotificationsThrough()
+      return loadNotificationSnapshot()
     },
 
     async loadThemeCatalog(): Promise<ThemeCatalogSnapshot> {

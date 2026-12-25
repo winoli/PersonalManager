@@ -169,14 +169,360 @@ describe('createShellPort', () => {
     })
   })
 
-  it('leaves capabilities without a real backend command unsupported', () => {
+  it('exposes real search and notification capabilities while leaving reloadPlugin unsupported', () => {
     const port = createShellPort({ getSystemAppearance: () => 'light' })
 
-    expect(port.search).toBeUndefined()
-    expect(port.loadNotifications).toBeUndefined()
-    expect(port.markNotificationsRead).toBeUndefined()
-    expect(port.markAllNotificationsRead).toBeUndefined()
+    expect(typeof port.search).toBe('function')
+    expect(typeof port.loadNotifications).toBe('function')
+    expect(typeof port.markNotificationsRead).toBe('function')
+    expect(typeof port.markAllNotificationsRead).toBe('function')
     expect(port.reloadPlugin).toBeUndefined()
+  })
+
+  it('maps shell search results from the real backend query', async () => {
+    invokeMock.mockResolvedValue({
+      query: 'backup',
+      results: [
+        {
+          id: 'reg-task',
+          category: 'registration',
+          title: 'Daily Backup',
+          subtitle: 'demo.backup',
+          path: '/tasks/reg-task',
+          kind: 'task',
+        },
+        {
+          id: 'activity:7',
+          category: 'activity',
+          title: 'Backup failed',
+          path: '/tasks/reg-task',
+        },
+      ],
+      truncated: false,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const response = await port.search!('backup')
+
+    expect(invokeMock).toHaveBeenLastCalledWith('search_shell', { query: 'backup', limit: null })
+    expect(response).toEqual({
+      query: 'backup',
+      results: [
+        {
+          id: 'reg-task',
+          category: 'registration',
+          title: 'Daily Backup',
+          subtitle: 'demo.backup',
+          path: '/tasks/reg-task',
+          kind: 'task',
+        },
+        {
+          id: 'activity:7',
+          category: 'activity',
+          title: 'Backup failed',
+          path: '/tasks/reg-task',
+        },
+      ],
+      truncated: false,
+    })
+  })
+
+  it('propagates search IPC errors', async () => {
+    invokeMock.mockRejectedValue({
+      code: 'storage',
+      message: 'search failed',
+      detail: 'sqlite',
+      retryable: false,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const error = await port.search!('backup').catch((cause: unknown) => cause)
+
+    expect(error).toBeInstanceOf(IpcErrorException)
+    expect((error as IpcErrorException).toJSON()).toEqual({
+      code: 'storage',
+      message: 'search failed',
+      detail: 'sqlite',
+      retryable: false,
+    })
+  })
+
+  it('does not call the backend when search is already aborted', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const error = await port.search!('backup', controller.signal).catch((cause: unknown) => cause)
+
+    expect(error).toMatchObject({ name: 'AbortError' })
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
+  it('aborts an in-flight search even if the backend resolves later', async () => {
+    let resolveInvoke: ((value: unknown) => void) | undefined
+    invokeMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveInvoke = resolve
+      }),
+    )
+    const controller = new AbortController()
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const pending = port.search!('backup', controller.signal)
+    controller.abort()
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    resolveInvoke?.({ query: 'backup', results: [], truncated: false })
+    await Promise.resolve()
+  })
+
+  it('loads notification pages with persisted read state and omits absent optional fields', async () => {
+    invokeMock.mockResolvedValue({
+      revision: 9,
+      items: [
+        {
+          id: 12,
+          title: 'Backup failed',
+          body: 'exit code 1',
+          level: 'error',
+          createdAt: '2026-01-02T00:00:00.000Z',
+          read: false,
+          targetPath: '/tasks/reg-task',
+        },
+        {
+          id: 8,
+          title: 'Info',
+          body: null,
+          level: 'info',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          read: true,
+          targetPath: null,
+        },
+      ],
+      nextCursor: 8,
+      unreadCount: 3,
+      latestNotificationId: 12,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const snapshot = await port.loadNotifications!({ limit: 2 })
+
+    expect(invokeMock).toHaveBeenLastCalledWith('get_notifications', { query: { limit: 2 } })
+    expect(snapshot).toEqual({
+      revision: 9,
+      unreadCount: 3,
+      items: [
+        {
+          id: '12',
+          title: 'Backup failed',
+          body: 'exit code 1',
+          level: 'error',
+          createdAt: '2026-01-02T00:00:00.000Z',
+          read: false,
+          targetPath: '/tasks/reg-task',
+        },
+        {
+          id: '8',
+          title: 'Info',
+          level: 'info',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          read: true,
+        },
+      ],
+    })
+    expect('body' in snapshot.items[1]).toBe(false)
+    expect('targetPath' in snapshot.items[1]).toBe(false)
+  })
+
+  it('maps empty notification pages without inventing notifications', async () => {
+    invokeMock.mockResolvedValue({
+      revision: 0,
+      items: [],
+      nextCursor: null,
+      unreadCount: 0,
+      latestNotificationId: null,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    await expect(port.loadNotifications!()).resolves.toEqual({
+      revision: 0,
+      unreadCount: 0,
+      items: [],
+    })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_notifications', { query: {} })
+  })
+
+  it('propagates notification load errors', async () => {
+    invokeMock.mockRejectedValue({
+      code: 'storage',
+      message: 'notification query failed',
+      detail: 'sqlite',
+      retryable: false,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const error = await port.loadNotifications!().catch((cause: unknown) => cause)
+
+    expect(error).toBeInstanceOf(IpcErrorException)
+    expect((error as IpcErrorException).code).toBe('storage')
+  })
+
+  it('marks only the requested notification ids and returns the synced unread snapshot', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'mark_notification_ids_read') {
+        return {
+          revision: 11,
+          readThroughId: 0,
+          unreadNotificationCount: 1,
+          latestNotificationId: 12,
+        }
+      }
+      if (command === 'get_notifications') {
+        return {
+          revision: 11,
+          items: [
+            {
+              id: 12,
+              title: 'Backup failed',
+              body: null,
+              level: 'error',
+              createdAt: '2026-01-02T00:00:00.000Z',
+              read: false,
+              targetPath: null,
+            },
+            {
+              id: 8,
+              title: 'Info',
+              body: null,
+              level: 'info',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              read: true,
+              targetPath: null,
+            },
+          ],
+          nextCursor: null,
+          unreadCount: 1,
+          latestNotificationId: 12,
+        }
+      }
+      throw new Error(`unexpected command ${command}`)
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const snapshot = await port.markNotificationsRead!(['8'])
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'mark_notification_ids_read', { ids: [8] })
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'get_notifications', { query: {} })
+    expect(snapshot.unreadCount).toBe(1)
+    expect(snapshot.items.find((item) => item.id === '8')?.read).toBe(true)
+  })
+
+  it('rejects malformed notification ids locally without calling the backend', async () => {
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    for (const ids of [['abc'], ['0'], ['-1'], ['1.5'], ['01']]) {
+      const error = await port.markNotificationsRead!(ids).catch((cause: unknown) => cause)
+      expect(error).toBeInstanceOf(IpcErrorException)
+      expect((error as IpcErrorException).toJSON()).toMatchObject({
+        code: 'validation',
+        detail: 'invalid_notification_ids',
+        retryable: false,
+      })
+    }
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
+  it('reloads without a mark call when given an empty id list', async () => {
+    invokeMock.mockResolvedValue({
+      revision: 3,
+      items: [],
+      nextCursor: null,
+      unreadCount: 0,
+      latestNotificationId: null,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    await port.markNotificationsRead!([])
+
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledWith('get_notifications', { query: {} })
+  })
+
+  it('propagates mark failures without claiming success', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'not_found',
+      message: 'notification 99 was not found',
+      retryable: false,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const error = await port.markNotificationsRead!(['99']).catch((cause: unknown) => cause)
+
+    expect(error).toBeInstanceOf(IpcErrorException)
+    expect((error as IpcErrorException).toJSON()).toEqual({
+      code: 'not_found',
+      message: 'notification 99 was not found',
+      retryable: false,
+    })
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('marks all notifications through the persisted cursor and reloads the snapshot', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'mark_notifications_read') {
+        return {
+          revision: 14,
+          readThroughId: 12,
+          unreadNotificationCount: 0,
+          latestNotificationId: 12,
+        }
+      }
+      if (command === 'get_notifications') {
+        return {
+          revision: 14,
+          items: [
+            {
+              id: 12,
+              title: 'Backup failed',
+              body: null,
+              level: 'error',
+              createdAt: '2026-01-02T00:00:00.000Z',
+              read: true,
+              targetPath: null,
+            },
+          ],
+          nextCursor: null,
+          unreadCount: 0,
+          latestNotificationId: 12,
+        }
+      }
+      throw new Error(`unexpected command ${command}`)
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const snapshot = await port.markAllNotificationsRead!()
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'mark_notifications_read', {
+      throughActivityId: null,
+    })
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'get_notifications', { query: {} })
+    expect(snapshot.unreadCount).toBe(0)
+    expect(snapshot.items.every((item) => item.read)).toBe(true)
+  })
+
+  it('propagates mark-all failures without loading a fake all-read snapshot', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'storage',
+      message: 'cursor write failed',
+      retryable: false,
+    })
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+
+    const error = await port.markAllNotificationsRead!().catch((cause: unknown) => cause)
+
+    expect(error).toBeInstanceOf(IpcErrorException)
+    expect((error as IpcErrorException).code).toBe('storage')
+    expect(invokeMock).toHaveBeenCalledTimes(1)
   })
 
   it('maps persisted appearance settings to the theme catalog with builtin themes only', async () => {

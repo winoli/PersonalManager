@@ -9,15 +9,18 @@ import {
   getAppearanceSettings,
   getDashboard,
   getExecutionDetail,
+  getNotificationPage,
   getServiceDetail,
   getShellNavigation,
   getTaskDetail,
+  markNotificationIdsRead,
   markNotificationsRead,
   parseIpcError,
   precheckRegistration,
   registerPackage,
   restartService,
   runTask,
+  searchShell,
   startService,
   stopExecution,
   stopService,
@@ -122,6 +125,27 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('restart_service', { registrationId: 'reg-service' })
 
     expect(invokeMock).toHaveBeenCalledTimes(13)
+  })
+
+  it('binds shell search and notification commands with typed payloads', async () => {
+    invokeMock.mockResolvedValue(undefined)
+
+    await searchShell('backup')
+    expect(invokeMock).toHaveBeenLastCalledWith('search_shell', { query: 'backup', limit: null })
+    await searchShell('backup', 10)
+    expect(invokeMock).toHaveBeenLastCalledWith('search_shell', { query: 'backup', limit: 10 })
+
+    await getNotificationPage()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_notifications', { query: {} })
+    await getNotificationPage({ beforeId: 12, limit: 5 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_notifications', {
+      query: { beforeId: 12, limit: 5 },
+    })
+
+    await markNotificationIdsRead([3, 5])
+    expect(invokeMock).toHaveBeenLastCalledWith('mark_notification_ids_read', { ids: [3, 5] })
+
+    expect(invokeMock).toHaveBeenCalledTimes(5)
   })
 
   it('normalizes structured, stringified, and transport errors to IpcErrorException', async () => {

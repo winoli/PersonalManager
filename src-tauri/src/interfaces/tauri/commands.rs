@@ -13,9 +13,9 @@
 
 use crate::application::read_models::{
     ActivityPage, ActivityQuery, AllowedAction, AppearanceSettings, DashboardSnapshot,
-    ExecutionCard, ExecutionDetail, NotificationReadState, ReadModelError, ReadModelErrorCode,
-    ReadModels, ReadyLinkDto, ServiceDetail, ShellNavigationSnapshot, TaskDetail,
-    UpdateAppearanceSettingsRequest,
+    ExecutionCard, ExecutionDetail, NotificationPage, NotificationQuery, NotificationReadState,
+    ReadModelError, ReadModelErrorCode, ReadModels, ReadyLinkDto, ServiceDetail,
+    ShellNavigationSnapshot, ShellSearchResponse, TaskDetail, UpdateAppearanceSettingsRequest,
 };
 use crate::application::registration_service::{
     RegisterRequest, RegistrationError, RegistrationErrorCode, RegistrationPreview,
@@ -529,6 +529,25 @@ impl AppState {
         self.read_models.appearance_settings().map_err(Into::into)
     }
 
+    pub fn search_shell(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<ShellSearchResponse, IpcError> {
+        self.read_models
+            .search_shell(query, limit)
+            .map_err(Into::into)
+    }
+
+    pub fn get_notifications(
+        &self,
+        query: NotificationQuery,
+    ) -> Result<NotificationPage, IpcError> {
+        self.read_models
+            .notification_page(&query)
+            .map_err(Into::into)
+    }
+
     // -- Writes -------------------------------------------------------------
 
     pub fn update_appearance_settings(
@@ -546,6 +565,15 @@ impl AppState {
     ) -> Result<NotificationReadState, IpcError> {
         self.read_models
             .mark_notifications_read(through_activity_id)
+            .map_err(Into::into)
+    }
+
+    pub fn mark_notification_ids_read(
+        &self,
+        ids: &[i64],
+    ) -> Result<NotificationReadState, IpcError> {
+        self.read_models
+            .mark_notification_ids_read(ids)
             .map_err(Into::into)
     }
 
@@ -792,6 +820,23 @@ pub async fn get_appearance_settings(
 }
 
 #[tauri::command]
+pub async fn search_shell(
+    state: tauri::State<'_, AppState>,
+    query: String,
+    limit: Option<u32>,
+) -> Result<ShellSearchResponse, IpcError> {
+    run_blocking(state, move |app| app.search_shell(&query, limit)).await
+}
+
+#[tauri::command]
+pub async fn get_notifications(
+    state: tauri::State<'_, AppState>,
+    query: Option<NotificationQuery>,
+) -> Result<NotificationPage, IpcError> {
+    run_blocking(state, move |app| app.get_notifications(query.unwrap_or_default())).await
+}
+
+#[tauri::command]
 pub async fn update_appearance_settings(
     state: tauri::State<'_, AppState>,
     request: UpdateAppearanceSettingsRequest,
@@ -808,6 +853,14 @@ pub async fn mark_notifications_read(
         app.mark_notifications_read(through_activity_id)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn mark_notification_ids_read(
+    state: tauri::State<'_, AppState>,
+    ids: Vec<i64>,
+) -> Result<NotificationReadState, IpcError> {
+    run_blocking(state, move |app| app.mark_notification_ids_read(&ids)).await
 }
 
 #[tauri::command]
@@ -1468,6 +1521,103 @@ mod tests {
         assert_eq!(read_state.read_through_id, 0);
         assert_eq!(read_state.unread_notification_count, 0);
         assert_eq!(read_state.latest_notification_id, None);
+    }
+
+    // -- Search / notification commands -----------------------------------
+
+    #[test]
+    fn search_and_notification_commands_use_real_queries_and_persist_reads() {
+        let env = TestEnv::new("search-notify");
+        let db = env.app.lifecycle().database();
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO registered_scripts
+                    (id, path, manifest_id, name, version, kind, manifest_json,
+                     trusted, available, created_at, updated_at)
+                 VALUES ('reg-task', 'C:\\Scripts\\reg-task', 'demo.backup', 'Daily Backup',
+                         '1.0.0', 'task', NULL, 1, 1,
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO activities (entity_type, entity_id, kind, message, payload_json, created_at)
+                 VALUES ('notify', 'reg-task', 'notification', 'Backup failed', ?1,
+                         '2026-01-01T00:00:00.000Z')",
+                [json!({
+                    "level": "error",
+                    "title": "Backup failed",
+                    "message": "exit code 1",
+                    "entityType": "task",
+                    "entityId": "reg-task"
+                })
+                .to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let search = env.app.search_shell("backup", Some(10)).unwrap();
+        assert_eq!(search.query, "backup");
+        assert!(!search.truncated);
+        assert!(search
+            .results
+            .iter()
+            .any(|item| item.category == "registration" && item.path == "/tasks/reg-task"));
+        let activity = search
+            .results
+            .iter()
+            .find(|item| item.category == "activity")
+            .unwrap();
+        assert_eq!(activity.path, "/tasks/reg-task");
+
+        let page = env
+            .app
+            .get_notifications(NotificationQuery {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.unread_count, 1);
+        let notification_id = page.items[0].id;
+        assert_eq!(page.items[0].title, "Backup failed");
+        assert_eq!(page.items[0].body.as_deref(), Some("exit code 1"));
+        assert_eq!(page.items[0].target_path.as_deref(), Some("/tasks/reg-task"));
+
+        let state = env
+            .app
+            .mark_notification_ids_read(&[notification_id])
+            .unwrap();
+        assert_eq!(state.unread_notification_count, 0);
+        assert_eq!(state.read_through_id, 0);
+        let after = env.app.get_notifications(NotificationQuery::default()).unwrap();
+        assert_eq!(after.unread_count, 0);
+        assert!(after.items[0].read);
+        assert_eq!(
+            env.app
+                .get_shell_navigation()
+                .unwrap()
+                .unread_notification_count,
+            0
+        );
+
+        let missing = env
+            .app
+            .mark_notification_ids_read(&[9_999_999])
+            .unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+        assert_eq!(missing.detail.as_deref(), Some("not_found"));
+        let invalid = env.app.mark_notification_ids_read(&[-1]).unwrap_err();
+        assert_eq!(invalid.code, IpcErrorCode::Validation);
+        assert_eq!(invalid.detail.as_deref(), Some("validation"));
+        let page_error = env
+            .app
+            .get_notifications(NotificationQuery {
+                before_id: Some(-1),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(page_error.code, IpcErrorCode::Validation);
     }
 
     // -- Registration precheck / trust -------------------------------------
