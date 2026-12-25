@@ -1050,6 +1050,73 @@ impl ManagedProcess {
         self.finish_with_exit_code(exit_code, StopMode::Natural)
     }
 
+    /// Forcibly terminate only the owned Job Object, independent of any cancel
+    /// marker. Bounded: waits at most `drain_timeout` for the main process (with
+    /// a fallback termination of only the owned main process handle), then
+    /// waits at most `drain_timeout` for output EOF before detaching any reader
+    /// still holding an escaped pipe. Never mutates or requires the cancel
+    /// marker, so it works when marker creation failed.
+    pub fn force_terminate(mut self, drain_timeout: Duration) -> io::Result<ProcessOutcome> {
+        // Terminate only the job this supervisor owns (breakaway is disabled).
+        self.job.terminate(JOB_TERMINATED_EXIT_CODE)?;
+        let wait_ms = if drain_timeout.as_millis() >= INFINITE as u128 {
+            INFINITE - 1
+        } else {
+            drain_timeout.as_millis() as u32
+        };
+        let mut result = unsafe { WaitForSingleObject(raw_handle(&self.process), wait_ms) };
+        if result != WAIT_OBJECT_0 {
+            // Fallback for the single owned main-process handle only.
+            unsafe {
+                let _ = TerminateProcess(raw_handle(&self.process), JOB_TERMINATED_EXIT_CODE);
+            }
+            result = unsafe { WaitForSingleObject(raw_handle(&self.process), 1_000) };
+        }
+        let exit_code = if result == WAIT_OBJECT_0 {
+            self.exit_code().unwrap_or(JOB_TERMINATED_EXIT_CODE)
+        } else {
+            JOB_TERMINATED_EXIT_CODE
+        };
+        let drain_deadline = Instant::now() + drain_timeout;
+        let readers_done = self.reader_tracker.wait_until(drain_deadline);
+        if !readers_done {
+            let _ = self.job.terminate(JOB_TERMINATED_EXIT_CODE);
+        }
+        let stdout_thread = self.stdout_thread.take();
+        let stderr_thread = self.stderr_thread.take();
+        let (stdout, stderr) = if readers_done {
+            (
+                join_reader(stdout_thread, "stdout")?,
+                join_reader(stderr_thread, "stderr")?,
+            )
+        } else {
+            // Bounded-force path: detach readers after the drain window elapsed
+            // so a stuck pipe can never hang the actor or Drop.
+            drop(stdout_thread);
+            drop(stderr_thread);
+            (DrainStats::default(), DrainStats::default())
+        };
+        let mut logging_degraded = false;
+        let mut log_truncated = false;
+        if let Some(log) = &self.log {
+            let mut guard = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = guard.flush();
+            let status = guard.status();
+            logging_degraded = status.degraded;
+            log_truncated = status.truncated;
+        }
+        Ok(ProcessOutcome {
+            pid: self.pid,
+            exit_code,
+            stop_mode: StopMode::Terminated,
+            cancel_reason: self.cancel_reason,
+            stdout,
+            stderr,
+            logging_degraded,
+            log_truncated,
+        })
+    }
+
     /// Ask the script to stop, wait the grace period for the whole managed tree
     /// (main process plus descendants holding the output pipes), then terminate
     /// only the owned Job Object if the deadline elapsed.
@@ -2468,6 +2535,148 @@ mod tests {
                 .count(),
             1201
         );
+    }
+
+    #[test]
+    fn force_terminate_is_bounded_without_cancel_marker_and_keeps_unrelated_process() {
+        let _lock = lock_process_tests();
+        let root = TempRoot::new("force-no-marker");
+        let pid_file = root.path().join("fixture.pid");
+        let ready_file = root.path().join("fixture.ready");
+        let spec = fixture_launch(
+            root.path(),
+            "linger",
+            Duration::from_millis(300),
+            &[
+                (
+                    "PM_FIXTURE_PID_FILE",
+                    pid_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "PM_FIXTURE_READY_FILE",
+                    ready_file.to_string_lossy().into_owned(),
+                ),
+                ("PM_FIXTURE_LINGER_MS", "7000".to_string()),
+            ],
+        );
+        let cancel_file = spec.cancel_file().to_path_buf();
+        let log_path = root.path().join("run.log");
+        let log = Arc::new(Mutex::new(
+            LogWriter::open(&log_path, LogQuota::default()).unwrap(),
+        ));
+        let collector = LineCollector::default();
+        let mut process = spawn(spec, Some(log), Some(collector.observer())).unwrap();
+        assert!(wait_until(
+            || ready_file.exists(),
+            Duration::from_secs(5)
+        ));
+        assert!(wait_until(
+            || collector
+                .snapshot()
+                .iter()
+                .any(|line| line.text == "out:linger"),
+            Duration::from_secs(5)
+        ));
+        // Pre-create the marker so cooperative cancel creation fails after spawn.
+        fs::write(&cancel_file, b"external-marker-blocker").unwrap();
+        assert!(process.request_cancel(CancelReason::User).is_err());
+        let pid = process.pid();
+
+        let unrelated_pid_file = root.path().join("unrelated.pid");
+        let mut unrelated_command = std::process::Command::new(current_exe_plain());
+        unrelated_command
+            .args(fixture_args())
+            .env("PM_FIXTURE_MODE", "linger")
+            .env("PM_FIXTURE_PID_FILE", &unrelated_pid_file)
+            .env("PM_FIXTURE_LINGER_MS", "3000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut unrelated = unrelated_command.spawn().expect("spawn unrelated fixture");
+        assert!(wait_until(
+            || unrelated_pid_file.exists(),
+            Duration::from_secs(5)
+        ));
+        let unrelated_pid: u32 = fs::read_to_string(&unrelated_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(process_alive(unrelated_pid));
+
+        let started = Instant::now();
+        let outcome = process
+            .force_terminate(Duration::from_millis(500))
+            .expect("force terminate must not depend on cancel marker");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "force termination must be bounded; took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome.stop_mode, StopMode::Terminated);
+        assert_eq!(outcome.exit_code, JOB_TERMINATED_EXIT_CODE);
+        assert!(wait_until(
+            || !process_alive(pid),
+            Duration::from_secs(2)
+        ));
+        assert!(
+            process_alive(unrelated_pid),
+            "only the owned Job Object may be terminated"
+        );
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        let log_text = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log_text.contains("out:linger"),
+            "pipes must be drained and log flushed"
+        );
+    }
+
+    #[test]
+    fn force_terminate_is_bounded_when_cooperative_cancel_is_ignored() {
+        let _lock = lock_process_tests();
+        let root = TempRoot::new("force-ignore");
+        let pid_file = root.path().join("fixture.pid");
+        let ready_file = root.path().join("fixture.ready");
+        let spec = fixture_launch(
+            root.path(),
+            "linger",
+            Duration::from_millis(300),
+            &[
+                (
+                    "PM_FIXTURE_PID_FILE",
+                    pid_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "PM_FIXTURE_READY_FILE",
+                    ready_file.to_string_lossy().into_owned(),
+                ),
+                ("PM_FIXTURE_LINGER_MS", "7000".to_string()),
+            ],
+        );
+        let collector = LineCollector::default();
+        let mut process = spawn(spec, None, Some(collector.observer())).unwrap();
+        assert!(wait_until(
+            || ready_file.exists(),
+            Duration::from_secs(5)
+        ));
+        let pid = process.pid();
+        assert!(process.request_cancel(CancelReason::User).is_ok());
+        let started = Instant::now();
+        let outcome = process
+            .force_terminate(Duration::from_millis(500))
+            .expect("force terminate uncooperative fixture");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "force termination must be bounded; took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome.stop_mode, StopMode::Terminated);
+        assert_eq!(outcome.exit_code, JOB_TERMINATED_EXIT_CODE);
+        assert!(wait_until(
+            || !process_alive(pid),
+            Duration::from_secs(2)
+        ));
     }
 
     // ---- process fixture helper (self-built; spawned with `PM_FIXTURE_MODE`) ----

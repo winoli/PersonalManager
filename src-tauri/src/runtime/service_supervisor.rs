@@ -20,6 +20,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -27,6 +28,22 @@ use std::time::Duration as StdDuration;
 use uuid::Uuid;
 
 const POLL_INTERVAL: StdDuration = StdDuration::from_millis(5);
+
+/// Longest stop grace allowed by the service policy (doc/01 §6.3).
+pub const MAX_SERVICE_STOP_GRACE_SECONDS: u64 = 300;
+/// Margin above the longest legal grace covering forced Job termination, pipe
+/// drain, log flush and scheduling before a caller may report a timeout.
+pub const SERVICE_RESPONSE_DRAIN_MARGIN_SECONDS: u64 = 20;
+
+/// Upper bound for any supervisor response wait. It covers the longest legal
+/// stop grace (including a session started under an older policy) plus drain
+/// margin, so manual restart cannot report a timeout while the old session is
+/// still within its legal grace window.
+pub fn response_wait_budget() -> StdDuration {
+    StdDuration::from_secs(MAX_SERVICE_STOP_GRACE_SECONDS + SERVICE_RESPONSE_DRAIN_MARGIN_SECONDS)
+}
+
+const FORCE_TERMINATE_DRAIN_TIMEOUT: StdDuration = StdDuration::from_secs(2);
 
 /// Service trigger source persisted in `service_sessions.trigger_type` and
 /// mapped into the runtime context (doc/03 §7.1).
@@ -146,6 +163,9 @@ pub trait ServiceProcessHandle: Send {
     fn wait_for_exit(&mut self, timeout: StdDuration) -> Result<Option<i64>, String>;
     fn request_cancel(&mut self, reason: CancelReason) -> Result<(), String>;
     fn finish(&mut self) -> Result<ServiceProcessOutcome, String>;
+    /// Bounded forced termination of only the owned process tree. Must not
+    /// depend on the cooperative cancel marker having been created.
+    fn force_terminate(&mut self) -> Result<ServiceProcessOutcome, String>;
 }
 
 /// Production adapter over `runtime::process_supervisor::ManagedProcess`.
@@ -190,6 +210,22 @@ impl ServiceProcessHandle for ManagedServiceProcess {
             .take()
             .ok_or_else(|| "process already finished".to_string())?;
         let outcome = process.wait().map_err(|error| error.to_string())?;
+        Ok(ServiceProcessOutcome {
+            exit_code: outcome.exit_code as i64,
+            stop_mode: Some(outcome.stop_mode),
+            logging_degraded: outcome.logging_degraded,
+            log_truncated: outcome.log_truncated,
+        })
+    }
+
+    fn force_terminate(&mut self) -> Result<ServiceProcessOutcome, String> {
+        let process = self
+            .process
+            .take()
+            .ok_or_else(|| "process already finished".to_string())?;
+        let outcome = process
+            .force_terminate(FORCE_TERMINATE_DRAIN_TIMEOUT)
+            .map_err(|error| error.to_string())?;
         Ok(ServiceProcessOutcome {
             exit_code: outcome.exit_code as i64,
             stop_mode: Some(outcome.stop_mode),
@@ -401,6 +437,9 @@ struct PendingRestart {
     policy: SupervisorPolicy,
     trigger: ServiceTrigger,
     response: Sender<Result<ServiceSnapshot, String>>,
+    /// Set by the caller when its response wait timed out, so the actor will
+    /// not start a new chain after the caller already observed a failure.
+    abandoned: Arc<AtomicBool>,
 }
 
 enum Command {
@@ -416,6 +455,7 @@ enum Command {
     Restart {
         policy: SupervisorPolicy,
         response: Sender<Result<ServiceSnapshot, String>>,
+        abandoned: Arc<AtomicBool>,
     },
     Snapshot {
         response: Sender<Result<ServiceSnapshot, String>>,
@@ -437,6 +477,7 @@ enum Message {
 pub struct ServiceSupervisor {
     sender: Sender<Message>,
     join: Mutex<Option<JoinHandle<()>>>,
+    wait_budget: StdDuration,
 }
 
 impl ServiceSupervisor {
@@ -444,6 +485,19 @@ impl ServiceSupervisor {
         host: Arc<dyn ServiceSupervisorHost>,
         factory: Arc<dyn ServiceProcessFactory>,
         clock: Arc<dyn ServiceClock>,
+    ) -> Self {
+        Self::spawn_with_wait_budget(host, factory, clock, response_wait_budget())
+    }
+
+    /// Explicit response wait budget. Production callers use [`Self::spawn`],
+    /// whose budget covers the maximum legal stop grace plus drain margin;
+    /// tests may inject a smaller budget to exercise timeout handling.
+    #[doc(hidden)]
+    pub fn spawn_with_wait_budget(
+        host: Arc<dyn ServiceSupervisorHost>,
+        factory: Arc<dyn ServiceProcessFactory>,
+        clock: Arc<dyn ServiceClock>,
+        wait_budget: StdDuration,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let actor = Actor::new(host, factory, clock, sender.clone());
@@ -454,6 +508,7 @@ impl ServiceSupervisor {
         Self {
             sender,
             join: Mutex::new(Some(join)),
+            wait_budget,
         }
     }
 
@@ -466,7 +521,7 @@ impl ServiceSupervisor {
             .send(Message::Command(build(response_tx)))
             .map_err(|_| "service supervisor stopped".to_string())?;
         response_rx
-            .recv_timeout(StdDuration::from_secs(120))
+            .recv_timeout(self.wait_budget)
             .map_err(|_| "service supervisor response timed out".to_string())?
     }
 
@@ -493,7 +548,23 @@ impl ServiceSupervisor {
 
     pub fn restart(&self, policy: &SupervisorPolicy) -> Result<ServiceSnapshot, String> {
         let policy = policy.clone();
-        self.request(|response| Command::Restart { policy, response })
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let (response_tx, response_rx) = mpsc::channel();
+        self.sender
+            .send(Message::Command(Command::Restart {
+                policy,
+                response: response_tx,
+                abandoned: abandoned.clone(),
+            }))
+            .map_err(|_| "service supervisor stopped".to_string())?;
+        match response_rx.recv_timeout(self.wait_budget) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                abandoned.store(true, Ordering::SeqCst);
+                Err("service supervisor response timed out".to_string())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err("service supervisor stopped".to_string()),
+        }
     }
 
     pub fn snapshot(&self) -> Result<ServiceSnapshot, String> {
@@ -696,8 +767,12 @@ impl Actor {
                 let result = self.handle_stop(reason, now);
                 let _ = response.send(result);
             }
-            Command::Restart { policy, response } => {
-                self.handle_restart(policy, response, now);
+            Command::Restart {
+                policy,
+                response,
+                abandoned,
+            } => {
+                self.handle_restart(policy, response, abandoned, now);
             }
             Command::Snapshot { response } => {
                 let _ = response.send(Ok(self.snapshot()));
@@ -708,7 +783,59 @@ impl Actor {
                         .response
                         .send(Err("service supervisor is shutting down".to_string()));
                 }
-                self.process = None;
+                let state = self.machine.state();
+                if let Some(mut process) = self.process.take() {
+                    let (outcome, detail) = match process.force_terminate() {
+                        Ok(outcome) => (outcome, None),
+                        Err(error) => (
+                            ServiceProcessOutcome {
+                                exit_code: -1,
+                                stop_mode: None,
+                                logging_degraded: false,
+                                log_truncated: false,
+                            },
+                            Some(error),
+                        ),
+                    };
+                    if matches!(
+                        state,
+                        ServiceState::Starting
+                            | ServiceState::RunningNotReady
+                            | ServiceState::Ready
+                            | ServiceState::Stopping
+                    ) {
+                        if state != ServiceState::Stopping {
+                            let _ = self.machine.transition(ServiceState::Stopping);
+                        }
+                        let _ = self.machine.transition(ServiceState::Stopped);
+                        self.ready_deadline = None;
+                        self.stable_deadline = None;
+                        self.stop_deadline = None;
+                        self.stop_reason = None;
+                        self.backoff_deadline = None;
+                        self.next_restart_at = None;
+                        self.ready = None;
+                        self.pid = None;
+                        self.emit_stopped(
+                            Some(outcome.exit_code),
+                            outcome.stop_mode,
+                            detail.or_else(|| Some("service supervisor shut down".to_string())),
+                            now,
+                            false,
+                        );
+                    }
+                } else if state == ServiceState::WaitingRestart {
+                    let _ = self.machine.transition(ServiceState::Stopped);
+                    self.backoff_deadline = None;
+                    self.next_restart_at = None;
+                    self.emit_stopped(
+                        self.last_exit_code,
+                        None,
+                        Some("service supervisor shut down".to_string()),
+                        now,
+                        true,
+                    );
+                }
                 self.shutdown = true;
                 if let Some(response) = response {
                     let _ = response.send(());
@@ -868,23 +995,24 @@ impl Actor {
                 });
             }
             ServiceState::Starting | ServiceState::RunningNotReady => {
-                if self.machine.on_ready().is_ok() {
-                    self.ready_deadline = None;
-                    self.stable_deadline = Some(
-                        now + Duration::seconds(
-                            self.policy.stable_reset_seconds.min(i64::MAX as u64) as i64,
-                        ),
-                    );
-                    self.ready = Some(details.clone());
-                    self.host.on_event(ServiceSupervisorEvent::Ready {
-                        session_id: session_id.to_string(),
-                        recovery_chain_id: chain_id,
-                        restart_attempt: self.recovery.restart_attempt,
-                        ready: details,
-                        first_time: true,
-                        at: now,
-                    });
+                if self.machine.on_ready().is_err() {
+                    return;
                 }
+                self.ready_deadline = None;
+                self.stable_deadline = Some(
+                    now + Duration::seconds(
+                        self.policy.stable_reset_seconds.min(i64::MAX as u64) as i64
+                    ),
+                );
+                self.ready = Some(details.clone());
+                self.host.on_event(ServiceSupervisorEvent::Ready {
+                    session_id: session_id.to_string(),
+                    recovery_chain_id: chain_id,
+                    restart_attempt: self.recovery.restart_attempt,
+                    ready: details,
+                    first_time: true,
+                    at: now,
+                });
             }
             _ => {}
         }
@@ -958,8 +1086,13 @@ impl Actor {
         &mut self,
         policy: SupervisorPolicy,
         response: Sender<Result<ServiceSnapshot, String>>,
+        abandoned: Arc<AtomicBool>,
         now: DateTime<Utc>,
     ) {
+        if abandoned.load(Ordering::SeqCst) {
+            let _ = response.send(Err("manual restart abandoned".to_string()));
+            return;
+        }
         match self.machine.state() {
             ServiceState::Starting | ServiceState::RunningNotReady | ServiceState::Ready => {
                 if self.machine.transition(ServiceState::Stopping).is_err() {
@@ -976,6 +1109,7 @@ impl Actor {
                     policy,
                     trigger: ServiceTrigger::Restart,
                     response,
+                    abandoned,
                 });
             }
             ServiceState::Stopping => {
@@ -987,6 +1121,7 @@ impl Actor {
                     policy,
                     trigger: ServiceTrigger::Restart,
                     response,
+                    abandoned,
                 });
             }
             ServiceState::WaitingRestart => {
@@ -1163,65 +1298,63 @@ impl Actor {
     }
 
     fn tick(&mut self, now: DateTime<Utc>) {
-        if self.machine.state() == ServiceState::Starting {
-            if self.ready_deadline.is_some_and(|deadline| now >= deadline) {
-                self.ready_deadline = None;
-                if self
-                    .machine
-                    .transition(ServiceState::RunningNotReady)
-                    .is_ok()
-                {
-                    if let (Some(session_id), Some(chain_id)) =
-                        (self.session_id.clone(), self.chain_id.clone())
-                    {
-                        self.host.on_event(ServiceSupervisorEvent::ReadyTimeout {
-                            session_id,
-                            recovery_chain_id: chain_id,
-                            at: now,
-                        });
-                    }
-                }
-            }
-        }
-        if self.machine.state() == ServiceState::Ready {
-            if self.stable_deadline.is_some_and(|deadline| now >= deadline) {
-                self.stable_deadline = None;
-                let previous = self.recovery.restart_budget_used;
-                let was_notified = self.recovery.notified_cycle_start;
-                if previous > 0 || was_notified {
-                    self.recovery.mark_stable_window_elapsed();
-                    if let Some(chain_id) = self.chain_id.clone() {
-                        self.host.on_event(ServiceSupervisorEvent::StableReset {
-                            session_id: self.session_id.clone(),
-                            recovery_chain_id: chain_id,
-                            previous_budget_used: previous,
-                            restart_budget_used: self.recovery.restart_budget_used,
-                            at: now,
-                        });
-                    }
-                }
-            }
-        }
-        if self.machine.state() == ServiceState::WaitingRestart {
+        if self.machine.state() == ServiceState::Starting
+            && self.ready_deadline.is_some_and(|deadline| now >= deadline)
+        {
+            self.ready_deadline = None;
             if self
+                .machine
+                .transition(ServiceState::RunningNotReady)
+                .is_ok()
+            {
+                if let (Some(session_id), Some(chain_id)) =
+                    (self.session_id.clone(), self.chain_id.clone())
+                {
+                    self.host.on_event(ServiceSupervisorEvent::ReadyTimeout {
+                        session_id,
+                        recovery_chain_id: chain_id,
+                        at: now,
+                    });
+                }
+            }
+        }
+        if self.machine.state() == ServiceState::Ready
+            && self.stable_deadline.is_some_and(|deadline| now >= deadline)
+        {
+            self.stable_deadline = None;
+            let previous = self.recovery.restart_budget_used;
+            let was_notified = self.recovery.notified_cycle_start;
+            if previous > 0 || was_notified {
+                self.recovery.mark_stable_window_elapsed();
+                if let Some(chain_id) = self.chain_id.clone() {
+                    self.host.on_event(ServiceSupervisorEvent::StableReset {
+                        session_id: self.session_id.clone(),
+                        recovery_chain_id: chain_id,
+                        previous_budget_used: previous,
+                        restart_budget_used: self.recovery.restart_budget_used,
+                        at: now,
+                    });
+                }
+            }
+        }
+        if self.machine.state() == ServiceState::WaitingRestart
+            && self
                 .backoff_deadline
                 .is_some_and(|deadline| now >= deadline)
-            {
-                self.backoff_deadline = None;
-                self.next_restart_at = None;
-                if self.machine.begin_session().is_ok() {
-                    if let Err(error) = self.spawn_new_session(ServiceTrigger::Restart, false, now)
-                    {
-                        tracing::error!(%error, "failed to start auto restart session");
-                    }
+        {
+            self.backoff_deadline = None;
+            self.next_restart_at = None;
+            if self.machine.begin_session().is_ok() {
+                if let Err(error) = self.spawn_new_session(ServiceTrigger::Restart, false, now) {
+                    tracing::error!(%error, "failed to start auto restart session");
                 }
             }
         }
-        if self.machine.state() == ServiceState::Stopping {
-            if self.stop_deadline.is_some_and(|deadline| now >= deadline) && self.process.is_some()
-            {
-                self.force_finish_process();
-            }
+        if self.machine.state() == ServiceState::Stopping
+            && self.stop_deadline.is_some_and(|deadline| now >= deadline)
+            && self.process.is_some()
+        {
+            self.force_finish_process();
         }
     }
 
@@ -1229,7 +1362,7 @@ impl Actor {
         let Some(mut process) = self.process.take() else {
             return;
         };
-        let (outcome, detail) = match process.finish() {
+        let (outcome, detail) = match process.force_terminate() {
             Ok(outcome) => (outcome, None),
             Err(error) => (
                 ServiceProcessOutcome {
@@ -1329,10 +1462,16 @@ impl Actor {
                 false,
             );
             if let Some(pending_restart) = self.pending_restart.take() {
-                let result = self
-                    .start_new_chain(pending_restart.policy, pending_restart.trigger, now)
-                    .map(|_| self.snapshot());
-                let _ = pending_restart.response.send(result);
+                if pending_restart.abandoned.load(Ordering::SeqCst) {
+                    let _ = pending_restart.response.send(Err(
+                        "manual restart abandoned after caller timeout".to_string(),
+                    ));
+                } else {
+                    let result = self
+                        .start_new_chain(pending_restart.policy, pending_restart.trigger, now)
+                        .map(|_| self.snapshot());
+                    let _ = pending_restart.response.send(result);
+                }
             }
         } else {
             self.classify_failure(detail, Some(outcome.exit_code), now);
@@ -1373,10 +1512,40 @@ mod tests {
         ]
     }
 
+    fn fixture_mode() -> String {
+        if let Ok(mode) = std::env::var("PM_SERVICE_FIXTURE") {
+            if !mode.is_empty() && mode != "1" {
+                return mode;
+            }
+        }
+        if let Ok(package_dir) = std::env::var("PM_PACKAGE_DIR") {
+            if let Ok(text) = fs::read_to_string(Path::new(&package_dir).join("fixture_mode.txt")) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        "ready".to_string()
+    }
+
+    fn fixture_linger_ms(default_ms: u64) -> u64 {
+        std::env::var("PM_SERVICE_FIXTURE_LINGER_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(default_ms)
+    }
+
     #[test]
-    #[ignore = "service fixture helper; spawned by the real process adapter test"]
+    #[ignore = "service fixture helper; spawned by the real process adapter tests"]
     fn fixture_entry() {
-        if std::env::var("PM_SERVICE_FIXTURE").is_err() {
+        if std::env::var("PM_SERVICE_FIXTURE").is_err() && std::env::var("PM_PACKAGE_DIR").is_err()
+        {
+            return;
+        }
+        let mode = fixture_mode();
+        if mode == "inert" {
+            std::thread::sleep(StdDuration::from_millis(fixture_linger_ms(4_000)));
             return;
         }
         use std::io::Write;
@@ -1388,6 +1557,11 @@ mod tests {
             json!({"type": "service.ready", "url": url, "message": "fixture ready"})
         );
         let _ = std::io::stdout().flush();
+        if mode == "ignore_cancel" {
+            // Self-exit cap so a buggy supervisor can never hang the suite.
+            std::thread::sleep(StdDuration::from_millis(fixture_linger_ms(7_000)));
+            return;
+        }
         let deadline = Instant::now() + StdDuration::from_secs(10);
         while Instant::now() < deadline {
             if Path::new(&cancel_file).exists() {
@@ -1397,8 +1571,170 @@ mod tests {
         }
     }
 
+    fn real_fixture_spec(
+        root: &Path,
+        mode: &str,
+        grace_secs: u64,
+    ) -> (ServiceLaunchSpec, PathBuf, PathBuf) {
+        let package_dir = root.join("pkg");
+        let run_dir = root.join("run");
+        let log_dir = root.join("logs");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        let package_dir = canon_plain(&package_dir);
+        let run_dir = canon_plain(&run_dir);
+        let log_dir = canon_plain(&log_dir);
+        let context_file = run_dir.join("context.json");
+        fs::write(&context_file, b"{}").unwrap();
+        let cancel_file = run_dir.join("cancel.requested");
+        let log_file = log_dir.join("run.log");
+        let exe = canon_plain(&std::env::current_exe().unwrap());
+        let resolved = resolve_executable(
+            &package_dir,
+            &exe.to_string_lossy(),
+            &WindowsPathEnv::from_vars(None, None),
+        )
+        .expect("resolve fixture executable");
+        let mut environment = BTreeMap::new();
+        environment.insert("PM_PROTOCOL_VERSION".into(), "1.0".into());
+        environment.insert(
+            "PM_CONTEXT_FILE".into(),
+            context_file.to_string_lossy().into_owned(),
+        );
+        environment.insert(
+            "PM_PACKAGE_DIR".into(),
+            package_dir.to_string_lossy().into_owned(),
+        );
+        environment.insert("PM_RUN_DIR".into(), run_dir.to_string_lossy().into_owned());
+        environment.insert(
+            "PM_CANCEL_FILE".into(),
+            cancel_file.to_string_lossy().into_owned(),
+        );
+        environment.insert("PM_RUN_ID".into(), Uuid::new_v4().to_string());
+        environment.insert("PM_SERVICE_FIXTURE".into(), mode.to_string());
+        environment.insert(
+            "PM_SERVICE_FIXTURE_URL".into(),
+            "http://127.0.0.1:18991".into(),
+        );
+        let spec = ServiceLaunchSpec {
+            session_id: Uuid::new_v4().to_string(),
+            executable: resolved,
+            args: fixture_args(),
+            working_dir: package_dir,
+            environment,
+            stop_grace_seconds: grace_secs,
+            log_file: log_file.clone(),
+            parser_context: EventContext::new(ProtocolVersion::new(1, 0), ScriptKind::Service),
+        };
+        (spec, log_file, cancel_file)
+    }
+
+    #[test]
+    fn response_wait_budget_covers_max_legal_service_grace_and_drain_margin() {
+        assert_eq!(MAX_SERVICE_STOP_GRACE_SECONDS, 300);
+        let budget = response_wait_budget();
+        assert!(
+            budget >= StdDuration::from_secs(300 + 10),
+            "response budget {budget:?} must cover the longest legal grace plus drain margin"
+        );
+        assert!(
+            budget < StdDuration::from_secs(3600),
+            "response budget must remain bounded"
+        );
+    }
+
+    #[test]
+    fn real_force_termination_is_bounded_when_cancel_marker_cannot_be_written() {
+        use crate::runtime::process_supervisor::test_support::{lock_process_tests, process_alive};
+        use crate::runtime::process_supervisor::JOB_TERMINATED_EXIT_CODE;
+        let _lock = lock_process_tests();
+        let root = std::env::temp_dir().join(format!("pm-service-force-marker-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let (spec, log_file, cancel_file) = real_fixture_spec(&root, "ignore_cancel", 1);
+        let (tx, rx) = mpsc::channel::<EventKind>();
+        let observer: ServiceProcessObserver = Arc::new(move |kind| {
+            let _ = tx.send(kind);
+        });
+        let mut process = ProcessServiceFactory
+            .launch(spec, observer)
+            .expect("spawn real fixture process");
+        let ready = rx
+            .recv_timeout(StdDuration::from_secs(15))
+            .expect("fixture should emit service.ready");
+        assert!(matches!(ready, EventKind::ServiceReady(_)));
+        let pid = process.pid();
+        fs::write(&cancel_file, b"external-marker-blocker").unwrap();
+        assert!(
+            process.request_cancel(CancelReason::User).is_err(),
+            "cancel marker creation must fail when the marker path is occupied"
+        );
+        let started = Instant::now();
+        let outcome = process
+            .force_terminate()
+            .expect("forced termination must not depend on the cancel marker");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(3),
+            "forced termination must be bounded; took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome.exit_code, JOB_TERMINATED_EXIT_CODE as i64);
+        assert_eq!(outcome.stop_mode, Some(StopMode::Terminated));
+        let deadline = Instant::now() + StdDuration::from_secs(2);
+        while process_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "fixture process must be terminated"
+            );
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        let log_text = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log_text.contains("service.ready"),
+            "drained log should keep the ready line"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_force_termination_is_bounded_when_process_ignores_cancel() {
+        use crate::runtime::process_supervisor::test_support::lock_process_tests;
+        use crate::runtime::process_supervisor::JOB_TERMINATED_EXIT_CODE;
+        let _lock = lock_process_tests();
+        let root = std::env::temp_dir().join(format!("pm-service-force-ignore-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let (spec, _log_file, _cancel_file) = real_fixture_spec(&root, "ignore_cancel", 1);
+        let (tx, rx) = mpsc::channel::<EventKind>();
+        let observer: ServiceProcessObserver = Arc::new(move |kind| {
+            let _ = tx.send(kind);
+        });
+        let mut process = ProcessServiceFactory
+            .launch(spec, observer)
+            .expect("spawn real fixture process");
+        let _ = rx
+            .recv_timeout(StdDuration::from_secs(15))
+            .expect("fixture should emit service.ready");
+        process
+            .request_cancel(CancelReason::User)
+            .expect("write cancel marker");
+        let started = Instant::now();
+        let outcome = process
+            .force_terminate()
+            .expect("force terminate uncooperative fixture");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(3),
+            "forced termination must be bounded; took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome.exit_code, JOB_TERMINATED_EXIT_CODE as i64);
+        assert_eq!(outcome.stop_mode, Some(StopMode::Terminated));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn real_process_adapter_forwards_ready_and_honours_cooperative_cancel() {
+        use crate::runtime::process_supervisor::test_support::lock_process_tests;
+        let _lock = lock_process_tests();
         let root =
             std::env::temp_dir().join(format!("pm-service-runtime-adapter-{}", Uuid::new_v4()));
         let package_dir = root.join("pkg");

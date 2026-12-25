@@ -33,6 +33,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -312,6 +313,8 @@ pub struct ServiceComponents {
     pub host: HostSupport,
     pub clock: Arc<dyn ServiceClock>,
     pub factory: Arc<dyn ServiceProcessFactory>,
+    #[cfg(test)]
+    pub wait_budget: Option<StdDuration>,
 }
 
 impl ServiceComponents {
@@ -320,6 +323,8 @@ impl ServiceComponents {
             host: HostSupport::v1_3_default(),
             clock: Arc::new(SystemServiceClock),
             factory: Arc::new(ProcessServiceFactory),
+            #[cfg(test)]
+            wait_budget: None,
         }
     }
 
@@ -337,6 +342,12 @@ impl ServiceComponents {
         self.factory = factory;
         self
     }
+
+    #[cfg(test)]
+    pub fn with_wait_budget(mut self, wait_budget: StdDuration) -> Self {
+        self.wait_budget = Some(wait_budget);
+        self
+    }
 }
 
 impl Default for ServiceComponents {
@@ -351,6 +362,7 @@ struct ServiceHostContext {
     host: HostSupport,
     clock: Arc<dyn ServiceClock>,
     factory: Arc<dyn ServiceProcessFactory>,
+    wait_budget: Option<StdDuration>,
     listeners: Mutex<Vec<(u64, ServiceNotificationListener)>>,
     next_listener_id: AtomicU64,
 }
@@ -368,6 +380,18 @@ impl ServiceHostContext {
             listener(&request);
         }
     }
+}
+
+struct FailedPersist<'a> {
+    session_id: &'a str,
+    recovery_chain_id: &'a str,
+    restart_attempt: u32,
+    failure_state: ServiceState,
+    final_state: ServiceState,
+    disposition: &'a FailureDisposition,
+    exit_code: Option<i64>,
+    detail: Option<&'a str>,
+    at: DateTime<Utc>,
 }
 
 struct ServiceHost {
@@ -430,18 +454,18 @@ impl ServiceHost {
         }
     }
 
-    fn handle_failed(
-        &self,
-        session_id: &str,
-        recovery_chain_id: &str,
-        restart_attempt: u32,
-        failure_state: ServiceState,
-        final_state: ServiceState,
-        disposition: &FailureDisposition,
-        exit_code: Option<i64>,
-        detail: Option<&str>,
-        at: DateTime<Utc>,
-    ) {
+    fn handle_failed(&self, info: FailedPersist<'_>) {
+        let FailedPersist {
+            session_id,
+            recovery_chain_id,
+            restart_attempt,
+            failure_state,
+            final_state,
+            disposition,
+            exit_code,
+            detail,
+            at,
+        } = info;
         let ts = format_ts(at);
         let final_state_raw = service_state_str(final_state);
         let result = self.ctx.db.with_write_txn(|tx| {
@@ -987,17 +1011,17 @@ impl ServiceSupervisorHost for ServiceHost {
                 exit_code,
                 detail,
                 at,
-            } => self.handle_failed(
-                &session_id,
-                &recovery_chain_id,
+            } => self.handle_failed(FailedPersist {
+                session_id: &session_id,
+                recovery_chain_id: &recovery_chain_id,
                 restart_attempt,
                 failure_state,
                 final_state,
-                &disposition,
+                disposition: &disposition,
                 exit_code,
-                detail.as_deref(),
+                detail: detail.as_deref(),
                 at,
-            ),
+            }),
             ServiceSupervisorEvent::StableReset {
                 session_id,
                 recovery_chain_id,
@@ -1054,12 +1078,17 @@ impl ServiceService {
         data_dir: impl Into<PathBuf>,
         components: ServiceComponents,
     ) -> Self {
+        #[cfg(test)]
+        let wait_budget = components.wait_budget;
+        #[cfg(not(test))]
+        let wait_budget: Option<StdDuration> = None;
         let ctx = Arc::new(ServiceHostContext {
             db,
             data_dir: data_dir.into(),
             host: components.host,
             clock: components.clock,
             factory: components.factory,
+            wait_budget,
             listeners: Mutex::new(Vec::new()),
             next_listener_id: AtomicU64::new(1),
         });
@@ -1085,11 +1114,19 @@ impl ServiceService {
             registration_id: registration_id.to_string(),
             service_id: service_id.to_string(),
         });
-        let supervisor = Arc::new(ServiceSupervisor::spawn(
-            host,
-            self.inner.ctx.factory.clone(),
-            self.inner.ctx.clock.clone(),
-        ));
+        let supervisor = Arc::new(match self.inner.ctx.wait_budget {
+            Some(wait_budget) => ServiceSupervisor::spawn_with_wait_budget(
+                host,
+                self.inner.ctx.factory.clone(),
+                self.inner.ctx.clock.clone(),
+                wait_budget,
+            ),
+            None => ServiceSupervisor::spawn(
+                host,
+                self.inner.ctx.factory.clone(),
+                self.inner.ctx.clock.clone(),
+            ),
+        });
         map.insert(registration_id.to_string(), supervisor.clone());
         supervisor
     }
@@ -1235,7 +1272,8 @@ mod tests {
     use crate::domain::service_state::ServiceState;
     use crate::infrastructure::db::ReadRow;
     use crate::protocol::event_parser::{EventKind, ServiceLink, ServiceReadyEvent};
-    use crate::runtime::process_supervisor::{CancelReason, StopMode};
+    use crate::runtime::process_supervisor::test_support::{lock_process_tests, process_alive};
+    use crate::runtime::process_supervisor::{CancelReason, StopMode, JOB_TERMINATED_EXIT_CODE};
     use crate::runtime::service_supervisor::{
         RecoveryNotificationKind, ServiceClock, ServiceLaunchSpec, ServiceProcessFactory,
         ServiceProcessHandle, ServiceProcessObserver, ServiceProcessOutcome,
@@ -1243,7 +1281,8 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use serde_json::{json, Value};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command as ProcessCommand, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -1336,6 +1375,21 @@ mod tests {
             Ok(ServiceProcessOutcome {
                 exit_code: state.exit_code,
                 stop_mode,
+                logging_degraded: false,
+                log_truncated: false,
+            })
+        }
+
+        fn force_terminate(&mut self) -> Result<ServiceProcessOutcome, String> {
+            let mut state = self.shared.state.lock().unwrap();
+            if !state.exited {
+                state.exited = true;
+                state.exit_code = JOB_TERMINATED_EXIT_CODE as i64;
+                state.forced = true;
+            }
+            Ok(ServiceProcessOutcome {
+                exit_code: state.exit_code,
+                stop_mode: Some(StopMode::Terminated),
                 logging_degraded: false,
                 log_truncated: false,
             })
@@ -1527,6 +1581,61 @@ mod tests {
             fs::write(root.join("run.exe"), b"").unwrap();
             Self { root }
         }
+
+        fn service_fixture(label: &str, mode: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("pm-service-pkg-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let exe = canon_plain(&std::env::current_exe().unwrap());
+            let manifest = json!({
+                "manifestVersion": 1,
+                "protocolVersion": "1.0",
+                "id": format!("pm.test.service.{label}"),
+                "name": "Test Service",
+                "version": "1.0.0",
+                "kind": "service",
+                "description": "real fixture service",
+                "entry": {
+                    "executable": exe.to_string_lossy(),
+                    "args": fixture_child_args(),
+                    "workingDirectory": "."
+                }
+            });
+            fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(root.join("fixture_mode.txt"), mode).unwrap();
+            Self { root }
+        }
+    }
+
+    fn canon_plain(path: &Path) -> PathBuf {
+        let text = fs::canonicalize(path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        PathBuf::from(stripped)
+    }
+
+    fn fixture_child_args() -> Vec<String> {
+        vec![
+            "--exact".into(),
+            "runtime::service_supervisor::tests::fixture_entry".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+        ]
+    }
+
+    fn spawn_inert_fixture() -> std::process::Child {
+        let mut command = ProcessCommand::new(canon_plain(&std::env::current_exe().unwrap()));
+        command
+            .args(fixture_child_args())
+            .env("PM_SERVICE_FIXTURE", "inert")
+            .env("PM_SERVICE_FIXTURE_LINGER_MS", "5000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.spawn().expect("spawn unrelated inert fixture")
     }
 
     impl Drop for TempPackage {
@@ -1568,6 +1677,24 @@ mod tests {
 
     impl Harness {
         fn new(label: &str, policy: ServicePolicy) -> Self {
+            Self::with_components(label, policy, |components| components)
+        }
+
+        fn new_with_wait_budget(
+            label: &str,
+            policy: ServicePolicy,
+            wait_budget: StdDuration,
+        ) -> Self {
+            Self::with_components(label, policy, move |components| {
+                components.with_wait_budget(wait_budget)
+            })
+        }
+
+        fn with_components(
+            label: &str,
+            policy: ServicePolicy,
+            customize: impl FnOnce(ServiceComponents) -> ServiceComponents,
+        ) -> Self {
             let env = TempEnv::new(label);
             let pkg = TempPackage::service(label);
             let record = RegistrationService::new(&env.db)
@@ -1579,9 +1706,11 @@ mod tests {
                 .unwrap_or_else(|error| panic!("register {label}: {error}"));
             let clock = Arc::new(TestClock::new(t0()));
             let factory = Arc::new(FakeFactory::new());
-            let components = ServiceComponents::new()
-                .with_clock(clock.clone() as Arc<dyn ServiceClock>)
-                .with_factory(factory.clone() as Arc<dyn ServiceProcessFactory>);
+            let components = customize(
+                ServiceComponents::new()
+                    .with_clock(clock.clone() as Arc<dyn ServiceClock>)
+                    .with_factory(factory.clone() as Arc<dyn ServiceProcessFactory>),
+            );
             let service = ServiceService::new(env.db.clone(), &env.data_dir, components);
             let notifications = Arc::new(Mutex::new(Vec::new()));
             let sink = notifications.clone();
@@ -1643,6 +1772,60 @@ mod tests {
                 panic!("timed out waiting for {label}");
             }
             std::thread::sleep(StdDuration::from_millis(5));
+        }
+    }
+
+    struct RealFixtureHarness {
+        env: TempEnv,
+        _pkg: TempPackage,
+        registration_id: String,
+        service: ServiceService,
+        notifications: Arc<Mutex<Vec<ServiceNotificationRequest>>>,
+    }
+
+    impl RealFixtureHarness {
+        fn new(label: &str, mode: &str, policy: ServicePolicy) -> Self {
+            let env = TempEnv::new(label);
+            let pkg = TempPackage::service_fixture(label, mode);
+            let record = RegistrationService::new(&env.db)
+                .register(
+                    RegisterRequest::new(&pkg.root)
+                        .with_trust_confirmed(true)
+                        .with_service_policy(policy),
+                )
+                .unwrap_or_else(|error| panic!("register real fixture {label}: {error}"));
+            let service =
+                ServiceService::new(env.db.clone(), &env.data_dir, ServiceComponents::new());
+            let notifications = Arc::new(Mutex::new(Vec::new()));
+            let sink = notifications.clone();
+            service.add_notification_listener(Arc::new(move |request| {
+                sink.lock().unwrap().push(request.clone());
+            }));
+            Self {
+                env,
+                _pkg: pkg,
+                registration_id: record.id,
+                service,
+                notifications,
+            }
+        }
+
+        fn snapshot(&self) -> ServiceSnapshot {
+            self.service
+                .snapshot(&self.registration_id)
+                .unwrap()
+                .expect("supervisor snapshot")
+        }
+
+        fn wait_state(&self, expected: ServiceState) -> ServiceSnapshot {
+            wait_until(format!("real fixture state {expected:?}"), || {
+                let snapshot = self.snapshot();
+                if snapshot.state == expected {
+                    Some(snapshot)
+                } else {
+                    None
+                }
+            })
         }
     }
 
@@ -2414,15 +2597,339 @@ mod tests {
             });
             let _ = tx.send(result.is_ok());
         });
-        assert_eq!(
+        assert!(
             rx.recv_timeout(StdDuration::from_secs(2)).unwrap(),
-            true,
             "database writes must proceed while the process is alive"
         );
         assert!(harness.factory.alive(&session_id));
         harness.service.stop(&harness.registration_id).unwrap();
         harness.factory.exit(&session_id, 0);
         harness.wait_state(ServiceState::Stopped);
+    }
+
+    #[test]
+    fn real_process_marker_failure_is_force_terminated_within_budget_and_cleans_context() {
+        let _lock = lock_process_tests();
+        let mut policy = base_policy();
+        policy.stop_grace_seconds = 1;
+        policy.ready_timeout_seconds = 5;
+        let harness = RealFixtureHarness::new("real-marker-fail", "ignore_cancel", policy);
+        let started = harness
+            .service
+            .start_manual(&harness.registration_id)
+            .unwrap();
+        let session_id = started.session_id.clone().unwrap();
+        let ready = harness.wait_state(ServiceState::Ready);
+        let pid = ready.pid.expect("fixture pid");
+        assert!(process_alive(pid), "real fixture should be running");
+        let run_dir = harness.env.data_dir.join("runs").join(&session_id);
+        let context_path = run_dir.join("context.json");
+        assert!(context_path.is_file(), "context.json exists while running");
+        let cancel_file = run_dir.join("cancel.requested");
+        let mut unrelated = spawn_inert_fixture();
+        std::thread::sleep(StdDuration::from_millis(80));
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated fixture should start outside the service job"
+        );
+
+        // Simulate a cancel-marker creation failure: the marker path already
+        // exists after spawn, so writing the cooperative marker must fail.
+        fs::write(&cancel_file, b"external-marker-blocker").unwrap();
+
+        let started_at = Instant::now();
+        let stopping = harness.service.stop(&harness.registration_id).unwrap();
+        assert_eq!(stopping.state, ServiceState::Stopping);
+        let stopped = harness.wait_state(ServiceState::Stopped);
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed < StdDuration::from_secs(5),
+            "forced stop must be bounded even when the fixture ignores cancel and would self-exit at 7 s; took {elapsed:?}"
+        );
+        assert_eq!(stopped.state, ServiceState::Stopped);
+        let rows = sessions(&harness.env.db);
+        let session = rows.last().unwrap();
+        assert_eq!(text(session, "state"), "stopped");
+        assert_eq!(
+            session["exit_code"].as_i64(),
+            Some(JOB_TERMINATED_EXIT_CODE as i64),
+            "owned Job termination code must be recorded"
+        );
+        assert!(
+            !run_dir.exists(),
+            "context and run directory must be scrubbed"
+        );
+        assert!(
+            !process_alive(pid),
+            "service fixture process must be terminated"
+        );
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "terminating the owned job must not kill unrelated processes"
+        );
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+
+        let log_file = harness
+            .env
+            .data_dir
+            .join("logs")
+            .join("services")
+            .join(&session_id)
+            .join("run.log");
+        let log_text = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log_text.contains("service.ready"),
+            "pipes must be drained and log flushed after forced termination: {log_text:?}"
+        );
+        assert!(
+            harness.notifications.lock().unwrap().is_empty(),
+            "manual stop never notifies"
+        );
+    }
+
+    #[test]
+    fn real_process_ignoring_cancel_is_force_terminated_within_budget_and_cleans_context() {
+        let _lock = lock_process_tests();
+        let mut policy = base_policy();
+        policy.stop_grace_seconds = 1;
+        policy.ready_timeout_seconds = 5;
+        let harness = RealFixtureHarness::new("real-ignore-cancel", "ignore_cancel", policy);
+        let started = harness
+            .service
+            .start_manual(&harness.registration_id)
+            .unwrap();
+        let session_id = started.session_id.clone().unwrap();
+        let ready = harness.wait_state(ServiceState::Ready);
+        let pid = ready.pid.expect("fixture pid");
+        assert!(process_alive(pid));
+        let run_dir = harness.env.data_dir.join("runs").join(&session_id);
+        let cancel_file = run_dir.join("cancel.requested");
+
+        let started_at = Instant::now();
+        let stopping = harness.service.stop(&harness.registration_id).unwrap();
+        assert_eq!(stopping.state, ServiceState::Stopping);
+        let marker = fs::read_to_string(&cancel_file).expect("cancel marker written");
+        assert!(
+            marker.contains("\"reason\":\"user\""),
+            "cooperative marker should be created when possible: {marker}"
+        );
+        let stopped = harness.wait_state(ServiceState::Stopped);
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed < StdDuration::from_secs(5),
+            "forced stop must be bounded despite the 7 s fixture self-exit cap; took {elapsed:?}"
+        );
+        assert_eq!(stopped.state, ServiceState::Stopped);
+        let rows = sessions(&harness.env.db);
+        let session = rows.last().unwrap();
+        assert_eq!(text(session, "state"), "stopped");
+        assert_eq!(
+            session["exit_code"].as_i64(),
+            Some(JOB_TERMINATED_EXIT_CODE as i64)
+        );
+        assert!(
+            !run_dir.exists(),
+            "context and run directory must be scrubbed"
+        );
+        assert!(!process_alive(pid), "uncooperative fixture must be dead");
+        let log_file = harness
+            .env
+            .data_dir
+            .join("logs")
+            .join("services")
+            .join(&session_id)
+            .join("run.log");
+        let log_text = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(log_text.contains("service.ready"));
+    }
+
+    #[test]
+    fn dropping_running_service_terminates_process_and_cleans_context_without_hanging() {
+        let _lock = lock_process_tests();
+        let mut policy = base_policy();
+        policy.stop_grace_seconds = 300;
+        policy.ready_timeout_seconds = 5;
+        let harness = RealFixtureHarness::new("real-drop", "ignore_cancel", policy);
+        let started = harness
+            .service
+            .start_manual(&harness.registration_id)
+            .unwrap();
+        let session_id = started.session_id.clone().unwrap();
+        let ready = harness.wait_state(ServiceState::Ready);
+        let pid = ready.pid.expect("fixture pid");
+        assert!(process_alive(pid));
+        let run_dir = harness.env.data_dir.join("runs").join(&session_id);
+        assert!(run_dir.join("context.json").is_file());
+
+        let RealFixtureHarness {
+            env: _env,
+            _pkg,
+            registration_id: _registration_id,
+            service,
+            notifications: _notifications,
+        } = harness;
+        let started_at = Instant::now();
+        drop(service);
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed < StdDuration::from_secs(3),
+            "dropping a running service actor must not hang; took {elapsed:?}"
+        );
+        let deadline = Instant::now() + StdDuration::from_secs(2);
+        while process_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "dropping the service must terminate its process"
+            );
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        assert!(
+            !run_dir.exists(),
+            "shutdown must scrub the service context and run directory"
+        );
+    }
+
+    #[test]
+    fn long_grace_restart_uses_old_policy_deadline_and_creates_new_chain_after_clock_advance() {
+        let mut policy = base_policy();
+        policy.stop_grace_seconds = 300;
+        policy.ready_timeout_seconds = 60;
+        let harness = Harness::new("long-grace-restart", policy);
+        let service = harness.service.clone();
+        let registration_id = harness.registration_id.clone();
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session_a = first.session_id.unwrap();
+        let chain_a = first.recovery_chain_id.unwrap();
+        // New policy is shorter, but the live session keeps the old 300 s grace.
+        harness
+            .env
+            .db
+            .with_write_txn(|tx| {
+                tx.execute(
+                    "UPDATE service_definitions SET stop_grace_seconds = 1
+                     WHERE registration_id = ?1",
+                    rusqlite::params![&registration_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let restarter = service.clone();
+        let reg_for_thread = registration_id.clone();
+        let handle = std::thread::spawn(move || restarter.restart(&reg_for_thread));
+        wait_until("long grace restart stop request".into(), || {
+            let snapshot = service.snapshot(&registration_id).unwrap().unwrap();
+            let reasons = harness.factory.cancel_reasons(&session_a);
+            if snapshot.state == ServiceState::Stopping && reasons.contains(&CancelReason::Restart)
+            {
+                Some(())
+            } else {
+                None
+            }
+        });
+        harness.clock.advance_secs(299);
+        std::thread::sleep(StdDuration::from_millis(80));
+        assert_eq!(
+            harness.snapshot().state,
+            ServiceState::Stopping,
+            "the old policy's 300 s grace must not be shortened by the new policy"
+        );
+        assert_eq!(harness.factory.launch_count(), 1);
+        assert!(!handle.is_finished());
+
+        harness.clock.advance_secs(1);
+        let restarted = handle.join().unwrap().unwrap();
+        assert_eq!(restarted.state, ServiceState::Starting);
+        let session_b = restarted.session_id.unwrap();
+        let chain_b = restarted.recovery_chain_id.unwrap();
+        assert_ne!(session_a, session_b);
+        assert_ne!(chain_a, chain_b);
+        assert_eq!(restarted.restart_attempt, 0);
+        assert_eq!(harness.factory.launch_count(), 2);
+        let rows = sessions(&harness.env.db);
+        assert_eq!(text(&rows[0], "state"), "stopped");
+        assert_eq!(text(&rows[1], "state"), "starting");
+        let context_path = harness
+            .env
+            .data_dir
+            .join("runs")
+            .join(&session_b)
+            .join("context.json");
+        let context: Value =
+            serde_json::from_str(&fs::read_to_string(&context_path).unwrap()).unwrap();
+        assert_eq!(
+            context["cancellation"]["gracePeriodSeconds"], 1,
+            "new session uses the new policy"
+        );
+        assert!(
+            harness.notifications().is_empty(),
+            "manual restart never notifies"
+        );
+
+        service.stop(&registration_id).unwrap();
+        harness.factory.exit(&session_b, 0);
+        harness.wait_state(ServiceState::Stopped);
+    }
+
+    #[test]
+    fn abandoned_restart_timeout_does_not_start_new_chain_later() {
+        let mut policy = base_policy();
+        policy.stop_grace_seconds = 300;
+        let harness = Harness::new_with_wait_budget(
+            "abandoned-restart",
+            policy,
+            StdDuration::from_millis(80),
+        );
+        let service = harness.service.clone();
+        let registration_id = harness.registration_id.clone();
+        let first = service
+            .start(&registration_id, ServiceTrigger::Manual)
+            .unwrap();
+        let session_a = first.session_id.unwrap();
+        let started = Instant::now();
+        let error = service.restart(&registration_id).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            error.message.contains("timed out"),
+            "expected response timeout, got {error:?}"
+        );
+        assert!(
+            elapsed >= StdDuration::from_millis(60),
+            "elapsed {elapsed:?}"
+        );
+        assert!(elapsed < StdDuration::from_secs(2), "elapsed {elapsed:?}");
+        assert_eq!(harness.snapshot().state, ServiceState::Stopping);
+        assert_eq!(harness.factory.launch_count(), 1);
+
+        // The actor eventually force-terminates the old session; because the
+        // caller already received a timeout, the pending restart must not
+        // start a new chain afterwards.
+        harness.clock.advance_secs(300);
+        let stopped = harness.wait_state(ServiceState::Stopped);
+        assert_eq!(stopped.state, ServiceState::Stopped);
+        std::thread::sleep(StdDuration::from_millis(100));
+        let snapshot = harness.snapshot();
+        assert_eq!(snapshot.state, ServiceState::Stopped);
+        assert_eq!(
+            harness.factory.launch_count(),
+            1,
+            "abandoned restart must not start after the caller saw a failure"
+        );
+        assert_eq!(sessions(&harness.env.db).len(), 1);
+        assert_eq!(chains(&harness.env.db).len(), 1);
+        assert!(
+            harness.notifications().is_empty(),
+            "abandoned manual restart must not notify as failure"
+        );
+        let rows = sessions(&harness.env.db);
+        assert_eq!(text(&rows[0], "state"), "stopped");
+        assert_eq!(
+            harness.factory.cancel_reasons(&session_a),
+            vec![CancelReason::Restart]
+        );
     }
 
     #[test]
