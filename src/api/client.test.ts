@@ -1,0 +1,199 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Mock } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
+
+import {
+  IpcErrorException,
+  cancelQueuedRequest,
+  getActivityPage,
+  getAppearanceSettings,
+  getDashboard,
+  getExecutionDetail,
+  getServiceDetail,
+  getShellNavigation,
+  getTaskDetail,
+  markNotificationsRead,
+  parseIpcError,
+  precheckRegistration,
+  registerPackage,
+  restartService,
+  runTask,
+  startService,
+  stopExecution,
+  stopService,
+  stopTaskExecutions,
+  updateAppearanceSettings,
+} from './client'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+
+const invokeMock = invoke as unknown as Mock
+
+describe('typed Tauri client', () => {
+  beforeEach(() => {
+    invokeMock.mockReset()
+  })
+
+  it('binds read commands and forwards their payloads unchanged', async () => {
+    invokeMock.mockResolvedValue({ revision: 7, items: [] })
+
+    const nav = await getShellNavigation()
+    expect(nav).toEqual({ revision: 7, items: [] })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_shell_navigation', undefined)
+
+    await getDashboard()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_dashboard', undefined)
+
+    await getActivityPage()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_activity_page', { query: {} })
+
+    await getActivityPage({ category: 'task', severity: 'error', beforeId: 10, limit: 20, includeRemoved: true })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_activity_page', {
+      query: { category: 'task', severity: 'error', beforeId: 10, limit: 20, includeRemoved: true },
+    })
+
+    await getTaskDetail('reg-task')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_task_detail', { registrationId: 'reg-task' })
+
+    await getServiceDetail('reg-service')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_service_detail', { registrationId: 'reg-service' })
+
+    await getExecutionDetail('exec-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_execution_detail', { executionId: 'exec-1' })
+
+    await getAppearanceSettings()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_appearance_settings', undefined)
+  })
+
+  it('binds appearance, notification, registration and task/service commands', async () => {
+    invokeMock.mockResolvedValue(undefined)
+
+    await updateAppearanceSettings({ theme: 'cyberpunk-2077', density: 'compact' })
+    expect(invokeMock).toHaveBeenLastCalledWith('update_appearance_settings', {
+      request: { theme: 'cyberpunk-2077', density: 'compact' },
+    })
+
+    await markNotificationsRead(42)
+    expect(invokeMock).toHaveBeenLastCalledWith('mark_notifications_read', { throughActivityId: 42 })
+    await markNotificationsRead()
+    expect(invokeMock).toHaveBeenLastCalledWith('mark_notifications_read', { throughActivityId: null })
+
+    await precheckRegistration('G:\\Scripts\\demo')
+    expect(invokeMock).toHaveBeenLastCalledWith('precheck_registration', { directory: 'G:\\Scripts\\demo' })
+
+    const registerRequest = {
+      directory: 'G:\\Scripts\\demo',
+      displayName: 'Demo',
+      trustConfirmed: true,
+      taskPolicy: { overlapPolicy: 'queue_one' as const, maxRetries: 2 },
+    }
+    await registerPackage(registerRequest)
+    expect(invokeMock).toHaveBeenLastCalledWith('register_package', { request: registerRequest })
+
+    await runTask('reg-task', { target: 'alpha' }, 'key-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('run_task', {
+      registrationId: 'reg-task',
+      inputs: { target: 'alpha' },
+      idempotencyKey: 'key-1',
+    })
+    await runTask('reg-task')
+    expect(invokeMock).toHaveBeenLastCalledWith('run_task', {
+      registrationId: 'reg-task',
+      inputs: null,
+      idempotencyKey: null,
+    })
+
+    await stopExecution('exec-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('stop_execution', { executionId: 'exec-1' })
+
+    await stopTaskExecutions('reg-task')
+    expect(invokeMock).toHaveBeenLastCalledWith('stop_task_executions', { registrationId: 'reg-task' })
+
+    await cancelQueuedRequest('req-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('cancel_queued_request', { requestId: 'req-1' })
+
+    await startService('reg-service')
+    expect(invokeMock).toHaveBeenLastCalledWith('start_service', { registrationId: 'reg-service' })
+
+    await stopService('reg-service')
+    expect(invokeMock).toHaveBeenLastCalledWith('stop_service', { registrationId: 'reg-service' })
+
+    await restartService('reg-service')
+    expect(invokeMock).toHaveBeenLastCalledWith('restart_service', { registrationId: 'reg-service' })
+
+    expect(invokeMock).toHaveBeenCalledTimes(13)
+  })
+
+  it('normalizes structured, stringified, and transport errors to IpcErrorException', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'conflict',
+      message: 'request is active',
+      detail: 'active_runs',
+      retryable: true,
+      entityId: 'reg-1',
+      runId: 'run-9',
+    })
+    const structured = await getTaskDetail('reg-1').catch((error: unknown) => error)
+    expect(structured).toBeInstanceOf(IpcErrorException)
+    const typed = structured as IpcErrorException
+    expect(typed.name).toBe('IpcError')
+    expect(typed.message).toBe('request is active')
+    expect(typed.code).toBe('conflict')
+    expect(typed.detail).toBe('active_runs')
+    expect(typed.retryable).toBe(true)
+    expect(typed.entityId).toBe('reg-1')
+    expect(typed.runId).toBe('run-9')
+    expect(typed.toJSON()).toEqual({
+      code: 'conflict',
+      message: 'request is active',
+      detail: 'active_runs',
+      retryable: true,
+      entityId: 'reg-1',
+      runId: 'run-9',
+    })
+
+    invokeMock.mockRejectedValueOnce(
+      JSON.stringify({ code: 'validation', message: 'bad request', detail: 'trust_required', retryable: false }),
+    )
+    const stringified = await cancelQueuedRequest('req-1').catch((error: unknown) => error)
+    expect(stringified).toBeInstanceOf(IpcErrorException)
+    expect((stringified as IpcErrorException).toJSON()).toEqual({
+      code: 'validation',
+      message: 'bad request',
+      detail: 'trust_required',
+      retryable: false,
+    })
+
+    invokeMock.mockRejectedValueOnce(new Error('ipc transport closed'))
+    const transport = await getDashboard().catch((error: unknown) => error)
+    expect(transport).toBeInstanceOf(IpcErrorException)
+    expect((transport as IpcErrorException).toJSON()).toEqual({
+      code: 'internal',
+      message: 'ipc transport closed',
+      retryable: false,
+    })
+  })
+
+  it('parses unknown rejection shapes conservatively', () => {
+    expect(parseIpcError('plain failure')).toEqual({
+      code: 'internal',
+      message: 'plain failure',
+      retryable: false,
+    })
+    expect(parseIpcError('{"code":"not_found","message":"gone"}')).toEqual({
+      code: 'not_found',
+      message: 'gone',
+      retryable: false,
+    })
+    expect(parseIpcError({ code: 'made_up', message: 'unexpected', retryable: true })).toEqual({
+      code: 'internal',
+      message: 'unexpected',
+      retryable: true,
+    })
+    expect(parseIpcError(null)).toEqual({
+      code: 'internal',
+      message: 'null',
+      retryable: false,
+    })
+  })
+})

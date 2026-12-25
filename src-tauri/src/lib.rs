@@ -8,6 +8,7 @@ mod protocol;
 mod runtime;
 
 use bootstrap::lifecycle::{Lifecycle, LifecycleComponents, LifecycleConfig, StartupOutcome};
+use interfaces::tauri::commands::{self, AppState};
 use platform::windows::notifications::NotificationActivation;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,7 +41,27 @@ pub fn run() {
     };
     let setup_lifecycle = lifecycle.clone();
     tauri::Builder::default()
-        .manage(lifecycle)
+        .manage(AppState::new(lifecycle))
+        .invoke_handler(tauri::generate_handler![
+            commands::get_shell_navigation,
+            commands::get_dashboard,
+            commands::get_activity_page,
+            commands::get_task_detail,
+            commands::get_service_detail,
+            commands::get_execution_detail,
+            commands::get_appearance_settings,
+            commands::update_appearance_settings,
+            commands::mark_notifications_read,
+            commands::precheck_registration,
+            commands::register_package,
+            commands::run_task,
+            commands::stop_execution,
+            commands::stop_task_executions,
+            commands::cancel_queued_request,
+            commands::start_service,
+            commands::stop_service,
+            commands::restart_service,
+        ])
         .setup(move |app| {
             let handle = app.handle().clone();
             let listener_handle = handle.clone();
@@ -59,8 +80,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                let lifecycle = window.app_handle().state::<Lifecycle>();
-                if let Err(error) = lifecycle.shutdown() {
+                let lifecycle = window.app_handle().state::<AppState>().lifecycle().shutdown();
+                if let Err(error) = lifecycle {
                     eprintln!("Personal Manager shutdown failed: {error}");
                 }
             }

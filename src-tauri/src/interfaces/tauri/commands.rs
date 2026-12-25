@@ -1,0 +1,1855 @@
+//! Tauri IPC command surface (doc/02 §8.3, §13.1, §17; doc/04 §4).
+//!
+//! Every command is a thin, typed wrapper over the real application services
+//! owned by [`crate::bootstrap::lifecycle::Lifecycle`]: reads go through
+//! [`ReadModels`], writes go through `RegistrationService`, `TaskService` and
+//! `ServiceService`. No command accepts SQL, shell commands or arbitrary
+//! filesystem paths beyond a package directory for precheck/registration.
+//!
+//! Blocking database/process-actor work always runs on Tauri's blocking pool
+//! (`spawn_blocking`) so the webview event loop is never stalled. Errors share
+//! one stable JSON shape ([`IpcError`]) with a machine-readable snake_case
+//! `code`, a human message, a source `detail`, and `retryable`.
+
+use crate::application::read_models::{
+    ActivityPage, ActivityQuery, AllowedAction, AppearanceSettings, DashboardSnapshot,
+    ExecutionCard, ExecutionDetail, NotificationReadState, ReadModelError, ReadModelErrorCode,
+    ReadModels, ReadyLinkDto, ServiceDetail, ShellNavigationSnapshot, TaskDetail,
+    UpdateAppearanceSettingsRequest,
+};
+use crate::application::registration_service::{
+    RegisterRequest, RegistrationError, RegistrationErrorCode, RegistrationPreview,
+    RegistrationRecord, RegistrationService, ServicePolicy, TaskPolicy,
+};
+use crate::application::request_repository::{Principal, RequestReceipt, RequestView};
+use crate::application::service_service::{ServiceError, ServiceErrorCode};
+use crate::application::task_service::{
+    ExecutionSnapshot, SubmitRequest, TaskError, TaskErrorCode,
+};
+use crate::bootstrap::lifecycle::Lifecycle;
+use crate::domain::service_state::ServiceState;
+use crate::infrastructure::db::DbError;
+use crate::protocol::event_parser::ScriptKind;
+use crate::runtime::service_supervisor::{ServiceSnapshot, ServiceTrigger};
+use chrono::SecondsFormat;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------------------
+// IPC error envelope
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcErrorCode {
+    Validation,
+    NotFound,
+    Conflict,
+    Forbidden,
+    Unavailable,
+    IdempotencyUnavailable,
+    Storage,
+    Internal,
+}
+
+impl IpcErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::Forbidden => "forbidden",
+            Self::Unavailable => "unavailable",
+            Self::IdempotencyUnavailable => "idempotency_unavailable",
+            Self::Storage => "storage",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// Unified error returned by every Tauri command (doc/02 §8.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcError {
+    pub code: IpcErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+impl IpcError {
+    pub fn new(code: IpcErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+            retryable: false,
+            entity_id: None,
+            run_id: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    pub fn with_entity(mut self, entity_id: impl Into<String>) -> Self {
+        self.entity_id = Some(entity_id.into());
+        self
+    }
+
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new(IpcErrorCode::Validation, message)
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::new(IpcErrorCode::Storage, message)
+    }
+
+    fn shutting_down() -> Self {
+        Self::new(IpcErrorCode::Unavailable, "application is shutting down")
+            .with_detail("shutting_down")
+    }
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+impl From<tauri::Error> for IpcError {
+    fn from(error: tauri::Error) -> Self {
+        Self::new(IpcErrorCode::Internal, error.to_string()).with_detail("tauri")
+    }
+}
+
+impl From<ReadModelError> for IpcError {
+    fn from(error: ReadModelError) -> Self {
+        let (code, detail) = match error.code {
+            ReadModelErrorCode::Validation => (IpcErrorCode::Validation, "validation"),
+            ReadModelErrorCode::NotFound => (IpcErrorCode::NotFound, "not_found"),
+            ReadModelErrorCode::Storage => (IpcErrorCode::Storage, "storage"),
+        };
+        Self::new(code, error.message).with_detail(detail)
+    }
+}
+
+impl From<TaskError> for IpcError {
+    fn from(error: TaskError) -> Self {
+        let (code, retryable) = match error.code {
+            TaskErrorCode::InvalidArgument | TaskErrorCode::InvalidInput => {
+                (IpcErrorCode::Validation, false)
+            }
+            TaskErrorCode::Forbidden => (IpcErrorCode::Forbidden, false),
+            TaskErrorCode::TargetNotFound | TaskErrorCode::NotFound => {
+                (IpcErrorCode::NotFound, false)
+            }
+            TaskErrorCode::TargetUnavailable => (IpcErrorCode::Unavailable, false),
+            TaskErrorCode::Conflict => (IpcErrorCode::Conflict, true),
+            TaskErrorCode::IdempotencyUnavailable => (IpcErrorCode::IdempotencyUnavailable, false),
+            TaskErrorCode::Storage => (IpcErrorCode::Storage, false),
+            TaskErrorCode::Internal => (IpcErrorCode::Internal, false),
+        };
+        Self::new(code, error.message)
+            .with_detail(error.code.as_str())
+            .retryable(retryable)
+    }
+}
+
+impl From<ServiceError> for IpcError {
+    fn from(error: ServiceError) -> Self {
+        let (code, retryable) = match error.code {
+            ServiceErrorCode::InvalidArgument => (IpcErrorCode::Validation, false),
+            ServiceErrorCode::TargetNotFound => (IpcErrorCode::NotFound, false),
+            ServiceErrorCode::TargetUnavailable => (IpcErrorCode::Unavailable, false),
+            ServiceErrorCode::Conflict => (IpcErrorCode::Conflict, true),
+            ServiceErrorCode::RestartAcceptedPendingConfirmation => (IpcErrorCode::Conflict, true),
+            ServiceErrorCode::Storage => (IpcErrorCode::Storage, false),
+            ServiceErrorCode::Internal => (IpcErrorCode::Internal, false),
+        };
+        Self::new(code, error.message)
+            .with_detail(error.code.as_str())
+            .retryable(retryable)
+    }
+}
+
+fn registration_error_code_str(code: RegistrationErrorCode) -> &'static str {
+    match code {
+        RegistrationErrorCode::InvalidDirectory => "invalid_directory",
+        RegistrationErrorCode::InvalidManifest => "invalid_manifest",
+        RegistrationErrorCode::IncompatibleProtocol => "incompatible_protocol",
+        RegistrationErrorCode::MissingCapability => "missing_capability",
+        RegistrationErrorCode::PackagePathInvalid => "package_path_invalid",
+        RegistrationErrorCode::TrustRequired => "trust_required",
+        RegistrationErrorCode::PathConflict => "path_conflict",
+        RegistrationErrorCode::ManifestIdConflict => "manifest_id_conflict",
+        RegistrationErrorCode::RegistrationNotFound => "registration_not_found",
+        RegistrationErrorCode::RegistrationArchived => "registration_archived",
+        RegistrationErrorCode::IdentityChanged => "identity_changed",
+        RegistrationErrorCode::ActiveRuns => "active_runs",
+        RegistrationErrorCode::InvalidPolicy => "invalid_policy",
+        RegistrationErrorCode::Storage => "storage",
+    }
+}
+
+impl From<RegistrationError> for IpcError {
+    fn from(error: RegistrationError) -> Self {
+        let (code, retryable) = match error.code {
+            RegistrationErrorCode::InvalidDirectory
+            | RegistrationErrorCode::InvalidManifest
+            | RegistrationErrorCode::IncompatibleProtocol
+            | RegistrationErrorCode::MissingCapability
+            | RegistrationErrorCode::PackagePathInvalid
+            | RegistrationErrorCode::TrustRequired
+            | RegistrationErrorCode::InvalidPolicy => (IpcErrorCode::Validation, false),
+            RegistrationErrorCode::PathConflict
+            | RegistrationErrorCode::ManifestIdConflict
+            | RegistrationErrorCode::RegistrationArchived
+            | RegistrationErrorCode::IdentityChanged => (IpcErrorCode::Conflict, false),
+            RegistrationErrorCode::ActiveRuns => (IpcErrorCode::Conflict, true),
+            RegistrationErrorCode::RegistrationNotFound => (IpcErrorCode::NotFound, false),
+            RegistrationErrorCode::Storage => (IpcErrorCode::Storage, false),
+        };
+        let mut mapped = Self::new(code, error.message)
+            .with_detail(registration_error_code_str(error.code))
+            .retryable(retryable);
+        if let Some(conflict) = error.conflicts_with {
+            mapped = mapped.with_entity(conflict);
+        }
+        mapped
+    }
+}
+
+impl From<DbError> for IpcError {
+    fn from(error: DbError) -> Self {
+        let detail = match &error {
+            DbError::Sqlite(_) => "sqlite",
+            DbError::Io(_) => "io",
+            DbError::Migration { .. } => "migration",
+            DbError::PoisonedLock => "poisoned_lock",
+            DbError::Msg(_) => "msg",
+        };
+        Self::storage(error.to_string()).with_detail(detail)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command request / response DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationConflict {
+    pub registration_id: String,
+    pub manifest_id: String,
+    pub path: String,
+}
+
+impl From<crate::application::registration_service::ConflictInfo> for RegistrationConflict {
+    fn from(info: crate::application::registration_service::ConflictInfo) -> Self {
+        Self {
+            registration_id: info.registration_id,
+            manifest_id: info.manifest_id,
+            path: info.path,
+        }
+    }
+}
+
+/// Preview returned by `precheckRegistration`. Deliberately excludes the raw
+/// manifest snapshot (`manifestJson`) — only validated metadata is exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrecheckResult {
+    pub canonical_path: String,
+    pub manifest_id: String,
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub protocol_version: String,
+    pub negotiated_core: String,
+    pub capabilities: Vec<String>,
+    pub missing_optional: Vec<String>,
+    pub package_fingerprint: String,
+    pub requires_trust_confirmation: bool,
+    pub path_conflict: Option<RegistrationConflict>,
+    pub manifest_id_conflict: Option<RegistrationConflict>,
+}
+
+impl From<RegistrationPreview> for PrecheckResult {
+    fn from(preview: RegistrationPreview) -> Self {
+        Self {
+            canonical_path: preview.canonical_path,
+            manifest_id: preview.manifest_id,
+            name: preview.name,
+            version: preview.version,
+            kind: script_kind_str(preview.kind).to_string(),
+            protocol_version: preview.protocol_version,
+            negotiated_core: preview.negotiated_core,
+            capabilities: preview.capabilities,
+            missing_optional: preview.missing_optional,
+            package_fingerprint: preview.package_fingerprint,
+            requires_trust_confirmation: preview.requires_trust_confirmation,
+            path_conflict: preview.path_conflict.map(Into::into),
+            manifest_id_conflict: preview.manifest_id_conflict.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterPackageRequest {
+    pub directory: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub trust_confirmed: bool,
+    #[serde(default)]
+    pub task_policy: Option<TaskPolicy>,
+    #[serde(default)]
+    pub service_policy: Option<ServicePolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterPackageResult {
+    pub registration_id: String,
+    pub manifest_id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub kind: String,
+    pub path: String,
+    pub protocol_version: Option<i64>,
+    pub trusted: bool,
+    pub auto_start: bool,
+    pub available: bool,
+    pub package_generation: i64,
+    pub package_fingerprint: Option<String>,
+    pub negotiation_summary: Option<String>,
+    pub authorization_revision: i64,
+    pub kv_version: i64,
+    pub task_definition_id: Option<String>,
+    pub service_definition_id: Option<String>,
+    pub revision: i64,
+}
+
+impl RegisterPackageResult {
+    fn from_record(record: RegistrationRecord, revision: i64) -> Self {
+        Self {
+            registration_id: record.id,
+            manifest_id: record.manifest_id,
+            name: record.name,
+            version: record.version,
+            kind: script_kind_str(record.kind).to_string(),
+            path: record.path,
+            protocol_version: record.protocol_version,
+            trusted: record.trusted,
+            auto_start: record.auto_start,
+            available: record.available,
+            package_generation: record.package_generation,
+            package_fingerprint: record.package_fingerprint,
+            negotiation_summary: record.negotiation_summary,
+            authorization_revision: record.authorization_revision,
+            kv_version: record.kv_version,
+            task_definition_id: record.task_definition_id,
+            service_definition_id: record.service_definition_id,
+            revision,
+        }
+    }
+}
+
+/// Result of a service start/stop/restart command. The service actor may still
+/// be settling (`starting`, `stopping`, or pending confirmation); callers
+/// re-read `getServiceDetail` for authoritative state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceActionSnapshot {
+    pub revision: i64,
+    pub registration_id: String,
+    pub state: ServiceState,
+    pub session_id: Option<String>,
+    pub recovery_chain_id: Option<String>,
+    pub restart_attempt: u32,
+    pub restart_budget_used: u32,
+    pub remaining_restarts: u32,
+    pub pid: Option<u32>,
+    pub ready_url: Option<String>,
+    pub ready_message: Option<String>,
+    pub ready_links: Vec<ReadyLinkDto>,
+    pub next_restart_at: Option<String>,
+    pub stop_requested: bool,
+}
+
+impl ServiceActionSnapshot {
+    fn from_snapshot(registration_id: &str, snapshot: ServiceSnapshot, revision: i64) -> Self {
+        let (ready_url, ready_message, ready_links) = match snapshot.ready {
+            Some(ready) => (
+                Some(ready.url),
+                ready.message,
+                ready
+                    .links
+                    .into_iter()
+                    .map(|link| ReadyLinkDto {
+                        label: link.label,
+                        url: link.url,
+                    })
+                    .collect(),
+            ),
+            None => (None, None, Vec::new()),
+        };
+        Self {
+            revision,
+            registration_id: registration_id.to_string(),
+            state: snapshot.state,
+            session_id: snapshot.session_id,
+            recovery_chain_id: snapshot.recovery_chain_id,
+            restart_attempt: snapshot.restart_attempt,
+            restart_budget_used: snapshot.restart_budget_used,
+            remaining_restarts: snapshot.remaining_restarts,
+            pid: snapshot.pid,
+            ready_url,
+            ready_message,
+            ready_links,
+            next_restart_at: snapshot
+                .next_restart_at
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            stop_requested: snapshot.stop_requested,
+        }
+    }
+}
+
+fn script_kind_str(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::Task => "task",
+        ScriptKind::Service => "service",
+        ScriptKind::Plugin => "plugin",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared application state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct AppState {
+    lifecycle: Lifecycle,
+    read_models: ReadModels,
+}
+
+impl AppState {
+    pub fn new(lifecycle: Lifecycle) -> Self {
+        let read_models = ReadModels::new(lifecycle.database());
+        Self {
+            lifecycle,
+            read_models,
+        }
+    }
+
+    pub fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
+    }
+
+    // -- Reads --------------------------------------------------------------
+
+    pub fn get_shell_navigation(&self) -> Result<ShellNavigationSnapshot, IpcError> {
+        self.read_models.shell_navigation().map_err(Into::into)
+    }
+
+    pub fn get_dashboard(&self) -> Result<DashboardSnapshot, IpcError> {
+        self.read_models.dashboard().map_err(Into::into)
+    }
+
+    pub fn get_activity_page(&self, query: ActivityQuery) -> Result<ActivityPage, IpcError> {
+        self.read_models
+            .activity_page(&query)
+            .map_err(Into::into)
+    }
+
+    pub fn get_task_detail(&self, registration_id: &str) -> Result<TaskDetail, IpcError> {
+        let mut detail = self.read_models.task_detail(registration_id)?;
+        let tasks = self.lifecycle.task_service();
+        for card in &mut detail.active_executions {
+            if let Some(snapshot) = tasks.get_execution(&card.execution_id)? {
+                apply_execution_snapshot(card, &snapshot);
+            }
+        }
+        detail.next_retry_at = detail
+            .active_executions
+            .iter()
+            .filter_map(|card| card.next_retry_at.clone())
+            .min();
+        if self.lifecycle.is_shutting_down() {
+            deny_allowed_action(
+                &mut detail.allowed_actions,
+                "run",
+                "application is shutting down",
+            );
+        }
+        Ok(detail)
+    }
+
+    pub fn get_service_detail(&self, registration_id: &str) -> Result<ServiceDetail, IpcError> {
+        let mut detail = self.read_models.service_detail(registration_id)?;
+        if self.lifecycle.is_shutting_down() {
+            for action in ["start", "restart"] {
+                deny_allowed_action(
+                    &mut detail.allowed_actions,
+                    action,
+                    "application is shutting down",
+                );
+            }
+        }
+        Ok(detail)
+    }
+
+    pub fn get_execution_detail(&self, execution_id: &str) -> Result<ExecutionDetail, IpcError> {
+        let mut detail = self.read_models.execution_detail(execution_id)?;
+        if let Some(snapshot) = self.lifecycle.task_service().get_execution(execution_id)? {
+            apply_execution_snapshot(&mut detail.execution, &snapshot);
+        }
+        Ok(detail)
+    }
+
+    pub fn get_appearance_settings(&self) -> Result<AppearanceSettings, IpcError> {
+        self.read_models.appearance_settings().map_err(Into::into)
+    }
+
+    // -- Writes -------------------------------------------------------------
+
+    pub fn update_appearance_settings(
+        &self,
+        request: UpdateAppearanceSettingsRequest,
+    ) -> Result<AppearanceSettings, IpcError> {
+        self.read_models
+            .update_appearance_settings(&request)
+            .map_err(Into::into)
+    }
+
+    pub fn mark_notifications_read(
+        &self,
+        through_activity_id: Option<i64>,
+    ) -> Result<NotificationReadState, IpcError> {
+        self.read_models
+            .mark_notifications_read(through_activity_id)
+            .map_err(Into::into)
+    }
+
+    pub fn precheck_registration(&self, directory: &str) -> Result<PrecheckResult, IpcError> {
+        let db = self.lifecycle.database();
+        let preview = RegistrationService::new(&db)
+            .precheck(Path::new(directory))
+            .map_err(IpcError::from)?;
+        Ok(preview.into())
+    }
+
+    pub fn register_package(
+        &self,
+        request: RegisterPackageRequest,
+    ) -> Result<RegisterPackageResult, IpcError> {
+        let db = self.lifecycle.database();
+        let register = RegisterRequest {
+            directory: PathBuf::from(&request.directory),
+            display_name: request.display_name,
+            trust_confirmed: request.trust_confirmed,
+            task_policy: request.task_policy,
+            service_policy: request.service_policy,
+        };
+        let record = RegistrationService::new(&db)
+            .register(register)
+            .map_err(IpcError::from)?;
+        let revision = db.current_revision().map_err(IpcError::from)?;
+        Ok(RegisterPackageResult::from_record(record, revision))
+    }
+
+    pub fn run_task(
+        &self,
+        registration_id: &str,
+        inputs: Option<Value>,
+        idempotency_key: Option<String>,
+    ) -> Result<RequestReceipt, IpcError> {
+        if self.lifecycle.is_shutting_down() {
+            return Err(IpcError::shutting_down());
+        }
+        let inputs: Map<String, Value> = match inputs {
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(IpcError::validation("inputs must be a JSON object")
+                    .with_detail("invalid_inputs"))
+            }
+            None => Map::new(),
+        };
+        let mut request = SubmitRequest::new(registration_id, Principal::user("local-user"))
+            .with_inputs(inputs);
+        if let Some(key) = idempotency_key {
+            request = request.with_idempotency_key(key);
+        }
+        self.lifecycle.submit_task(request).map_err(IpcError::from)
+    }
+
+    pub fn stop_execution(&self, execution_id: &str) -> Result<ExecutionSnapshot, IpcError> {
+        self.lifecycle
+            .task_service()
+            .stop_execution(execution_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn stop_task_executions(
+        &self,
+        registration_id: &str,
+    ) -> Result<Vec<ExecutionSnapshot>, IpcError> {
+        self.lifecycle
+            .task_service()
+            .stop_all_for_registration(registration_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn cancel_queued_request(&self, request_id: &str) -> Result<RequestView, IpcError> {
+        self.lifecycle
+            .task_service()
+            .cancel_request(request_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn start_service(&self, registration_id: &str) -> Result<ServiceActionSnapshot, IpcError> {
+        if self.lifecycle.is_shutting_down() {
+            return Err(IpcError::shutting_down());
+        }
+        let snapshot = self
+            .lifecycle
+            .start_service(registration_id, ServiceTrigger::Manual)
+            .map_err(IpcError::from)?;
+        let revision = self
+            .lifecycle
+            .database()
+            .current_revision()
+            .map_err(IpcError::from)?;
+        Ok(ServiceActionSnapshot::from_snapshot(
+            registration_id,
+            snapshot,
+            revision,
+        ))
+    }
+
+    pub fn stop_service(&self, registration_id: &str) -> Result<ServiceActionSnapshot, IpcError> {
+        let snapshot = self
+            .lifecycle
+            .service_service()
+            .stop(registration_id)
+            .map_err(IpcError::from)?;
+        let revision = self
+            .lifecycle
+            .database()
+            .current_revision()
+            .map_err(IpcError::from)?;
+        Ok(ServiceActionSnapshot::from_snapshot(
+            registration_id,
+            snapshot,
+            revision,
+        ))
+    }
+
+    pub fn restart_service(
+        &self,
+        registration_id: &str,
+    ) -> Result<ServiceActionSnapshot, IpcError> {
+        if self.lifecycle.is_shutting_down() {
+            return Err(IpcError::shutting_down());
+        }
+        let snapshot = self
+            .lifecycle
+            .service_service()
+            .restart(registration_id)
+            .map_err(IpcError::from)?;
+        let revision = self
+            .lifecycle
+            .database()
+            .current_revision()
+            .map_err(IpcError::from)?;
+        Ok(ServiceActionSnapshot::from_snapshot(
+            registration_id,
+            snapshot,
+            revision,
+        ))
+    }
+}
+
+fn deny_allowed_action(actions: &mut [AllowedAction], action: &str, reason: &str) {
+    if let Some(entry) = actions
+        .iter_mut()
+        .find(|entry| entry.action == action && entry.allowed)
+    {
+        entry.allowed = false;
+        entry.reason = Some(reason.to_string());
+    }
+}
+
+fn apply_execution_snapshot(card: &mut ExecutionCard, snapshot: &ExecutionSnapshot) {
+    card.status = snapshot.status;
+    card.attempt = snapshot.attempt;
+    card.run_id = snapshot.run_id.clone();
+    card.started_at = snapshot.started_at.clone();
+    card.finished_at = snapshot.finished_at.clone();
+    card.next_retry_at = snapshot.next_retry_at.clone();
+    card.exit_code = snapshot.exit_code;
+    card.stage = snapshot.stage.clone();
+    card.progress = snapshot.progress.clone();
+    card.failure_reason = snapshot.failure_reason();
+}
+
+// ---------------------------------------------------------------------------
+// Async Tauri command wrappers
+// ---------------------------------------------------------------------------
+
+async fn run_blocking<T, F>(
+    state: tauri::State<'_, AppState>,
+    task: F,
+) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, IpcError> + Send + 'static,
+{
+    let app = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || task(&app))
+        .await
+        .map_err(IpcError::from)?
+}
+
+#[tauri::command]
+pub async fn get_shell_navigation(
+    state: tauri::State<'_, AppState>,
+) -> Result<ShellNavigationSnapshot, IpcError> {
+    run_blocking(state, |app| app.get_shell_navigation()).await
+}
+
+#[tauri::command]
+pub async fn get_dashboard(
+    state: tauri::State<'_, AppState>,
+) -> Result<DashboardSnapshot, IpcError> {
+    run_blocking(state, |app| app.get_dashboard()).await
+}
+
+#[tauri::command]
+pub async fn get_activity_page(
+    state: tauri::State<'_, AppState>,
+    query: ActivityQuery,
+) -> Result<ActivityPage, IpcError> {
+    run_blocking(state, move |app| app.get_activity_page(query)).await
+}
+
+#[tauri::command]
+pub async fn get_task_detail(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<TaskDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_task_detail(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_service_detail(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<ServiceDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_service_detail(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_execution_detail(
+    state: tauri::State<'_, AppState>,
+    execution_id: String,
+) -> Result<ExecutionDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_execution_detail(&execution_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_appearance_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<AppearanceSettings, IpcError> {
+    run_blocking(state, |app| app.get_appearance_settings()).await
+}
+
+#[tauri::command]
+pub async fn update_appearance_settings(
+    state: tauri::State<'_, AppState>,
+    request: UpdateAppearanceSettingsRequest,
+) -> Result<AppearanceSettings, IpcError> {
+    run_blocking(state, move |app| app.update_appearance_settings(request)).await
+}
+
+#[tauri::command]
+pub async fn mark_notifications_read(
+    state: tauri::State<'_, AppState>,
+    through_activity_id: Option<i64>,
+) -> Result<NotificationReadState, IpcError> {
+    run_blocking(state, move |app| {
+        app.mark_notifications_read(through_activity_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn precheck_registration(
+    state: tauri::State<'_, AppState>,
+    directory: String,
+) -> Result<PrecheckResult, IpcError> {
+    run_blocking(state, move |app| app.precheck_registration(&directory)).await
+}
+
+#[tauri::command]
+pub async fn register_package(
+    state: tauri::State<'_, AppState>,
+    request: RegisterPackageRequest,
+) -> Result<RegisterPackageResult, IpcError> {
+    run_blocking(state, move |app| app.register_package(request)).await
+}
+
+#[tauri::command]
+pub async fn run_task(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    inputs: Option<Value>,
+    idempotency_key: Option<String>,
+) -> Result<RequestReceipt, IpcError> {
+    run_blocking(state, move |app| {
+        app.run_task(&registration_id, inputs, idempotency_key)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stop_execution(
+    state: tauri::State<'_, AppState>,
+    execution_id: String,
+) -> Result<ExecutionSnapshot, IpcError> {
+    run_blocking(state, move |app| app.stop_execution(&execution_id)).await
+}
+
+#[tauri::command]
+pub async fn stop_task_executions(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<Vec<ExecutionSnapshot>, IpcError> {
+    run_blocking(state, move |app| {
+        app.stop_task_executions(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_queued_request(
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+) -> Result<RequestView, IpcError> {
+    run_blocking(state, move |app| app.cancel_queued_request(&request_id)).await
+}
+
+#[tauri::command]
+pub async fn start_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<ServiceActionSnapshot, IpcError> {
+    run_blocking(state, move |app| app.start_service(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn stop_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<ServiceActionSnapshot, IpcError> {
+    run_blocking(state, move |app| app.stop_service(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn restart_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<ServiceActionSnapshot, IpcError> {
+    run_blocking(state, move |app| app.restart_service(&registration_id)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::read_models::SummaryKind;
+    use crate::application::task_service::{
+        AttemptJob, Clock, ExecutorError, ExecutorOutcome, RunControl, ScriptExecutor,
+    };
+    use crate::bootstrap::lifecycle::{LifecycleComponents, LifecycleConfig, StartupOutcome};
+    use crate::domain::types::OverlapPolicy;
+    use crate::platform::windows::credentials::{
+        CredentialError, RequestKeyStore, SecretProtector,
+    };
+    use crate::platform::windows::notifications::{
+        DesktopNotification, DesktopNotificationSink,
+    };
+    use crate::platform::windows::SingleInstance;
+    use crate::protocol::event_parser::{EventKind, ServiceLink, ServiceReadyEvent};
+    use crate::runtime::process_supervisor::{CancelReason, StopMode};
+    use crate::runtime::service_supervisor::{
+        ServiceLaunchSpec, ServiceProcessFactory, ServiceProcessHandle, ServiceProcessObserver,
+        ServiceProcessOutcome,
+    };
+    use chrono::{DateTime, Utc};
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration as StdDuration, Instant};
+    use uuid::Uuid;
+
+    fn t0() -> DateTime<Utc> {
+        "2026-01-01T00:00:00Z".parse().unwrap()
+    }
+
+    struct TestClock {
+        now: Mutex<DateTime<Utc>>,
+    }
+
+    impl TestClock {
+        fn new(now: DateTime<Utc>) -> Self {
+            Self {
+                now: Mutex::new(now),
+            }
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.now.lock().unwrap()
+        }
+    }
+
+    struct PlainProtector;
+
+    impl SecretProtector for PlainProtector {
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+            Ok(plaintext.to_vec())
+        }
+
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+            Ok(ciphertext.to_vec())
+        }
+    }
+
+    struct TempRoot {
+        path: PathBuf,
+    }
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("pm-commands-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.path.join("data")
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct TempPackage {
+        root: PathBuf,
+    }
+
+    impl TempPackage {
+        fn task(label: &str) -> Self {
+            Self::with_manifest(
+                label,
+                json!({
+                    "manifestVersion": 1,
+                    "protocolVersion": "1.0",
+                    "id": format!("pm.test.commands.{label}"),
+                    "name": "Commands Task",
+                    "version": "1.0.0",
+                    "kind": "task",
+                    "entry": {
+                        "executable": "./run.exe",
+                        "args": ["--fixture"],
+                        "workingDirectory": "."
+                    }
+                }),
+            )
+        }
+
+        fn service(label: &str) -> Self {
+            Self::with_manifest(
+                label,
+                json!({
+                    "manifestVersion": 1,
+                    "protocolVersion": "1.0",
+                    "id": format!("pm.test.commands.{label}"),
+                    "name": "Commands Service",
+                    "version": "1.0.0",
+                    "kind": "service",
+                    "entry": {
+                        "executable": "./run.exe",
+                        "args": ["--fixture"],
+                        "workingDirectory": "."
+                    }
+                }),
+            )
+        }
+
+        fn with_manifest(label: &str, manifest: Value) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "pm-commands-pkg-{label}-{}",
+                Uuid::new_v4()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(root.join("run.exe"), b"").unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for TempPackage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[derive(Default)]
+    struct InstanceBus {
+        claimed: AtomicBool,
+    }
+
+    struct FakeSingleInstance {
+        bus: Arc<InstanceBus>,
+    }
+
+    impl SingleInstance for FakeSingleInstance {
+        fn try_acquire_primary(&self) -> Result<bool, String> {
+            Ok(!self.bus.claimed.swap(true, Ordering::SeqCst))
+        }
+
+        fn forward_activation(
+            &self,
+            _activation: &crate::platform::windows::notifications::NotificationActivation,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn take_forwarded_activations(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    struct FakeSink;
+
+    impl DesktopNotificationSink for FakeSink {
+        fn show(&self, _notification: &DesktopNotification) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    enum TaskBehavior {
+        WaitCancel { started: std::sync::mpsc::Sender<()> },
+    }
+
+    struct ScriptedExecutor {
+        behaviors: Mutex<HashMap<String, TaskBehavior>>,
+    }
+
+    impl ScriptedExecutor {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                behaviors: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn set_behavior(&self, task_id: &str, behavior: TaskBehavior) {
+            self.behaviors
+                .lock()
+                .unwrap()
+                .insert(task_id.to_string(), behavior);
+        }
+    }
+
+    impl ScriptExecutor for ScriptedExecutor {
+        fn execute(
+            &self,
+            job: AttemptJob,
+            control: Arc<RunControl>,
+            on_started: &(dyn Fn() + Send + Sync),
+        ) -> Result<ExecutorOutcome, ExecutorError> {
+            let behavior = self.behaviors.lock().unwrap().remove(&job.task_id);
+            on_started();
+            match behavior {
+                Some(TaskBehavior::WaitCancel { started }) => {
+                    let _ = started.send(());
+                    loop {
+                        if control.cancel_reason().is_some() {
+                            return Ok(ExecutorOutcome::Exited { exit_code: 0 });
+                        }
+                        std::thread::sleep(StdDuration::from_millis(5));
+                    }
+                }
+                None => Ok(ExecutorOutcome::Exited { exit_code: 0 }),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeServiceProcessShared {
+        observer: ServiceProcessObserver,
+        state: Arc<Mutex<FakeProcessState>>,
+    }
+
+    struct FakeProcessState {
+        exited: bool,
+        exit_code: i64,
+        forced: bool,
+    }
+
+    impl FakeServiceProcessShared {
+        fn emit_ready(&self, url: &str) {
+            (self.observer)(EventKind::ServiceReady(ServiceReadyEvent {
+                url: url.to_string(),
+                message: Some("ready".to_string()),
+                links: vec![ServiceLink {
+                    label: "Open".to_string(),
+                    url: url.to_string(),
+                }],
+            }));
+        }
+    }
+
+    struct FakeServiceProcess {
+        shared: FakeServiceProcessShared,
+    }
+
+    impl ServiceProcessHandle for FakeServiceProcess {
+        fn pid(&self) -> u32 {
+            7000
+        }
+
+        fn wait_for_exit(&mut self, _timeout: StdDuration) -> Result<Option<i64>, String> {
+            let state = self.shared.state.lock().unwrap();
+            Ok(state.exited.then_some(state.exit_code))
+        }
+
+        fn request_cancel(&mut self, _reason: CancelReason) -> Result<(), String> {
+            let mut state = self.shared.state.lock().unwrap();
+            if !state.exited {
+                state.exited = true;
+                state.exit_code = 0;
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<ServiceProcessOutcome, String> {
+            let mut state = self.shared.state.lock().unwrap();
+            if !state.exited {
+                state.exited = true;
+                state.exit_code = 0;
+                state.forced = true;
+            }
+            Ok(ServiceProcessOutcome {
+                exit_code: state.exit_code,
+                stop_mode: Some(if state.forced {
+                    StopMode::Terminated
+                } else {
+                    StopMode::Graceful
+                }),
+                logging_degraded: false,
+                log_truncated: false,
+            })
+        }
+
+        fn force_terminate(&mut self) -> Result<ServiceProcessOutcome, String> {
+            let mut state = self.shared.state.lock().unwrap();
+            state.exited = true;
+            state.exit_code = 0xC000_013A;
+            state.forced = true;
+            Ok(ServiceProcessOutcome {
+                exit_code: state.exit_code,
+                stop_mode: Some(StopMode::Terminated),
+                logging_degraded: false,
+                log_truncated: false,
+            })
+        }
+    }
+
+    struct FakeServiceFactory {
+        next_pid: AtomicU32,
+        processes: Mutex<Vec<FakeServiceProcessShared>>,
+    }
+
+    impl FakeServiceFactory {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                next_pid: AtomicU32::new(7000),
+                processes: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn latest(&self) -> FakeServiceProcessShared {
+            self.processes
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("fake service process")
+        }
+    }
+
+    impl ServiceProcessFactory for FakeServiceFactory {
+        fn launch(
+            &self,
+            _spec: ServiceLaunchSpec,
+            observer: ServiceProcessObserver,
+        ) -> Result<Box<dyn ServiceProcessHandle>, String> {
+            let _ = self.next_pid.fetch_add(1, Ordering::SeqCst);
+            let shared = FakeServiceProcessShared {
+                observer,
+                state: Arc::new(Mutex::new(FakeProcessState {
+                    exited: false,
+                    exit_code: 0,
+                    forced: false,
+                })),
+            };
+            self.processes.lock().unwrap().push(shared.clone());
+            Ok(Box::new(FakeServiceProcess { shared }))
+        }
+    }
+
+    struct TestEnv {
+        app: AppState,
+        lifecycle: Lifecycle,
+        factory: Arc<FakeServiceFactory>,
+        executor: Arc<ScriptedExecutor>,
+        _root: TempRoot,
+    }
+
+    impl TestEnv {
+        fn new(label: &str) -> Self {
+            let root = TempRoot::new(label);
+            let data_dir = root.data_dir();
+            fs::create_dir_all(&data_dir).unwrap();
+            let clock = Arc::new(TestClock::new(t0()));
+            let sink = Arc::new(FakeSink);
+            let executor = ScriptedExecutor::new();
+            let factory = FakeServiceFactory::new();
+            let components = LifecycleComponents::production(&data_dir)
+                .with_clock(clock.clone())
+                .with_single_instance(Arc::new(FakeSingleInstance {
+                    bus: Arc::new(InstanceBus::default()),
+                }))
+                .with_notification_sink(sink)
+                .with_task_executor(executor.clone())
+                .with_service_factory(factory.clone())
+                .with_key_store(Arc::new(RequestKeyStore::with_protector(
+                    data_dir.join("request_dedup.key"),
+                    Arc::new(PlainProtector),
+                )));
+            let config = LifecycleConfig::new(&data_dir)
+                .with_scheduler_auto_tick(false)
+                .with_activation_auto_poll(false);
+            let lifecycle = match Lifecycle::start(config, components, None).unwrap() {
+                StartupOutcome::Started(lifecycle) => lifecycle,
+                other => panic!("expected started lifecycle, got {other:?}"),
+            };
+            let app = AppState::new(lifecycle.clone());
+            Self {
+                app,
+                lifecycle,
+                factory,
+                executor,
+                _root: root,
+            }
+        }
+
+        fn register_task(&self, package: &TempPackage, overlap: OverlapPolicy) -> (String, String) {
+            let result = self
+                .app
+                .register_package(RegisterPackageRequest {
+                    directory: package.root.to_string_lossy().into_owned(),
+                    display_name: Some("Commands Task".to_string()),
+                    trust_confirmed: true,
+                    task_policy: Some(TaskPolicy {
+                        overlap_policy: overlap,
+                        max_parallel_executions: 1,
+                        ..TaskPolicy::default()
+                    }),
+                    service_policy: None,
+                })
+                .unwrap();
+            result.task_definition_id.clone().map_or_else(
+                || panic!("missing task definition id"),
+                |task_id| (result.registration_id, task_id),
+            )
+        }
+
+        fn register_service(&self, package: &TempPackage, policy: ServicePolicy) -> String {
+            self.app
+                .register_package(RegisterPackageRequest {
+                    directory: package.root.to_string_lossy().into_owned(),
+                    display_name: Some("Commands Service".to_string()),
+                    trust_confirmed: true,
+                    task_policy: None,
+                    service_policy: Some(policy),
+                })
+                .unwrap()
+                .registration_id
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = self.lifecycle.shutdown();
+        }
+    }
+
+    fn wait_until<T>(label: &str, mut condition: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + StdDuration::from_secs(5);
+        loop {
+            if let Some(value) = condition() {
+                return value;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for {label}");
+            }
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+    }
+
+    fn action<'a>(actions: &'a [AllowedAction], name: &str) -> &'a AllowedAction {
+        actions
+            .iter()
+            .find(|entry| entry.action == name)
+            .unwrap_or_else(|| panic!("missing allowed action `{name}`"))
+    }
+
+    // -- Error mapping ------------------------------------------------------
+
+    #[test]
+    fn ipc_error_mapping_is_stable_and_preserves_source_detail() {
+        let validation: IpcError = TaskError::invalid_input("bad inputs").into();
+        assert_eq!(validation.code, IpcErrorCode::Validation);
+        assert_eq!(validation.detail.as_deref(), Some("invalid_input"));
+        assert!(!validation.retryable);
+
+        let task_conflict: IpcError =
+            TaskError::conflict("request already queued in another slot").into();
+        assert_eq!(task_conflict.code, IpcErrorCode::Conflict);
+        assert!(task_conflict.retryable);
+
+        let pending: IpcError = ServiceError::new(
+            ServiceErrorCode::RestartAcceptedPendingConfirmation,
+            "restart accepted; pending confirmation",
+        )
+        .into();
+        assert_eq!(pending.code, IpcErrorCode::Conflict);
+        assert!(pending.retryable);
+        assert_eq!(
+            pending.detail.as_deref(),
+            Some("restart_accepted_pending_confirmation")
+        );
+
+        let service_conflict: IpcError = ServiceError::conflict("already running").into();
+        assert_eq!(service_conflict.code, IpcErrorCode::Conflict);
+        assert!(service_conflict.retryable);
+
+        let trust: IpcError = RegistrationError {
+            code: RegistrationErrorCode::TrustRequired,
+            message: "trust must be confirmed".to_string(),
+            conflicts_with: None,
+            missing: Vec::new(),
+        }
+        .into();
+        assert_eq!(trust.code, IpcErrorCode::Validation);
+        assert_eq!(trust.detail.as_deref(), Some("trust_required"));
+        assert!(!trust.retryable);
+
+        let active: IpcError = RegistrationError {
+            code: RegistrationErrorCode::ActiveRuns,
+            message: "active runs prevent archive".to_string(),
+            conflicts_with: None,
+            missing: Vec::new(),
+        }
+        .into();
+        assert_eq!(active.code, IpcErrorCode::Conflict);
+        assert!(active.retryable);
+        assert_eq!(active.detail.as_deref(), Some("active_runs"));
+
+        let conflict: IpcError = RegistrationError {
+            code: RegistrationErrorCode::PathConflict,
+            message: "already registered".to_string(),
+            conflicts_with: Some("reg-1".to_string()),
+            missing: Vec::new(),
+        }
+        .into();
+        assert_eq!(conflict.code, IpcErrorCode::Conflict);
+        assert!(!conflict.retryable);
+        assert_eq!(conflict.entity_id.as_deref(), Some("reg-1"));
+
+        let not_found: IpcError = ReadModelError::not_found("missing").into();
+        assert_eq!(not_found.code, IpcErrorCode::NotFound);
+        assert_eq!(not_found.detail.as_deref(), Some("not_found"));
+
+        let storage: IpcError = DbError::Msg("disk full".to_string()).into();
+        assert_eq!(storage.code, IpcErrorCode::Storage);
+        assert_eq!(storage.detail.as_deref(), Some("msg"));
+        assert_eq!(storage.message, "disk full");
+    }
+
+    // -- Appearance / notifications ----------------------------------------
+
+    #[test]
+    fn appearance_and_notification_commands_validate_and_round_trip() {
+        let env = TestEnv::new("appearance");
+
+        let defaults = env.app.get_appearance_settings().unwrap();
+        assert_eq!(defaults.theme, "system");
+        assert_eq!(defaults.preferred_light_theme, "notion-linear");
+        assert_eq!(defaults.preferred_dark_theme, "cyberpunk-2077");
+        assert_eq!(defaults.density, "comfortable");
+
+        let initial_revision = defaults.revision;
+        let updated = env
+            .app
+            .update_appearance_settings(UpdateAppearanceSettingsRequest {
+                theme: Some("cyberpunk-2077".to_string()),
+                preferred_light_theme: Some("notion-linear".to_string()),
+                preferred_dark_theme: Some("notion-linear".to_string()),
+                density: Some("compact".to_string()),
+            })
+            .unwrap();
+        assert_eq!(updated.theme, "cyberpunk-2077");
+        assert_eq!(updated.preferred_dark_theme, "notion-linear");
+        assert_eq!(updated.density, "compact");
+        assert!(updated.revision > initial_revision);
+
+        let error = env
+            .app
+            .update_appearance_settings(UpdateAppearanceSettingsRequest {
+                theme: Some("plugin:evil:theme".to_string()),
+                density: Some("ultra".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::Validation);
+        assert_eq!(error.detail.as_deref(), Some("validation"));
+
+        let after = env.app.get_appearance_settings().unwrap();
+        assert_eq!(after, updated, "invalid batch must not be partially written");
+
+        let read_state = env.app.mark_notifications_read(Some(0)).unwrap();
+        assert_eq!(read_state.read_through_id, 0);
+        assert_eq!(read_state.unread_notification_count, 0);
+        assert_eq!(read_state.latest_notification_id, None);
+    }
+
+    // -- Registration precheck / trust -------------------------------------
+
+    #[test]
+    fn precheck_and_register_require_trust_and_preserve_conflict_details() {
+        let env = TestEnv::new("registration");
+        let pkg = TempPackage::task("precheck");
+
+        let precheck = env
+            .app
+            .precheck_registration(&pkg.root.to_string_lossy())
+            .unwrap();
+        assert_eq!(precheck.kind, "task");
+        assert_eq!(precheck.name, "Commands Task");
+        assert_eq!(precheck.version, "1.0.0");
+        assert!(precheck.requires_trust_confirmation);
+        assert!(precheck.path_conflict.is_none());
+        assert!(precheck.manifest_id_conflict.is_none());
+        // Raw manifest snapshot / executable details are not exposed.
+        let json = serde_json::to_value(&precheck).unwrap();
+        assert!(json.get("manifestJson").is_none());
+
+        let request: RegisterPackageRequest = serde_json::from_value(json!({
+            "directory": pkg.root.to_string_lossy(),
+            "displayName": "Custom Task Name",
+            "trustConfirmed": false,
+            "taskPolicy": { "maxRetries": 2 }
+        }))
+        .unwrap();
+        assert_eq!(request.task_policy.as_ref().unwrap().max_retries, 2);
+        assert_eq!(
+            request.task_policy.as_ref().unwrap().retry_interval_seconds,
+            30,
+            "partial taskPolicy must fall back to documented defaults"
+        );
+
+        let denied = env.app.register_package(request).unwrap_err();
+        assert_eq!(denied.code, IpcErrorCode::Validation);
+        assert_eq!(denied.detail.as_deref(), Some("trust_required"));
+
+        let registered = env
+            .app
+            .register_package(RegisterPackageRequest {
+                directory: pkg.root.to_string_lossy().into_owned(),
+                display_name: Some("Custom Task Name".to_string()),
+                trust_confirmed: true,
+                task_policy: Some(TaskPolicy {
+                    max_retries: 2,
+                    overlap_policy: OverlapPolicy::QueueOne,
+                    ..TaskPolicy::default()
+                }),
+                service_policy: None,
+            })
+            .unwrap();
+        assert_eq!(registered.name, "Custom Task Name");
+        assert_eq!(registered.kind, "task");
+        assert!(registered.trusted && registered.available);
+        assert!(registered.task_definition_id.is_some());
+        assert!(registered.service_definition_id.is_none());
+
+        let duplicate = env
+            .app
+            .register_package(RegisterPackageRequest {
+                directory: pkg.root.to_string_lossy().into_owned(),
+                display_name: None,
+                trust_confirmed: true,
+                task_policy: None,
+                service_policy: None,
+            })
+            .unwrap_err();
+        assert_eq!(duplicate.code, IpcErrorCode::Conflict);
+        assert_eq!(duplicate.detail.as_deref(), Some("path_conflict"));
+        assert_eq!(
+            duplicate.entity_id.as_deref(),
+            Some(registered.registration_id.as_str())
+        );
+        assert!(!duplicate.retryable);
+    }
+
+    // -- Task vertical slice ------------------------------------------------
+
+    #[test]
+    fn task_commands_cover_run_queue_cancel_stop_and_details() {
+        let env = TestEnv::new("task");
+        let pkg = TempPackage::task("queue");
+        let (registration_id, task_definition_id) =
+            env.register_task(&pkg, OverlapPolicy::QueueOne);
+        env.executor.set_behavior(
+            &task_definition_id,
+            TaskBehavior::WaitCancel {
+                started: std::sync::mpsc::channel().0,
+            },
+        );
+
+        let receipt = env
+            .app
+            .run_task(
+                &registration_id,
+                Some(json!({})),
+                Some("key-1".to_string()),
+            )
+            .unwrap();
+        assert_eq!(receipt.outcome, crate::domain::request_state::RequestOutcome::Started);
+        let execution_id = receipt.execution_id.clone().expect("execution id");
+        wait_until("execution becomes active", || {
+            let detail = env.app.get_task_detail(&registration_id).ok()?;
+            detail
+                .active_executions
+                .iter()
+                .any(|card| card.execution_id == execution_id)
+                .then_some(())
+        });
+
+        // Navigation/dashboard surface the active task.
+        let nav = env.app.get_shell_navigation().unwrap();
+        assert_eq!(nav.items.len(), 1);
+        assert_eq!(nav.items[0].id, registration_id);
+        assert_eq!(nav.items[0].kind, "task");
+        assert_eq!(nav.items[0].summary_kind, SummaryKind::Running);
+        assert_eq!(nav.items[0].active_count, 1);
+        assert!(!nav.items[0].queued);
+
+        // Invalid inputs are rejected before hitting the service.
+        let bad_inputs = env
+            .app
+            .run_task(&registration_id, Some(json!(["not-an-object"])), None)
+            .unwrap_err();
+        assert_eq!(bad_inputs.code, IpcErrorCode::Validation);
+        assert_eq!(bad_inputs.detail.as_deref(), Some("invalid_inputs"));
+
+        // Second submit takes the single queue slot.
+        let queued = env
+            .app
+            .run_task(&registration_id, None, Some("key-2".to_string()))
+            .unwrap();
+        assert_eq!(queued.outcome, crate::domain::request_state::RequestOutcome::Queued);
+        let queued_request_id = queued.request_id.clone();
+
+        let detail = env.app.get_task_detail(&registration_id).unwrap();
+        assert_eq!(detail.registration_id, registration_id);
+        assert_eq!(detail.task_definition_id, task_definition_id);
+        assert_eq!(detail.name, "Commands Task");
+        assert_eq!(detail.active_executions.len(), 1);
+        assert_eq!(detail.active_executions[0].execution_id, execution_id);
+        assert!(detail.active_executions[0].stage.is_none());
+        assert_eq!(detail.queued_one.as_ref().unwrap().request_id, queued_request_id);
+        assert!(detail.allowed_actions.iter().any(|a| a.action == "run" && a.allowed));
+        assert!(action(&detail.allowed_actions, "stopExecution").allowed);
+        assert!(!action(&detail.allowed_actions, "stopAll").allowed);
+        assert!(action(&detail.allowed_actions, "cancelQueued").allowed);
+
+        // Execution detail is enriched from TaskService and lists attempts/artifacts honestly.
+        let execution_detail = env.app.get_execution_detail(&execution_id).unwrap();
+        assert_eq!(execution_detail.registration_id, registration_id);
+        assert_eq!(
+            execution_detail.execution.execution_id,
+            execution_id
+        );
+        assert_eq!(execution_detail.execution.stage, None);
+        assert_eq!(execution_detail.attempts.len(), 1);
+        assert!(execution_detail.artifacts.is_empty());
+        assert!(execution_detail.ui_blocks.is_empty());
+        assert!(execution_detail.protocol_warnings.is_empty());
+
+        // Cancel the queued request; allowed actions update accordingly.
+        let cancelled = env.app.cancel_queued_request(&queued_request_id).unwrap();
+        assert_eq!(
+            cancelled.status,
+            crate::domain::request_state::RequestStatus::Cancelled
+        );
+        let detail = env.app.get_task_detail(&registration_id).unwrap();
+        assert!(detail.queued_one.is_none());
+        assert!(!action(&detail.allowed_actions, "cancelQueued").allowed);
+
+        // Stop the running execution and wait for terminal state.
+        let stopping = env.app.stop_execution(&execution_id).unwrap();
+        assert_eq!(stopping.execution_id, execution_id);
+        wait_until("execution cancelled", || {
+            let execution = env
+                .app
+                .get_execution_detail(&execution_id)
+                .ok()?
+                .execution;
+            (execution.status == crate::domain::types::ExecutionState::Cancelled).then_some(())
+        });
+        let detail = env.app.get_task_detail(&registration_id).unwrap();
+        assert!(detail.active_executions.is_empty());
+        assert!(!action(&detail.allowed_actions, "stopExecution").allowed);
+
+        // Unknown / non-task ids use the unified NotFound shape.
+        let missing = env.app.get_task_detail("missing-id").unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+        let missing = env.app.stop_execution("missing-exec").unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+    }
+
+    #[test]
+    fn stop_task_executions_stops_all_active_and_queued_work() {
+        let env = TestEnv::new("task-stop-all");
+        let pkg = TempPackage::task("stop-all");
+        let (registration_id, task_definition_id) =
+            env.register_task(&pkg, OverlapPolicy::QueueOne);
+        env.executor.set_behavior(
+            &task_definition_id,
+            TaskBehavior::WaitCancel {
+                started: std::sync::mpsc::channel().0,
+            },
+        );
+        let first = env.app.run_task(&registration_id, None, None).unwrap();
+        let second = env.app.run_task(&registration_id, None, None).unwrap();
+        assert!(second.outcome == crate::domain::request_state::RequestOutcome::Queued);
+
+        let snapshots = env.app.stop_task_executions(&registration_id).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(
+            snapshots[0].execution_id,
+            first.execution_id.clone().unwrap()
+        );
+
+        wait_until("all executions terminal", || {
+            let detail = env.app.get_task_detail(&registration_id).ok()?;
+            (detail.active_executions.is_empty() && detail.queued_one.is_none()).then_some(())
+        });
+        let detail = env.app.get_task_detail(&registration_id).unwrap();
+        assert_eq!(detail.summary_kind, SummaryKind::Idle);
+        assert!(!action(&detail.allowed_actions, "stopAll").allowed);
+    }
+
+    // -- Service vertical slice --------------------------------------------
+
+    #[test]
+    fn service_commands_cover_start_ready_restart_stop_and_detail() {
+        let env = TestEnv::new("service");
+        let pkg = TempPackage::service("lifecycle");
+        let registration_id = env.register_service(
+            &pkg,
+            ServicePolicy {
+                auto_start: false,
+                ..ServicePolicy::default()
+            },
+        );
+
+        let detail = env.app.get_service_detail(&registration_id).unwrap();
+        assert_eq!(detail.registration_id, registration_id);
+        assert_eq!(detail.summary_kind, SummaryKind::Idle);
+        assert_eq!(detail.state, ServiceState::Stopped);
+        assert!(!action(&detail.allowed_actions, "stop").allowed);
+        assert!(action(&detail.allowed_actions, "start").allowed);
+        assert!(action(&detail.allowed_actions, "restart").allowed);
+
+        let started = env.app.start_service(&registration_id).unwrap();
+        assert_eq!(started.registration_id, registration_id);
+        assert!(started.revision >= detail.revision);
+
+        let process = wait_until("service process launched", || {
+            let process = env.factory.latest();
+            let running = {
+                let state = process.state.lock().unwrap();
+                !state.exited
+            };
+            running.then_some(process)
+        });
+        process.emit_ready("http://127.0.0.1:43123/");
+
+        let ready = wait_until("service ready detail", || {
+            let detail = env.app.get_service_detail(&registration_id).ok()?;
+            (detail.state == ServiceState::Ready).then_some(detail)
+        });
+        assert_eq!(ready.summary_kind, SummaryKind::Running);
+        assert_eq!(
+            ready.ready_url.as_deref(),
+            Some("http://127.0.0.1:43123/")
+        );
+        assert_eq!(ready.ready_links.len(), 1);
+        assert_eq!(ready.ready_links[0].url, "http://127.0.0.1:43123/");
+        assert!(action(&ready.allowed_actions, "stop").allowed);
+        assert!(!action(&ready.allowed_actions, "start").allowed);
+        assert!(action(&ready.allowed_actions, "restart").allowed);
+        let ready_session_id = ready.current_session.as_ref().unwrap().session_id.clone();
+
+        // Restart yields a new session that becomes ready again.
+        let restarted = env.app.restart_service(&registration_id).unwrap();
+        assert_eq!(restarted.registration_id, registration_id);
+        let next_process = wait_until("restart launched new process", || {
+            let processes = env.factory.processes.lock().unwrap();
+            if processes.len() >= 2 {
+                Some(processes.last().unwrap().clone())
+            } else {
+                None
+            }
+        });
+        next_process.emit_ready("http://127.0.0.1:43124/");
+
+        let ready_again = wait_until("restarted service ready", || {
+            let detail = env.app.get_service_detail(&registration_id).ok()?;
+            let new_session = detail
+                .current_session
+                .as_ref()
+                .is_some_and(|session| session.session_id != ready_session_id);
+            (detail.state == ServiceState::Ready && new_session).then_some(detail)
+        });
+        assert_eq!(
+            ready_again.ready_url.as_deref(),
+            Some("http://127.0.0.1:43124/")
+        );
+        assert!(env.app.get_shell_navigation().unwrap().items[0].summary_kind
+            == SummaryKind::Running);
+
+        // Stop and wait until settled.
+        let stopped = env.app.stop_service(&registration_id).unwrap();
+        assert_eq!(stopped.registration_id, registration_id);
+        assert!(matches!(
+            stopped.state,
+            ServiceState::Stopping | ServiceState::Stopped
+        ));
+
+        let stopped_detail = wait_until("service stopped detail", || {
+            let detail = env.app.get_service_detail(&registration_id).ok()?;
+            (detail.state == ServiceState::Stopped).then_some(detail)
+        });
+        assert_eq!(stopped_detail.summary_kind, SummaryKind::Idle);
+        assert!(stopped_detail.ready_url.is_none());
+        assert!(action(&stopped_detail.allowed_actions, "start").allowed);
+        assert!(!action(&stopped_detail.allowed_actions, "stop").allowed);
+
+        // Records service activity with a navigable route and unread state.
+        let activity = env
+            .app
+            .get_activity_page(ActivityQuery::default())
+            .unwrap();
+        assert!(!activity.items.is_empty());
+        assert!(activity.items.iter().any(|item| {
+            item.category == crate::application::read_models::ActivityCategory::Service
+                && item.registration_id.as_deref() == Some(registration_id.as_str())
+                && item.navigate_to.as_deref()
+                    == Some(format!("/services/{registration_id}").as_str())
+        }));
+        assert!(activity.items.iter().filter(|item| {
+            item.category == crate::application::read_models::ActivityCategory::Service
+        }).all(|item| item.registration_id.as_deref() == Some(registration_id.as_str())));
+
+        // Errors map cleanly.
+        let missing = env.app.start_service("missing-service").unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+    }
+
+    // -- Shutdown gate ------------------------------------------------------
+
+    #[test]
+    fn shutdown_gates_task_and_service_start_actions() {
+        let env = TestEnv::new("shutdown-gate");
+        let task_pkg = TempPackage::task("shutdown-task");
+        let (task_registration_id, _) =
+            env.register_task(&task_pkg, OverlapPolicy::Skip);
+        let service_pkg = TempPackage::service("shutdown-service");
+        let service_registration_id = env.register_service(&service_pkg, ServicePolicy::default());
+
+        env.lifecycle.shutdown().unwrap();
+
+        let run_error = env.app.run_task(&task_registration_id, None, None).unwrap_err();
+        assert_eq!(run_error.code, IpcErrorCode::Unavailable);
+        assert_eq!(run_error.detail.as_deref(), Some("shutting_down"));
+
+        let start_error = env.app.start_service(&service_registration_id).unwrap_err();
+        assert_eq!(start_error.code, IpcErrorCode::Unavailable);
+        assert_eq!(start_error.detail.as_deref(), Some("shutting_down"));
+
+        let restart_error = env.app.restart_service(&service_registration_id).unwrap_err();
+        assert_eq!(restart_error.code, IpcErrorCode::Unavailable);
+        assert_eq!(restart_error.detail.as_deref(), Some("shutting_down"));
+
+        let task_detail = env.app.get_task_detail(&task_registration_id).unwrap();
+        let run = action(&task_detail.allowed_actions, "run");
+        assert!(!run.allowed);
+        assert_eq!(run.reason.as_deref(), Some("application is shutting down"));
+
+        let service_detail = env.app.get_service_detail(&service_registration_id).unwrap();
+        for name in ["start", "restart"] {
+            let entry = action(&service_detail.allowed_actions, name);
+            assert!(!entry.allowed);
+            assert_eq!(entry.reason.as_deref(), Some("application is shutting down"));
+        }
+    }
+}

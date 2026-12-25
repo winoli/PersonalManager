@@ -1,0 +1,850 @@
+/**
+ * Typed Tauri IPC bridge for Personal Manager (doc/02 §8.3, §13.1, §17).
+ *
+ * Every function maps 1:1 to a `#[tauri::command]` in
+ * `src-tauri/src/interfaces/tauri/commands.rs` and every DTO mirrors the Rust
+ * serialization (`camelCase` fields, `snake_case` enums). Nothing here fakes
+ * data or talks to SQLite directly: in the browser test environment
+ * `@tauri-apps/api/core` is mocked; in the packaged desktop app it invokes the
+ * real command surface.
+ */
+import { invoke } from '@tauri-apps/api/core'
+import type { InvokeArgs } from '@tauri-apps/api/core'
+
+// ---------------------------------------------------------------------------
+// Shared enums / value objects
+// ---------------------------------------------------------------------------
+
+export type SummaryKind =
+  | 'unavailable'
+  | 'stopping'
+  | 'running'
+  | 'waiting'
+  | 'attention'
+  | 'idle'
+
+export type ExecutionState =
+  | 'starting'
+  | 'running'
+  | 'waiting_retry'
+  | 'stopping'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'interrupted'
+
+export type AttemptState =
+  | 'created'
+  | 'starting'
+  | 'running'
+  | 'stopping'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'interrupted'
+
+export type FailureReason =
+  | 'non_zero_exit'
+  | 'spawn_failed'
+  | 'timed_out'
+  | 'user_cancelled'
+  | 'client_interrupted'
+
+export type ServiceState =
+  | 'stopped'
+  | 'starting'
+  | 'ready'
+  | 'running_not_ready'
+  | 'start_failed'
+  | 'crashed'
+  | 'waiting_restart'
+  | 'stopping'
+  | 'restart_failed'
+
+export type OverlapPolicy = 'skip' | 'queue_one' | 'parallel'
+
+export type RegistrationKind = 'task' | 'service' | 'plugin'
+
+export type RequestOutcome = 'started' | 'queued' | 'skipped'
+
+export type RequestStatus = 'queued' | 'started' | 'replaced' | 'cancelled' | 'skipped'
+
+export type RequestReason =
+  | 'overlap'
+  | 'parallel_limit'
+  | 'user'
+  | 'shutdown'
+  | 'recovery'
+  | 'authorization_changed'
+  | 'package_changed'
+  | 'validation_failed'
+
+export type ActivityCategory =
+  | 'task'
+  | 'service'
+  | 'plugin'
+  | 'gateway'
+  | 'notify'
+  | 'protocol'
+  | 'system'
+
+export type ActivitySeverity = 'info' | 'warning' | 'error'
+
+export type GatewayNavStatus = 'ready' | 'idle' | 'error'
+
+export type BuiltInThemeId = 'notion-linear' | 'cyberpunk-2077'
+export type ThemePreference = 'system' | BuiltInThemeId
+export type Density = 'comfortable' | 'compact'
+
+export type RecoveryChainState = 'active' | 'waiting_restart' | 'restart_failed' | 'cancelled'
+
+export interface ReadyLink {
+  label: string
+  url: string
+}
+
+export interface AllowedAction {
+  action: string
+  allowed: boolean
+  reason?: string
+}
+
+export interface StageInfo {
+  phase?: string
+  message?: string
+}
+
+export interface ProgressInfo {
+  current: number
+  total: number | null
+  message?: string
+}
+
+export type ScheduleSpec =
+  | { type: 'daily'; localTime: string; timeZone: string }
+  | { type: 'weekly'; localTime: string; weekday: string; timeZone: string }
+  | { type: 'interval'; anchorAt: string; periodSecs: number }
+  | { type: 'cron'; expression: string; timeZone: string }
+
+// ---------------------------------------------------------------------------
+// Error envelope
+// ---------------------------------------------------------------------------
+
+export type IpcErrorCode =
+  | 'validation'
+  | 'not_found'
+  | 'conflict'
+  | 'forbidden'
+  | 'unavailable'
+  | 'idempotency_unavailable'
+  | 'storage'
+  | 'internal'
+
+export interface IpcError {
+  code: IpcErrorCode
+  message: string
+  detail?: string
+  retryable: boolean
+  entityId?: string
+  runId?: string
+}
+
+const IPC_ERROR_CODES: readonly IpcErrorCode[] = [
+  'validation',
+  'not_found',
+  'conflict',
+  'forbidden',
+  'unavailable',
+  'idempotency_unavailable',
+  'storage',
+  'internal',
+]
+
+export function isIpcErrorCode(value: unknown): value is IpcErrorCode {
+  return typeof value === 'string' && (IPC_ERROR_CODES as readonly string[]).includes(value)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeIpcErrorPayload(payload: Record<string, unknown>): IpcError {
+  const code = isIpcErrorCode(payload.code) ? payload.code : 'internal'
+  const message =
+    typeof payload.message === 'string' && payload.message.length > 0
+      ? payload.message
+      : 'unknown IPC error'
+  const error: IpcError = {
+    code,
+    message,
+    retryable: payload.retryable === true,
+  }
+  if (typeof payload.detail === 'string' && payload.detail.length > 0) {
+    error.detail = payload.detail
+  }
+  if (typeof payload.entityId === 'string' && payload.entityId.length > 0) {
+    error.entityId = payload.entityId
+  }
+  if (typeof payload.runId === 'string' && payload.runId.length > 0) {
+    error.runId = payload.runId
+  }
+  return error
+}
+
+/**
+ * Normalizes whatever Tauri rejected with (serialized `IpcError` object,
+ * JSON string, transport `Error`, or anything else) into the stable envelope.
+ */
+export function parseIpcError(error: unknown): IpcError {
+  if (typeof error === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(error)
+      if (isRecord(parsed)) {
+        return normalizeIpcErrorPayload(parsed)
+      }
+    } catch {
+      // Not JSON: fall through to a transport-level internal error.
+    }
+    return { code: 'internal', message: error, retryable: false }
+  }
+  if (error instanceof IpcErrorException) {
+    return error.toJSON()
+  }
+  if (isRecord(error)) {
+    return normalizeIpcErrorPayload(error)
+  }
+  if (error instanceof Error) {
+    return { code: 'internal', message: error.message, retryable: false }
+  }
+  return { code: 'internal', message: String(error), retryable: false }
+}
+
+/** Error thrown by every client function; carries the typed IPC envelope. */
+export class IpcErrorException extends Error implements IpcError {
+  readonly code: IpcErrorCode
+  readonly retryable: boolean
+  readonly detail?: string
+  readonly entityId?: string
+  readonly runId?: string
+
+  constructor(payload: IpcError) {
+    super(payload.message)
+    this.name = 'IpcError'
+    this.code = payload.code
+    this.retryable = payload.retryable
+    this.detail = payload.detail
+    this.entityId = payload.entityId
+    this.runId = payload.runId
+    Object.setPrototypeOf(this, new.target.prototype)
+  }
+
+  toJSON(): IpcError {
+    const payload: IpcError = {
+      code: this.code,
+      message: this.message,
+      retryable: this.retryable,
+    }
+    if (this.detail !== undefined) payload.detail = this.detail
+    if (this.entityId !== undefined) payload.entityId = this.entityId
+    if (this.runId !== undefined) payload.runId = this.runId
+    return payload
+  }
+}
+
+async function call<T>(command: string, args?: InvokeArgs): Promise<T> {
+  try {
+    return await invoke<T>(command, args)
+  } catch (error) {
+    throw new IpcErrorException(parseIpcError(error))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Read-model DTOs
+// ---------------------------------------------------------------------------
+
+export interface NavigationItem {
+  id: string
+  kind: RegistrationKind
+  manifestId: string
+  name: string
+  available: boolean
+  summaryKind: SummaryKind
+  /** Active executions (tasks) or 1 for a running-like service session. */
+  activeCount: number
+  queued: boolean
+  attention: boolean
+}
+
+export interface PluginSidebarEntry {
+  registrationId: string
+  viewId: string
+  title: string
+  icon: string | null
+  order: number | null
+  available: boolean
+}
+
+export interface GatewayNavSummary {
+  status: GatewayNavStatus
+  activeAlerts: number
+}
+
+export interface ShellNavigationSnapshot {
+  revision: number
+  items: NavigationItem[]
+  pluginSidebarEntries: PluginSidebarEntry[]
+  gatewayNav: GatewayNavSummary
+  unreadNotificationCount: number
+  latestNotificationId: number | null
+}
+
+export interface ExecutionCard {
+  executionId: string
+  requestId: string
+  registrationId: string
+  status: ExecutionState
+  attempt: number
+  runId: string | null
+  triggerType: string | null
+  principalType: string | null
+  principalId: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  nextRetryAt: string | null
+  exitCode: number | null
+  failureReason: FailureReason | null
+  /** Redacted request digest: key names only, never raw input values. */
+  inputsSummary: string | null
+  stage: StageInfo | null
+  progress: ProgressInfo | null
+}
+
+export interface TaskSchedule {
+  scheduleId: string | null
+  spec: ScheduleSpec | null
+  enabled: boolean
+  lastOccurrenceUtc: string | null
+  nextOccurrenceUtc: string | null
+}
+
+export interface ScheduleSummary {
+  scheduleId: string
+  registrationId: string
+  taskName: string
+  spec: ScheduleSpec
+  enabled: boolean
+  nextOccurrenceUtc: string | null
+}
+
+export interface DashboardService {
+  registrationId: string
+  name: string
+  summaryKind: SummaryKind
+  state: ServiceState
+  sessionId: string | null
+  pid: number | null
+  startedAt: string | null
+  readyUrl: string | null
+  readyLinks: ReadyLink[]
+  restartAttempt: number
+  restartBudgetUsed: number
+  remainingRestarts: number
+  nextRestartAt: string | null
+}
+
+export interface DashboardSummary {
+  activeTaskCount: number
+  activeExecutionCount: number
+  readyServiceCount: number
+  attentionCount: number
+  nextScheduledAt: string | null
+}
+
+export interface DashboardSnapshot {
+  revision: number
+  summary: DashboardSummary
+  activeExecutions: ExecutionCard[]
+  services: DashboardService[]
+  nextScheduled: ScheduleSummary[]
+  recentActivity: ActivityItem[]
+  /** Plugin dashboard widgets: no contribution storage yet. */
+  dashboardWidgets: unknown[]
+}
+
+export interface ActivityItem {
+  id: number
+  category: ActivityCategory
+  severity: ActivitySeverity
+  entityType: string
+  entityId: string
+  registrationId: string | null
+  kind: string
+  message: string
+  createdAt: string
+  navigateTo: string | null
+  payload: unknown | null
+}
+
+export interface ActivityQuery {
+  category?: ActivityCategory | null
+  severity?: ActivitySeverity | null
+  /** Inclusive lower bound on `createdAt` (RFC 3339 UTC string). */
+  from?: string | null
+  /** Inclusive upper bound on `createdAt` (RFC 3339 UTC string). */
+  to?: string | null
+  /** Cursor: only activities with `id < beforeId` are returned. */
+  beforeId?: number | null
+  limit?: number | null
+  includeRemoved?: boolean
+}
+
+export interface ActivityPage {
+  revision: number
+  items: ActivityItem[]
+  nextCursor: number | null
+  unreadNotifications: number
+  latestNotificationId: number | null
+}
+
+export interface NotificationReadState {
+  revision: number
+  readThroughId: number
+  unreadNotificationCount: number
+  latestNotificationId: number | null
+}
+
+export interface TaskPolicyDto {
+  timeoutSeconds: number | null
+  maxRetries: number
+  retryIntervalSeconds: number
+  stopGraceSeconds: number
+  overlapPolicy: OverlapPolicy
+  maxParallelExecutions: number
+}
+
+/** Partial task policy accepted by `registerPackage`; omitted fields use documented defaults. */
+export type TaskPolicyInput = Partial<TaskPolicyDto>
+
+export interface ServicePolicyDto {
+  autoStart: boolean
+  readyTimeoutSeconds: number
+  maxRestarts: number
+  restartBackoffSeconds: number[]
+  autoRestartEnabled: boolean
+  stableResetSeconds: number
+  stopGraceSeconds: number
+}
+
+/** Partial service policy accepted by `registerPackage`; omitted fields use documented defaults. */
+export type ServicePolicyInput = Partial<ServicePolicyDto>
+
+export interface QueuedRequestCard {
+  requestId: string
+  registrationId: string
+  queuedAt: string
+  triggerType: string
+  principalType: string
+  principalId: string
+  inputsSummary: string | null
+}
+
+export interface ExecutionResultDto {
+  executionId: string
+  requestId: string
+  status: ExecutionState
+  attempt: number
+  startedAt: string | null
+  finishedAt: string | null
+  exitCode: number | null
+  failureReason: FailureReason | null
+  summary: string | null
+}
+
+export interface TaskDetail {
+  revision: number
+  registrationId: string
+  taskDefinitionId: string
+  kind: string
+  manifestId: string
+  name: string
+  version: string | null
+  packagePath: string
+  available: boolean
+  trusted: boolean
+  summaryKind: SummaryKind
+  policy: TaskPolicyDto
+  /** Manifest `inputs[]` spec objects in declaration order. */
+  inputSpecs: unknown[]
+  schedule: TaskSchedule
+  activeExecutions: ExecutionCard[]
+  queuedOne: QueuedRequestCard | null
+  nextRetryAt: string | null
+  recentResult: ExecutionResultDto | null
+  /** Not persisted in the v1.3 schema yet. */
+  lastManualInputs: unknown | null
+  /** Not persisted in the v1.3 schema yet. */
+  scheduledInputs: unknown | null
+  /** Script AI gateway policy: phase 4.2+. */
+  aiPolicy: unknown | null
+  /** Future `allowedInputRootsJson`. */
+  allowedInputRoots: string[]
+  contributedTabs: unknown[]
+  contributedActions: unknown[]
+  allowedActions: AllowedAction[]
+}
+
+export interface AttemptDto {
+  attemptId: string
+  /** Alias of `attemptId` for the run-scoped APIs. */
+  runId: string
+  attemptNo: number
+  state: AttemptState
+  exitCode: number | null
+  failureReason: FailureReason | null
+  startedAt: string | null
+  finishedAt: string | null
+  /** Whether the per-attempt log file still exists on disk. */
+  logAvailable: boolean
+  summary: string | null
+  resultsTruncated: boolean
+}
+
+export interface ArtifactDto {
+  id: string
+  runId: string | null
+  kind: string
+  path: string
+  label: string | null
+  description: string | null
+  available: boolean
+  truncated: boolean
+  createdAt: string
+}
+
+export interface StructuredEventDto {
+  id: number
+  seq: number
+  eventType: string
+  payload: unknown
+  createdAt: string
+}
+
+export interface ExecutionDetail {
+  revision: number
+  execution: ExecutionCard
+  taskName: string
+  registrationId: string
+  attempts: AttemptDto[]
+  artifacts: ArtifactDto[]
+  structuredEvents: StructuredEventDto[]
+  /** PMSP 1.2 declarative `ui.blocks` results: not persisted yet. */
+  uiBlocks: unknown[]
+  /** Protocol warnings tied to this execution: not persisted yet. */
+  protocolWarnings: unknown[]
+}
+
+export interface RecoveryChainDto {
+  chainId: string
+  state: RecoveryChainState
+  restartAttempt: number
+  restartBudgetUsed: number
+  nextRestartAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ServiceSessionDto {
+  sessionId: string
+  state: ServiceState
+  triggerType: string
+  callerId: string | null
+  pid: number | null
+  startedAt: string | null
+  readyAt: string | null
+  finishedAt: string | null
+  exitCode: number | null
+  summary: string | null
+  recoveryChainId: string | null
+  readyUrl: string | null
+  readyMessage: string | null
+  readyLinks: ReadyLink[]
+}
+
+export interface ServiceDetail {
+  revision: number
+  registrationId: string
+  serviceDefinitionId: string
+  kind: string
+  manifestId: string
+  name: string
+  version: string | null
+  packagePath: string
+  available: boolean
+  trusted: boolean
+  summaryKind: SummaryKind
+  state: ServiceState
+  policy: ServicePolicyDto
+  currentSession: ServiceSessionDto | null
+  lastSession: ServiceSessionDto | null
+  recentSessions: ServiceSessionDto[]
+  recoveryChain: RecoveryChainDto | null
+  restartAttempt: number
+  restartBudgetUsed: number
+  remainingRestarts: number
+  nextRestartAt: string | null
+  readyUrl: string | null
+  readyMessage: string | null
+  readyLinks: ReadyLink[]
+  /** Script AI gateway policy: phase 4.2+. */
+  aiPolicy: unknown | null
+  contributedTabs: unknown[]
+  contributedActions: unknown[]
+  allowedActions: AllowedAction[]
+}
+
+export interface AppearanceSettings {
+  revision: number
+  theme: ThemePreference
+  preferredLightTheme: BuiltInThemeId
+  preferredDarkTheme: BuiltInThemeId
+  density: Density
+}
+
+export interface UpdateAppearanceSettingsRequest {
+  theme?: ThemePreference | null
+  preferredLightTheme?: BuiltInThemeId | null
+  preferredDarkTheme?: BuiltInThemeId | null
+  density?: Density | null
+}
+
+// ---------------------------------------------------------------------------
+// Command request / response DTOs
+// ---------------------------------------------------------------------------
+
+export interface RegistrationConflict {
+  registrationId: string
+  manifestId: string
+  path: string
+}
+
+/** Preview returned by `precheckRegistration` (no raw manifest snapshot). */
+export interface PrecheckResult {
+  canonicalPath: string
+  manifestId: string
+  name: string
+  version: string
+  kind: RegistrationKind
+  protocolVersion: string
+  negotiatedCore: string
+  capabilities: string[]
+  missingOptional: string[]
+  packageFingerprint: string
+  requiresTrustConfirmation: boolean
+  pathConflict: RegistrationConflict | null
+  manifestIdConflict: RegistrationConflict | null
+}
+
+export interface RegisterPackageRequest {
+  directory: string
+  displayName?: string | null
+  trustConfirmed?: boolean
+  taskPolicy?: TaskPolicyInput | null
+  servicePolicy?: ServicePolicyInput | null
+}
+
+export interface RegisterPackageResult {
+  registrationId: string
+  manifestId: string
+  name: string
+  version: string | null
+  kind: RegistrationKind
+  path: string
+  protocolVersion: number | null
+  trusted: boolean
+  autoStart: boolean
+  available: boolean
+  packageGeneration: number
+  packageFingerprint: string | null
+  negotiationSummary: string | null
+  authorizationRevision: number
+  kvVersion: number
+  taskDefinitionId: string | null
+  serviceDefinitionId: string | null
+  revision: number
+}
+
+export interface RequestReceipt {
+  requestId: string
+  outcome: RequestOutcome
+  executionId?: string
+}
+
+export interface RequestView {
+  requestId: string
+  registrationId: string
+  status: RequestStatus
+  createdAt: string
+  updatedAt: string
+  executionId?: string
+  reason?: RequestReason
+}
+
+export interface ExecutionSnapshot {
+  requestId: string
+  executionId: string
+  registrationId: string
+  revision: number
+  status: ExecutionState
+  attempt: number
+  runId: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  nextRetryAt: string | null
+  exitCode: number | null
+  stage: StageInfo | null
+  progress: ProgressInfo | null
+}
+
+/** Result of service start/stop/restart; re-read `getServiceDetail` for authority. */
+export interface ServiceActionSnapshot {
+  revision: number
+  registrationId: string
+  state: ServiceState
+  sessionId: string | null
+  recoveryChainId: string | null
+  restartAttempt: number
+  restartBudgetUsed: number
+  remainingRestarts: number
+  pid: number | null
+  readyUrl: string | null
+  readyMessage: string | null
+  readyLinks: ReadyLink[]
+  nextRestartAt: string | null
+  stopRequested: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Typed command bindings
+// ---------------------------------------------------------------------------
+
+export const IPC_COMMANDS = {
+  getShellNavigation: 'get_shell_navigation',
+  getDashboard: 'get_dashboard',
+  getActivityPage: 'get_activity_page',
+  getTaskDetail: 'get_task_detail',
+  getServiceDetail: 'get_service_detail',
+  getExecutionDetail: 'get_execution_detail',
+  getAppearanceSettings: 'get_appearance_settings',
+  updateAppearanceSettings: 'update_appearance_settings',
+  markNotificationsRead: 'mark_notifications_read',
+  precheckRegistration: 'precheck_registration',
+  registerPackage: 'register_package',
+  runTask: 'run_task',
+  stopExecution: 'stop_execution',
+  stopTaskExecutions: 'stop_task_executions',
+  cancelQueuedRequest: 'cancel_queued_request',
+  startService: 'start_service',
+  stopService: 'stop_service',
+  restartService: 'restart_service',
+} as const
+
+export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS]
+
+// -- Reads ----------------------------------------------------------------
+
+export function getShellNavigation(): Promise<ShellNavigationSnapshot> {
+  return call<ShellNavigationSnapshot>(IPC_COMMANDS.getShellNavigation)
+}
+
+export function getDashboard(): Promise<DashboardSnapshot> {
+  return call<DashboardSnapshot>(IPC_COMMANDS.getDashboard)
+}
+
+export function getActivityPage(query: ActivityQuery = {}): Promise<ActivityPage> {
+  return call<ActivityPage>(IPC_COMMANDS.getActivityPage, { query })
+}
+
+export function getTaskDetail(registrationId: string): Promise<TaskDetail> {
+  return call<TaskDetail>(IPC_COMMANDS.getTaskDetail, { registrationId })
+}
+
+export function getServiceDetail(registrationId: string): Promise<ServiceDetail> {
+  return call<ServiceDetail>(IPC_COMMANDS.getServiceDetail, { registrationId })
+}
+
+export function getExecutionDetail(executionId: string): Promise<ExecutionDetail> {
+  return call<ExecutionDetail>(IPC_COMMANDS.getExecutionDetail, { executionId })
+}
+
+export function getAppearanceSettings(): Promise<AppearanceSettings> {
+  return call<AppearanceSettings>(IPC_COMMANDS.getAppearanceSettings)
+}
+
+// -- Appearance / notifications / registration ---------------------------
+
+export function updateAppearanceSettings(
+  request: UpdateAppearanceSettingsRequest,
+): Promise<AppearanceSettings> {
+  return call<AppearanceSettings>(IPC_COMMANDS.updateAppearanceSettings, { request })
+}
+
+export function markNotificationsRead(
+  throughActivityId?: number | null,
+): Promise<NotificationReadState> {
+  return call<NotificationReadState>(IPC_COMMANDS.markNotificationsRead, {
+    throughActivityId: throughActivityId ?? null,
+  })
+}
+
+export function precheckRegistration(directory: string): Promise<PrecheckResult> {
+  return call<PrecheckResult>(IPC_COMMANDS.precheckRegistration, { directory })
+}
+
+export function registerPackage(
+  request: RegisterPackageRequest,
+): Promise<RegisterPackageResult> {
+  return call<RegisterPackageResult>(IPC_COMMANDS.registerPackage, { request })
+}
+
+// -- Task control ----------------------------------------------------------
+
+export function runTask(
+  registrationId: string,
+  inputs?: Record<string, unknown> | null,
+  idempotencyKey?: string | null,
+): Promise<RequestReceipt> {
+  return call<RequestReceipt>(IPC_COMMANDS.runTask, {
+    registrationId,
+    inputs: inputs ?? null,
+    idempotencyKey: idempotencyKey ?? null,
+  })
+}
+
+export function stopExecution(executionId: string): Promise<ExecutionSnapshot> {
+  return call<ExecutionSnapshot>(IPC_COMMANDS.stopExecution, { executionId })
+}
+
+export function stopTaskExecutions(registrationId: string): Promise<ExecutionSnapshot[]> {
+  return call<ExecutionSnapshot[]>(IPC_COMMANDS.stopTaskExecutions, { registrationId })
+}
+
+export function cancelQueuedRequest(requestId: string): Promise<RequestView> {
+  return call<RequestView>(IPC_COMMANDS.cancelQueuedRequest, { requestId })
+}
+
+// -- Service control -------------------------------------------------------
+
+export function startService(registrationId: string): Promise<ServiceActionSnapshot> {
+  return call<ServiceActionSnapshot>(IPC_COMMANDS.startService, { registrationId })
+}
+
+export function stopService(registrationId: string): Promise<ServiceActionSnapshot> {
+  return call<ServiceActionSnapshot>(IPC_COMMANDS.stopService, { registrationId })
+}
+
+export function restartService(registrationId: string): Promise<ServiceActionSnapshot> {
+  return call<ServiceActionSnapshot>(IPC_COMMANDS.restartService, { registrationId })
+}

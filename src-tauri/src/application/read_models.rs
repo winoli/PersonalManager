@@ -1,0 +1,2562 @@
+//! Read-side application models for the Tauri IPC bridge (doc/02 §8.3,
+//! doc/04 §4). Every DTO in this module is plain serializable data produced
+//! from a read-only SQLite view (`Database::read_json`) plus the global
+//! read-model revision; no DTO can write state except the two explicit
+//! appearance / notification-cursor helpers at the bottom, which go through
+//! `Database::with_write_txn` and therefore bump the revision atomically.
+//!
+//! Anything the storage layer does not record yet (plugin contributions,
+//! AI policies, scheduled inputs, gateway listeners, structured UI blocks)
+//! is reported honestly as an empty collection / `None` — never fabricated.
+
+#![allow(dead_code)]
+
+use crate::application::task_service::{ProgressInfo, StageInfo};
+use crate::domain::schedule::ScheduleSpec;
+use crate::domain::service_state::ServiceState;
+use crate::domain::types::{AttemptState, ExecutionState, FailureReason, OverlapPolicy};
+use crate::infrastructure::db::{Database, DbError, ReadRow};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+pub const DEFAULT_ACTIVITY_PAGE_LIMIT: u32 = 50;
+pub const MAX_ACTIVITY_PAGE_LIMIT: u32 = 200;
+
+/// Internal `settings` key holding the high-water mark (activity id) up to
+/// which desktop notifications have been marked read. This is an internal
+/// cursor: configuration export MUST exclude it (doc/02 §16).
+pub const NOTIFICATION_READ_CURSOR_KEY: &str = "notification_read_through_id";
+
+pub const DEFAULT_THEME: &str = "system";
+pub const DEFAULT_PREFERRED_LIGHT_THEME: &str = "notion-linear";
+pub const DEFAULT_PREFERRED_DARK_THEME: &str = "cyberpunk-2077";
+pub const DEFAULT_DENSITY: &str = "comfortable";
+
+/// Built-in themes accepted by `update_appearance_settings`. Plugin themes
+/// (`plugin:<manifestId>:<themeId>`) are not selectable until the plugin
+/// theme catalogue exists — they are rejected rather than persisted.
+pub const BUILT_IN_THEMES: [&str; 3] = ["system", "notion-linear", "cyberpunk-2077"];
+/// Concrete built-in themes accepted for the light/dark preferred slots.
+pub const BUILT_IN_PREFERRED_THEMES: [&str; 2] = ["notion-linear", "cyberpunk-2077"];
+pub const DENSITIES: [&str; 2] = ["comfortable", "compact"];
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadModelErrorCode {
+    Validation,
+    NotFound,
+    Storage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadModelError {
+    pub code: ReadModelErrorCode,
+    pub message: String,
+}
+
+impl ReadModelError {
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self {
+            code: ReadModelErrorCode::Validation,
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: ReadModelErrorCode::NotFound,
+            message: message.into(),
+        }
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self {
+            code: ReadModelErrorCode::Storage,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ReadModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ReadModelError {}
+
+impl From<DbError> for ReadModelError {
+    fn from(error: DbError) -> Self {
+        Self::storage(error.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared small DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedAction {
+    pub action: String,
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AllowedAction {
+    pub fn allowed(action: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            allowed: true,
+            reason: None,
+        }
+    }
+
+    pub fn denied(action: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            allowed: false,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Backend-computed main status dot (doc/04 §3.4): the first matching
+/// condition wins, in the order `unavailable → stopping → running → waiting
+/// → attention → idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryKind {
+    Unavailable,
+    Stopping,
+    Running,
+    Waiting,
+    Attention,
+    Idle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadyLinkDto {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReadyDetailsRaw {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    links: Vec<ReadyLinkDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPolicyDto {
+    pub timeout_seconds: Option<u64>,
+    pub max_retries: u32,
+    pub retry_interval_seconds: u64,
+    pub stop_grace_seconds: u64,
+    pub overlap_policy: OverlapPolicy,
+    pub max_parallel_executions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServicePolicyDto {
+    pub auto_start: bool,
+    pub ready_timeout_seconds: u64,
+    pub max_restarts: u32,
+    pub restart_backoff_seconds: Vec<u64>,
+    pub auto_restart_enabled: bool,
+    pub stable_reset_seconds: u64,
+    pub stop_grace_seconds: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Shell navigation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationItem {
+    pub id: String,
+    pub kind: String,
+    pub manifest_id: String,
+    pub name: String,
+    pub available: bool,
+    pub summary_kind: SummaryKind,
+    /// Active executions (tasks) or 1 for a running-like service session.
+    pub active_count: u32,
+    pub queued: bool,
+    pub attention: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSidebarEntry {
+    pub registration_id: String,
+    pub view_id: String,
+    pub title: String,
+    pub icon: Option<String>,
+    pub order: Option<i64>,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayNavStatus {
+    Ready,
+    Idle,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayNavSummary {
+    pub status: GatewayNavStatus,
+    pub active_alerts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellNavigationSnapshot {
+    pub revision: i64,
+    pub items: Vec<NavigationItem>,
+    pub plugin_sidebar_entries: Vec<PluginSidebarEntry>,
+    pub gateway_nav: GatewayNavSummary,
+    pub unread_notification_count: u32,
+    pub latest_notification_id: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionCard {
+    pub execution_id: String,
+    pub request_id: String,
+    pub registration_id: String,
+    pub status: ExecutionState,
+    pub attempt: u32,
+    pub run_id: Option<String>,
+    pub trigger_type: Option<String>,
+    pub principal_type: Option<String>,
+    pub principal_id: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub next_retry_at: Option<String>,
+    pub exit_code: Option<i64>,
+    pub failure_reason: Option<FailureReason>,
+    /// Redacted request digest: key names only, never raw input values.
+    pub inputs_summary: Option<String>,
+    pub stage: Option<StageInfo>,
+    pub progress: Option<ProgressInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSchedule {
+    pub schedule_id: Option<String>,
+    pub spec: Option<ScheduleSpec>,
+    pub enabled: bool,
+    pub last_occurrence_utc: Option<String>,
+    pub next_occurrence_utc: Option<String>,
+}
+
+impl Default for TaskSchedule {
+    fn default() -> Self {
+        Self {
+            schedule_id: None,
+            spec: None,
+            enabled: false,
+            last_occurrence_utc: None,
+            next_occurrence_utc: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSummary {
+    pub schedule_id: String,
+    pub registration_id: String,
+    pub task_name: String,
+    pub spec: ScheduleSpec,
+    pub enabled: bool,
+    pub next_occurrence_utc: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardService {
+    pub registration_id: String,
+    pub name: String,
+    pub summary_kind: SummaryKind,
+    pub state: ServiceState,
+    pub session_id: Option<String>,
+    pub pid: Option<i64>,
+    pub started_at: Option<String>,
+    pub ready_url: Option<String>,
+    pub ready_links: Vec<ReadyLinkDto>,
+    pub restart_attempt: u32,
+    pub restart_budget_used: u32,
+    pub remaining_restarts: u32,
+    pub next_restart_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummary {
+    pub active_task_count: u32,
+    pub active_execution_count: u32,
+    pub ready_service_count: u32,
+    pub attention_count: u32,
+    pub next_scheduled_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSnapshot {
+    pub revision: i64,
+    pub summary: DashboardSummary,
+    pub active_executions: Vec<ExecutionCard>,
+    pub services: Vec<DashboardService>,
+    pub next_scheduled: Vec<ScheduleSummary>,
+    pub recent_activity: Vec<ActivityItem>,
+    /// Plugin overview widgets: no plugin contribution storage yet.
+    pub dashboard_widgets: Vec<Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Activity
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityCategory {
+    Task,
+    Service,
+    Plugin,
+    Gateway,
+    Notify,
+    Protocol,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivitySeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityItem {
+    pub id: i64,
+    pub category: ActivityCategory,
+    pub severity: ActivitySeverity,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub registration_id: Option<String>,
+    pub kind: String,
+    pub message: String,
+    pub created_at: String,
+    pub navigate_to: Option<String>,
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityQuery {
+    pub category: Option<ActivityCategory>,
+    pub severity: Option<ActivitySeverity>,
+    /// Inclusive lower bound on `createdAt` (RFC 3339 UTC string).
+    pub from: Option<String>,
+    /// Inclusive upper bound on `createdAt` (RFC 3339 UTC string).
+    pub to: Option<String>,
+    /// Cursor: only activities with `id < beforeId` are returned.
+    pub before_id: Option<i64>,
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub include_removed: bool,
+}
+
+impl Default for ActivityQuery {
+    fn default() -> Self {
+        Self {
+            category: None,
+            severity: None,
+            from: None,
+            to: None,
+            before_id: None,
+            limit: None,
+            include_removed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityPage {
+    pub revision: i64,
+    pub items: Vec<ActivityItem>,
+    pub next_cursor: Option<i64>,
+    pub unread_notifications: u32,
+    pub latest_notification_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationReadState {
+    pub revision: i64,
+    pub read_through_id: i64,
+    pub unread_notification_count: u32,
+    pub latest_notification_id: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Task detail
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedRequestCard {
+    pub request_id: String,
+    pub registration_id: String,
+    pub queued_at: String,
+    pub trigger_type: String,
+    pub principal_type: String,
+    pub principal_id: String,
+    pub inputs_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionResultDto {
+    pub execution_id: String,
+    pub request_id: String,
+    pub status: ExecutionState,
+    pub attempt: u32,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i64>,
+    pub failure_reason: Option<FailureReason>,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetail {
+    pub revision: i64,
+    pub registration_id: String,
+    pub task_definition_id: String,
+    pub kind: String,
+    pub manifest_id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub package_path: String,
+    pub available: bool,
+    pub trusted: bool,
+    pub summary_kind: SummaryKind,
+    pub policy: TaskPolicyDto,
+    /// Manifest `inputs[]` spec objects in declaration order (raw, validated
+    /// at registration). Empty when the manifest declares no inputs.
+    pub input_specs: Vec<Value>,
+    pub schedule: TaskSchedule,
+    pub active_executions: Vec<ExecutionCard>,
+    pub queued_one: Option<QueuedRequestCard>,
+    pub next_retry_at: Option<String>,
+    pub recent_result: Option<ExecutionResultDto>,
+    /// Not persisted in the v1.3 schema yet (future `last_manual_inputs_json`).
+    pub last_manual_inputs: Option<Value>,
+    /// Not persisted in the v1.3 schema yet (future `scheduled_inputs_json`).
+    pub scheduled_inputs: Option<Value>,
+    /// Script AI gateway policy: phase 4.2+.
+    pub ai_policy: Option<Value>,
+    /// Future `allowed_input_roots_json`.
+    pub allowed_input_roots: Vec<String>,
+    /// Plugin detail tabs mounted on this task: no plugin contribution
+    /// storage/Host yet.
+    pub contributed_tabs: Vec<Value>,
+    pub contributed_actions: Vec<Value>,
+    pub allowed_actions: Vec<AllowedAction>,
+}
+
+// ---------------------------------------------------------------------------
+// Execution detail
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptDto {
+    pub attempt_id: String,
+    /// Alias of `attempt_id` for the run-scoped APIs.
+    pub run_id: String,
+    pub attempt_no: u32,
+    pub state: AttemptState,
+    pub exit_code: Option<i64>,
+    pub failure_reason: Option<FailureReason>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    /// Whether the per-attempt log file still exists on disk.
+    pub log_available: bool,
+    pub summary: Option<String>,
+    pub results_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDto {
+    pub id: String,
+    pub run_id: Option<String>,
+    pub kind: String,
+    pub path: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub available: bool,
+    pub truncated: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredEventDto {
+    pub id: i64,
+    pub seq: i64,
+    pub event_type: String,
+    pub payload: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionDetail {
+    pub revision: i64,
+    pub execution: ExecutionCard,
+    pub task_name: String,
+    pub registration_id: String,
+    pub attempts: Vec<AttemptDto>,
+    pub artifacts: Vec<ArtifactDto>,
+    pub structured_events: Vec<StructuredEventDto>,
+    /// PMSP 1.2 declarative `ui.blocks` results: not persisted yet.
+    pub ui_blocks: Vec<Value>,
+    /// Protocol warnings tied to this execution: not persisted yet.
+    pub protocol_warnings: Vec<Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Service detail
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryChainDto {
+    pub chain_id: String,
+    /// `active | waiting_restart | restart_failed | cancelled`
+    pub state: String,
+    pub restart_attempt: u32,
+    pub restart_budget_used: u32,
+    pub next_restart_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSessionDto {
+    pub session_id: String,
+    pub state: ServiceState,
+    pub trigger_type: String,
+    pub caller_id: Option<String>,
+    pub pid: Option<i64>,
+    pub started_at: Option<String>,
+    pub ready_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i64>,
+    pub summary: Option<String>,
+    pub recovery_chain_id: Option<String>,
+    pub ready_url: Option<String>,
+    pub ready_message: Option<String>,
+    pub ready_links: Vec<ReadyLinkDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceDetail {
+    pub revision: i64,
+    pub registration_id: String,
+    pub service_definition_id: String,
+    pub kind: String,
+    pub manifest_id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub package_path: String,
+    pub available: bool,
+    pub trusted: bool,
+    pub summary_kind: SummaryKind,
+    pub state: ServiceState,
+    pub policy: ServicePolicyDto,
+    pub current_session: Option<ServiceSessionDto>,
+    pub last_session: Option<ServiceSessionDto>,
+    pub recent_sessions: Vec<ServiceSessionDto>,
+    pub recovery_chain: Option<RecoveryChainDto>,
+    pub restart_attempt: u32,
+    pub restart_budget_used: u32,
+    pub remaining_restarts: u32,
+    pub next_restart_at: Option<String>,
+    pub ready_url: Option<String>,
+    pub ready_message: Option<String>,
+    pub ready_links: Vec<ReadyLinkDto>,
+    /// Script AI gateway policy: phase 4.2+.
+    pub ai_policy: Option<Value>,
+    pub contributed_tabs: Vec<Value>,
+    pub contributed_actions: Vec<Value>,
+    pub allowed_actions: Vec<AllowedAction>,
+}
+
+// ---------------------------------------------------------------------------
+// Appearance settings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceSettings {
+    pub revision: i64,
+    pub theme: String,
+    pub preferred_light_theme: String,
+    pub preferred_dark_theme: String,
+    pub density: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateAppearanceSettingsRequest {
+    pub theme: Option<String>,
+    pub preferred_light_theme: Option<String>,
+    pub preferred_dark_theme: Option<String>,
+    pub density: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Row helpers
+// ---------------------------------------------------------------------------
+
+fn opt_text(row: &ReadRow, key: &str) -> Option<String> {
+    row.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn text_or(row: &ReadRow, key: &str) -> String {
+    opt_text(row, key).unwrap_or_default()
+}
+
+fn opt_int(row: &ReadRow, key: &str) -> Option<i64> {
+    row.get(key).and_then(Value::as_i64)
+}
+
+fn flag(row: &ReadRow, key: &str) -> bool {
+    opt_int(row, key).unwrap_or(0) != 0
+}
+
+fn parse_stored<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, ReadModelError> {
+    serde_json::from_value(Value::String(raw.to_string()))
+        .map_err(|error| ReadModelError::storage(format!("invalid stored enum value `{raw}`: {error}")))
+}
+
+fn parse_opt_failure(raw: Option<String>) -> Result<Option<FailureReason>, ReadModelError> {
+    match raw {
+        Some(value) => Ok(Some(parse_stored(&value)?)),
+        None => Ok(None),
+    }
+}
+
+fn u32_from(value: i64) -> u32 {
+    u32::try_from(value.max(0)).unwrap_or(u32::MAX)
+}
+
+fn parse_ready(raw: Option<&str>) -> Option<(Option<String>, Option<String>, Vec<ReadyLinkDto>)> {
+    let raw = raw?;
+    let details: ReadyDetailsRaw = serde_json::from_str(raw).ok()?;
+    let url = Some(details.url).filter(|url| !url.is_empty());
+    if url.is_none() && details.links.is_empty() {
+        return None;
+    }
+    Some((url, details.message, details.links))
+}
+
+// ---------------------------------------------------------------------------
+// ReadModels
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct ReadModels {
+    db: Arc<Database>,
+}
+
+impl ReadModels {
+    pub fn new(db: Arc<Database>) -> Self {
+        Self { db }
+    }
+
+    pub fn database(&self) -> Arc<Database> {
+        self.db.clone()
+    }
+
+    // -- Shell navigation ---------------------------------------------------
+
+    pub fn shell_navigation(&self) -> Result<ShellNavigationSnapshot, ReadModelError> {
+        let items = self.navigation_items()?;
+        let (unread, latest) = self.notification_stats()?;
+        let revision = self.db.current_revision()?;
+        Ok(ShellNavigationSnapshot {
+            revision,
+            items,
+            // Plugin sidebar pages need manifest contributions storage + host
+            // (phase 4.2+); none exist yet.
+            plugin_sidebar_entries: Vec::new(),
+            // Local gateway is not implemented yet: honest idle placeholder.
+            gateway_nav: GatewayNavSummary {
+                status: GatewayNavStatus::Idle,
+                active_alerts: 0,
+            },
+            unread_notification_count: u32_from(unread),
+            latest_notification_id: latest,
+        })
+    }
+
+    fn navigation_items(&self) -> Result<Vec<NavigationItem>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT r.id AS id, r.manifest_id AS manifest_id, r.kind AS kind,
+                    r.name AS name, r.trusted AS trusted, r.available AS available,
+                    t.id AS task_definition_id, t.display_name AS task_name,
+                    s.id AS service_definition_id, s.display_name AS service_name
+             FROM registered_scripts r
+             LEFT JOIN task_definitions t ON t.registration_id = r.id
+             LEFT JOIN service_definitions s ON s.registration_id = r.id
+             WHERE r.removed_at IS NULL AND r.kind IN ('task', 'service')
+             ORDER BY COALESCE(t.display_name, s.display_name, r.name) COLLATE NOCASE, r.id",
+            &[],
+        )?;
+
+        let mut task_stats: HashMap<String, TaskStats> = HashMap::new();
+        for row in self.db.read_json(
+            "SELECT t.registration_id AS registration_id, e.state AS state, COUNT(*) AS n
+             FROM executions e JOIN task_definitions t ON t.id = e.task_id
+             WHERE e.state IN ('starting', 'running', 'waiting_retry', 'stopping')
+             GROUP BY t.registration_id, e.state",
+            &[],
+        )? {
+            let Some(reg) = opt_text(&row, "registration_id") else {
+                continue;
+            };
+            let count = opt_int(&row, "n").unwrap_or(0).max(0) as u32;
+            let stats = task_stats.entry(reg).or_default();
+            match text_or(&row, "state").as_str() {
+                "starting" | "running" => {
+                    stats.running += count;
+                    stats.active += count;
+                }
+                "waiting_retry" => {
+                    stats.waiting_retry += count;
+                    stats.active += count;
+                }
+                "stopping" => {
+                    stats.stopping += count;
+                    stats.active += count;
+                }
+                _ => {}
+            }
+        }
+        for row in self.db.read_json(
+            "SELECT registration_id AS registration_id, COUNT(*) AS n
+             FROM task_requests WHERE status = 'queued' GROUP BY registration_id",
+            &[],
+        )? {
+            if let Some(reg) = opt_text(&row, "registration_id") {
+                task_stats.entry(reg).or_default().queued =
+                    opt_int(&row, "n").unwrap_or(0).max(0) as u32;
+            }
+        }
+        // Latest terminal execution per registration decides `attention`.
+        let mut latest_terminal: HashMap<String, ExecutionState> = HashMap::new();
+        for row in self.db.read_json(
+            "SELECT t.registration_id AS registration_id, e.state AS state
+             FROM executions e JOIN task_definitions t ON t.id = e.task_id
+             WHERE e.state IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+             ORDER BY COALESCE(e.finished_at, e.updated_at) DESC, e.id DESC",
+            &[],
+        )? {
+            if let Some(reg) = opt_text(&row, "registration_id") {
+                if !latest_terminal.contains_key(&reg) {
+                    if let Ok(state) = parse_stored::<ExecutionState>(&text_or(&row, "state")) {
+                        latest_terminal.insert(reg, state);
+                    }
+                }
+            }
+        }
+
+        let mut latest_service_session: HashMap<String, String> = HashMap::new();
+        for row in self.db.read_json(
+            "SELECT d.registration_id AS registration_id, ss.state AS state
+             FROM service_sessions ss JOIN service_definitions d ON d.id = ss.service_id
+             ORDER BY COALESCE(ss.started_at, ss.created_at) DESC, ss.rowid DESC",
+            &[],
+        )? {
+            if let Some(reg) = opt_text(&row, "registration_id") {
+                latest_service_session
+                    .entry(reg)
+                    .or_insert_with(|| text_or(&row, "state"));
+            }
+        }
+        let mut latest_service_chain: HashMap<String, String> = HashMap::new();
+        for row in self.db.read_json(
+            "SELECT d.registration_id AS registration_id, c.state AS state
+             FROM recovery_chains c JOIN service_definitions d ON d.id = c.service_id
+             ORDER BY c.created_at DESC, c.rowid DESC",
+            &[],
+        )? {
+            if let Some(reg) = opt_text(&row, "registration_id") {
+                latest_service_chain
+                    .entry(reg)
+                    .or_insert_with(|| text_or(&row, "state"));
+            }
+        }
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let id = text_or(row, "id");
+            let kind = text_or(row, "kind");
+            let manifest_id = text_or(row, "manifest_id");
+            let runnable = flag(row, "available") && flag(row, "trusted");
+            match kind.as_str() {
+                "task" => {
+                    let stats = task_stats.get(&id).cloned().unwrap_or_default();
+                    let task_available = runnable && opt_text(row, "task_definition_id").is_some();
+                    let terminal_attention = latest_terminal.get(&id).is_some_and(|state| {
+                        matches!(
+                            state,
+                            ExecutionState::Failed
+                                | ExecutionState::TimedOut
+                                | ExecutionState::Interrupted
+                        )
+                    });
+                    let summary_kind = task_summary_kind(task_available, &stats, terminal_attention);
+                    items.push(NavigationItem {
+                        id,
+                        kind,
+                        manifest_id,
+                        name: opt_text(row, "task_name")
+                            .or_else(|| opt_text(row, "name"))
+                            .unwrap_or_default(),
+                        available: task_available,
+                        summary_kind,
+                        active_count: stats.active,
+                        queued: stats.queued > 0,
+                        attention: summary_kind == SummaryKind::Attention,
+                    });
+                }
+                "service" => {
+                    let service_available =
+                        runnable && opt_text(row, "service_definition_id").is_some();
+                    let session_state = latest_service_session
+                        .get(&id)
+                        .and_then(|raw| parse_stored::<ServiceState>(raw).ok());
+                    let chain_state = latest_service_chain.get(&id).map(String::as_str);
+                    let summary_kind =
+                        service_summary_kind(service_available, session_state, chain_state);
+                    let active = session_state.is_some_and(service_session_active)
+                        || chain_state == Some("waiting_restart");
+                    items.push(NavigationItem {
+                        id,
+                        kind,
+                        manifest_id,
+                        name: opt_text(row, "service_name")
+                            .or_else(|| opt_text(row, "name"))
+                            .unwrap_or_default(),
+                        available: service_available,
+                        summary_kind,
+                        active_count: u32::from(active),
+                        queued: false,
+                        attention: summary_kind == SummaryKind::Attention,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(items)
+    }
+
+    // -- Dashboard ----------------------------------------------------------
+
+    pub fn dashboard(&self) -> Result<DashboardSnapshot, ReadModelError> {
+        let items = self.navigation_items()?;
+        let active_executions = self.active_execution_cards()?;
+        let services = self.dashboard_services()?;
+        let next_scheduled = self.upcoming_schedules(10)?;
+        let recent_activity = self.recent_activities(10, true)?;
+        let revision = self.db.current_revision()?;
+
+        let mut active_tasks = std::collections::HashSet::new();
+        for execution in &active_executions {
+            active_tasks.insert(execution.registration_id.clone());
+        }
+        let ready_service_count = services
+            .iter()
+            .filter(|service| service.summary_kind == SummaryKind::Running)
+            .count() as u32;
+        let attention_count = items
+            .iter()
+            .filter(|item| item.attention)
+            .count() as u32;
+        let next_scheduled_at = next_scheduled
+            .first()
+            .and_then(|schedule| schedule.next_occurrence_utc.clone());
+
+        Ok(DashboardSnapshot {
+            revision,
+            summary: DashboardSummary {
+                active_task_count: active_tasks.len() as u32,
+                active_execution_count: active_executions.len() as u32,
+                ready_service_count,
+                attention_count,
+                next_scheduled_at,
+            },
+            active_executions,
+            services,
+            next_scheduled,
+            recent_activity,
+            dashboard_widgets: Vec::new(),
+        })
+    }
+
+    fn active_execution_cards(&self) -> Result<Vec<ExecutionCard>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT e.id AS execution_id, e.request_id AS request_id,
+                    t.registration_id AS registration_id, e.state AS state,
+                    e.attempt_count AS attempt_count, e.started_at AS started_at,
+                    e.finished_at AS finished_at, e.next_retry_at AS next_retry_at,
+                    e.exit_code AS exit_code, e.failure_reason AS failure_reason,
+                    r.trigger_type AS trigger_type, r.principal_type AS principal_type,
+                    r.principal_id AS principal_id, r.inputs_digest AS inputs_summary,
+                    (SELECT a.id FROM attempts a
+                     WHERE a.execution_id = e.id
+                     ORDER BY a.attempt_no DESC LIMIT 1) AS run_id
+             FROM executions e
+             JOIN task_definitions t ON t.id = e.task_id
+             JOIN task_requests r ON r.id = e.request_id
+             WHERE e.state IN ('starting', 'running', 'waiting_retry', 'stopping')
+             ORDER BY COALESCE(e.started_at, e.created_at) ASC, e.id ASC",
+            &[],
+        )?;
+        rows.iter().map(execution_card_from_row).collect()
+    }
+
+    fn dashboard_services(&self) -> Result<Vec<DashboardService>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT r.id AS registration_id, r.trusted AS trusted, r.available AS available,
+                    r.auto_start AS auto_start, s.id AS service_id,
+                    s.display_name AS display_name, s.max_restarts AS max_restarts
+             FROM registered_scripts r
+             JOIN service_definitions s ON s.registration_id = r.id
+             WHERE r.removed_at IS NULL AND r.kind = 'service'
+             ORDER BY s.display_name COLLATE NOCASE, r.id",
+            &[],
+        )?;
+        let mut services = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let registration_id = text_or(row, "registration_id");
+            let service_id = text_or(row, "service_id");
+            let max_restarts = u32_from(opt_int(row, "max_restarts").unwrap_or(0));
+            let runnable = flag(row, "trusted") && flag(row, "available");
+            let sessions = self.service_sessions_for(&service_id, 1)?;
+            let current = sessions.into_iter().next();
+            let chain = self.latest_recovery_chain(&service_id)?;
+            let state = effective_service_state(current.as_ref(), chain.as_ref());
+            let summary_kind = service_summary_kind(
+                runnable,
+                current.as_ref().map(|session| session.state),
+                chain.as_ref().map(|chain| chain.state.as_str()),
+            );
+            let ready_url = current
+                .as_ref()
+                .filter(|session| session.state == ServiceState::Ready)
+                .and_then(|session| session.ready_url.clone());
+            let ready_links = current
+                .as_ref()
+                .filter(|session| session.state == ServiceState::Ready)
+                .map(|session| session.ready_links.clone())
+                .unwrap_or_default();
+            let budget_used = chain
+                .as_ref()
+                .map(|chain| chain.restart_budget_used)
+                .unwrap_or(0);
+            services.push(DashboardService {
+                registration_id,
+                name: text_or(row, "display_name"),
+                summary_kind,
+                state,
+                session_id: current.as_ref().map(|session| session.session_id.clone()),
+                pid: current.as_ref().and_then(|session| session.pid),
+                started_at: current.as_ref().and_then(|session| session.started_at.clone()),
+                ready_url,
+                ready_links,
+                restart_attempt: chain.as_ref().map(|chain| chain.restart_attempt).unwrap_or(0),
+                restart_budget_used: budget_used,
+                remaining_restarts: max_restarts.saturating_sub(budget_used),
+                next_restart_at: chain.as_ref().and_then(|chain| chain.next_restart_at.clone()),
+            });
+        }
+        Ok(services)
+    }
+
+    fn upcoming_schedules(&self, limit: usize) -> Result<Vec<ScheduleSummary>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT sc.id AS schedule_id, sc.spec_json AS spec_json, sc.enabled AS enabled,
+                    sc.next_occurrence_utc AS next_occurrence_utc,
+                    t.registration_id AS registration_id, t.display_name AS task_name
+             FROM schedules sc
+             JOIN task_definitions t ON t.id = sc.task_id
+             JOIN registered_scripts r ON r.id = t.registration_id
+             WHERE r.removed_at IS NULL AND sc.enabled = 1
+               AND sc.next_occurrence_utc IS NOT NULL
+             ORDER BY sc.next_occurrence_utc ASC, sc.id ASC
+             LIMIT ?1",
+            &[&(limit as i64)],
+        )?;
+        let mut schedules = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let spec: ScheduleSpec = serde_json::from_str(&text_or(row, "spec_json"))
+                .map_err(|error| ReadModelError::storage(format!("bad schedule spec: {error}")))?;
+            schedules.push(ScheduleSummary {
+                schedule_id: text_or(row, "schedule_id"),
+                registration_id: text_or(row, "registration_id"),
+                task_name: text_or(row, "task_name"),
+                spec,
+                enabled: flag(row, "enabled"),
+                next_occurrence_utc: opt_text(row, "next_occurrence_utc"),
+            });
+        }
+        Ok(schedules)
+    }
+
+    // -- Activity -----------------------------------------------------------
+
+    pub fn activity_page(&self, query: &ActivityQuery) -> Result<ActivityPage, ReadModelError> {
+        let limit = query
+            .limit
+            .unwrap_or(DEFAULT_ACTIVITY_PAGE_LIMIT)
+            .clamp(1, MAX_ACTIVITY_PAGE_LIMIT) as usize;
+        let mut resolver = ActivityResolver::new(&self.db)?;
+        let mut items: Vec<ActivityItem> = Vec::new();
+        let mut next_cursor: Option<i64> = None;
+        let mut cursor = query.before_id;
+        let chunk: i64 = 200;
+        let sql = "SELECT id, entity_type, entity_id, kind, message, payload_json, created_at
+                   FROM activities
+                   WHERE (?1 IS NULL OR id < ?1)
+                     AND (?2 IS NULL OR created_at >= ?2)
+                     AND (?3 IS NULL OR created_at <= ?3)
+                   ORDER BY id DESC
+                   LIMIT ?4";
+        'outer: loop {
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                vec![&cursor, &query.from, &query.to, &chunk];
+            let rows = self.db.read_json(sql, &params_vec)?;
+            if rows.is_empty() {
+                break;
+            }
+            let fetched = rows.len();
+            let mut last_id = None;
+            for row in &rows {
+                let id = opt_int(row, "id").unwrap_or(0);
+                last_id = Some(id);
+                let item = resolver.map_row(row)?;
+                if let Some(category) = query.category {
+                    if item.category != category {
+                        continue;
+                    }
+                }
+                if let Some(severity) = query.severity {
+                    if item.severity != severity {
+                        continue;
+                    }
+                }
+                if !query.include_removed && resolver.is_removed(&item.registration_id) {
+                    continue;
+                }
+                if items.len() == limit {
+                    // One more matching row exists beyond the page.
+                    next_cursor = items.last().map(|item| item.id);
+                    break 'outer;
+                }
+                items.push(item);
+            }
+            cursor = last_id;
+            if fetched < chunk as usize || cursor.is_none() {
+                break;
+            }
+        }
+        let (unread, latest) = self.notification_stats()?;
+        let revision = self.db.current_revision()?;
+        Ok(ActivityPage {
+            revision,
+            items,
+            next_cursor,
+            unread_notifications: u32_from(unread),
+            latest_notification_id: latest,
+        })
+    }
+
+    fn recent_activities(
+        &self,
+        limit: usize,
+        include_removed: bool,
+    ) -> Result<Vec<ActivityItem>, ReadModelError> {
+        let page = self.activity_page(&ActivityQuery {
+            limit: Some(limit as u32),
+            include_removed,
+            ..ActivityQuery::default()
+        })?;
+        Ok(page.items)
+    }
+
+    // -- Task detail --------------------------------------------------------
+
+    pub fn task_detail(&self, registration_id: &str) -> Result<TaskDetail, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT id, path, manifest_id, name, version, kind, manifest_json,
+                    trusted, available, removed_at
+             FROM registered_scripts WHERE id = ?1",
+            &[&registration_id],
+        )?;
+        let Some(reg) = rows.first() else {
+            return Err(ReadModelError::not_found(format!(
+                "registration `{registration_id}` was not found"
+            )));
+        };
+        if text_or(reg, "kind") != "task" || opt_text(reg, "removed_at").is_some() {
+            return Err(ReadModelError::not_found(format!(
+                "task registration `{registration_id}` was not found"
+            )));
+        }
+
+        let def_rows = self.db.read_json(
+            "SELECT id, display_name, timeout_seconds, max_retries, retry_interval_seconds,
+                    stop_grace_seconds, overlap_policy, max_parallel_executions
+             FROM task_definitions WHERE registration_id = ?1 LIMIT 1",
+            &[&registration_id],
+        )?;
+        let Some(def) = def_rows.first() else {
+            return Err(ReadModelError::not_found(format!(
+                "task definition for `{registration_id}` was not found"
+            )));
+        };
+        let task_id = text_or(def, "id");
+        let policy = TaskPolicyDto {
+            timeout_seconds: opt_int(def, "timeout_seconds")
+                .and_then(|value| u64::try_from(value).ok()),
+            max_retries: u32_from(opt_int(def, "max_retries").unwrap_or(0)),
+            retry_interval_seconds: u64::try_from(opt_int(def, "retry_interval_seconds").unwrap_or(0))
+                .unwrap_or(0),
+            stop_grace_seconds: u64::try_from(opt_int(def, "stop_grace_seconds").unwrap_or(0))
+                .unwrap_or(0),
+            overlap_policy: parse_stored::<OverlapPolicy>(&text_or(def, "overlap_policy"))?,
+            max_parallel_executions: u32_from(opt_int(def, "max_parallel_executions").unwrap_or(0)),
+        };
+
+        let schedule = self.task_schedule(&task_id)?;
+        let manifest_json = opt_text(reg, "manifest_json");
+        let input_specs = manifest_inputs(manifest_json.as_deref());
+
+        let active_executions = self.active_cards_for_task(&task_id)?;
+        let queued_one = self.queued_card(registration_id)?;
+        let next_retry_at = active_executions
+            .iter()
+            .filter_map(|card| card.next_retry_at.clone())
+            .min();
+        let recent_result = self.recent_result_for_task(&task_id)?;
+
+        let runnable = flag(reg, "trusted") && flag(reg, "available");
+        let mut stats = TaskStats {
+            active: active_executions.len() as u32,
+            ..TaskStats::default()
+        };
+        for card in &active_executions {
+            match card.status {
+                ExecutionState::Stopping => stats.stopping += 1,
+                ExecutionState::Starting | ExecutionState::Running => stats.running += 1,
+                ExecutionState::WaitingRetry => stats.waiting_retry += 1,
+                _ => {}
+            }
+        }
+        if queued_one.is_some() {
+            stats.queued = 1;
+        }
+        let terminal_attention = recent_result.as_ref().is_some_and(|result| {
+            matches!(
+                result.status,
+                ExecutionState::Failed | ExecutionState::TimedOut | ExecutionState::Interrupted
+            )
+        });
+        let summary_kind = task_summary_kind(runnable, &stats, terminal_attention);
+
+        let mut allowed_actions = Vec::new();
+        if runnable {
+            allowed_actions.push(AllowedAction::allowed("run"));
+        } else {
+            allowed_actions.push(AllowedAction::denied(
+                "run",
+                "script is unavailable or not trusted",
+            ));
+        }
+        if active_executions.is_empty() {
+            allowed_actions.push(AllowedAction::denied("stopExecution", "no active execution"));
+        } else {
+            allowed_actions.push(AllowedAction::allowed("stopExecution"));
+        }
+        if active_executions.len() > 1 {
+            allowed_actions.push(AllowedAction::allowed("stopAll"));
+        } else {
+            allowed_actions.push(AllowedAction::denied(
+                "stopAll",
+                "fewer than two active executions",
+            ));
+        }
+        if queued_one.is_some() {
+            allowed_actions.push(AllowedAction::allowed("cancelQueued"));
+        } else {
+            allowed_actions.push(AllowedAction::denied("cancelQueued", "no queued request"));
+        }
+
+        Ok(TaskDetail {
+            revision: self.db.current_revision()?,
+            registration_id: registration_id.to_string(),
+            task_definition_id: task_id,
+            kind: "task".to_string(),
+            manifest_id: text_or(reg, "manifest_id"),
+            name: opt_text(def, "display_name")
+                .or_else(|| opt_text(reg, "name"))
+                .unwrap_or_default(),
+            version: opt_text(reg, "version"),
+            package_path: text_or(reg, "path"),
+            available: runnable,
+            trusted: flag(reg, "trusted"),
+            summary_kind,
+            policy,
+            input_specs,
+            schedule,
+            active_executions,
+            queued_one,
+            next_retry_at,
+            recent_result,
+            last_manual_inputs: None,
+            scheduled_inputs: None,
+            ai_policy: None,
+            allowed_input_roots: Vec::new(),
+            contributed_tabs: Vec::new(),
+            contributed_actions: Vec::new(),
+            allowed_actions,
+        })
+    }
+
+    fn task_schedule(&self, task_id: &str) -> Result<TaskSchedule, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT id, spec_json, enabled, last_occurrence_utc, next_occurrence_utc
+             FROM schedules WHERE task_id = ?1 LIMIT 1",
+            &[&task_id],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(TaskSchedule::default());
+        };
+        let spec: ScheduleSpec = serde_json::from_str(&text_or(row, "spec_json"))
+            .map_err(|error| ReadModelError::storage(format!("bad schedule spec: {error}")))?;
+        Ok(TaskSchedule {
+            schedule_id: opt_text(row, "id"),
+            spec: Some(spec),
+            enabled: flag(row, "enabled"),
+            last_occurrence_utc: opt_text(row, "last_occurrence_utc"),
+            next_occurrence_utc: opt_text(row, "next_occurrence_utc"),
+        })
+    }
+
+    fn active_cards_for_task(&self, task_id: &str) -> Result<Vec<ExecutionCard>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT e.id AS execution_id, e.request_id AS request_id,
+                    t.registration_id AS registration_id, e.state AS state,
+                    e.attempt_count AS attempt_count, e.started_at AS started_at,
+                    e.finished_at AS finished_at, e.next_retry_at AS next_retry_at,
+                    e.exit_code AS exit_code, e.failure_reason AS failure_reason,
+                    r.trigger_type AS trigger_type, r.principal_type AS principal_type,
+                    r.principal_id AS principal_id, r.inputs_digest AS inputs_summary,
+                    (SELECT a.id FROM attempts a
+                     WHERE a.execution_id = e.id
+                     ORDER BY a.attempt_no DESC LIMIT 1) AS run_id
+             FROM executions e
+             JOIN task_definitions t ON t.id = e.task_id
+             JOIN task_requests r ON r.id = e.request_id
+             WHERE e.task_id = ?1 AND e.state IN ('starting', 'running', 'waiting_retry', 'stopping')
+             ORDER BY COALESCE(e.started_at, e.created_at) ASC, e.id ASC",
+            &[&task_id],
+        )?;
+        rows.iter().map(execution_card_from_row).collect()
+    }
+
+    fn queued_card(&self, registration_id: &str) -> Result<Option<QueuedRequestCard>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT id, registration_id, created_at, trigger_type, principal_type,
+                    principal_id, inputs_digest
+             FROM task_requests
+             WHERE registration_id = ?1 AND status = 'queued'
+             LIMIT 1",
+            &[&registration_id],
+        )?;
+        Ok(rows.first().map(|row| QueuedRequestCard {
+            request_id: text_or(row, "id"),
+            registration_id: text_or(row, "registration_id"),
+            queued_at: text_or(row, "created_at"),
+            trigger_type: text_or(row, "trigger_type"),
+            principal_type: text_or(row, "principal_type"),
+            principal_id: text_or(row, "principal_id"),
+            inputs_summary: opt_text(row, "inputs_digest"),
+        }))
+    }
+
+    fn recent_result_for_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ExecutionResultDto>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT id, request_id, state, attempt_count, started_at, finished_at,
+                    exit_code, failure_reason, summary
+             FROM executions
+             WHERE task_id = ?1
+               AND state IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+             ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC
+             LIMIT 1",
+            &[&task_id],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(ExecutionResultDto {
+            execution_id: text_or(row, "id"),
+            request_id: text_or(row, "request_id"),
+            status: parse_stored::<ExecutionState>(&text_or(row, "state"))?,
+            attempt: u32_from(opt_int(row, "attempt_count").unwrap_or(0)),
+            started_at: opt_text(row, "started_at"),
+            finished_at: opt_text(row, "finished_at"),
+            exit_code: opt_int(row, "exit_code"),
+            failure_reason: parse_opt_failure(opt_text(row, "failure_reason"))?,
+            summary: opt_text(row, "summary"),
+        }))
+    }
+
+    // -- Execution detail ---------------------------------------------------
+
+    pub fn execution_detail(&self, execution_id: &str) -> Result<ExecutionDetail, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT e.id AS execution_id, e.request_id AS request_id,
+                    t.registration_id AS registration_id, t.display_name AS task_name,
+                    e.state AS state, e.attempt_count AS attempt_count,
+                    e.started_at AS started_at, e.finished_at AS finished_at,
+                    e.next_retry_at AS next_retry_at, e.exit_code AS exit_code,
+                    e.failure_reason AS failure_reason,
+                    r.trigger_type AS trigger_type, r.principal_type AS principal_type,
+                    r.principal_id AS principal_id, r.inputs_digest AS inputs_summary,
+                    (SELECT a.id FROM attempts a
+                     WHERE a.execution_id = e.id
+                     ORDER BY a.attempt_no DESC LIMIT 1) AS run_id
+             FROM executions e
+             JOIN task_definitions t ON t.id = e.task_id
+             JOIN task_requests r ON r.id = e.request_id
+             WHERE e.id = ?1",
+            &[&execution_id],
+        )?;
+        let Some(row) = rows.first() else {
+            return Err(ReadModelError::not_found(format!(
+                "execution `{execution_id}` was not found"
+            )));
+        };
+        let execution = execution_card_from_row(row)?;
+        let task_name = text_or(row, "task_name");
+        let registration_id = text_or(row, "registration_id");
+
+        let attempt_rows = self.db.read_json(
+            "SELECT id, attempt_no, state, exit_code, failure_reason, started_at,
+                    finished_at, log_path, summary, results_truncated
+             FROM attempts WHERE execution_id = ?1
+             ORDER BY attempt_no ASC, id ASC",
+            &[&execution_id],
+        )?;
+        let mut attempts = Vec::with_capacity(attempt_rows.len());
+        for attempt in &attempt_rows {
+            let id = text_or(attempt, "id");
+            let log_available = opt_text(attempt, "log_path")
+                .is_some_and(|path| !path.is_empty() && Path::new(&path).exists());
+            attempts.push(AttemptDto {
+                run_id: id.clone(),
+                attempt_id: id,
+                attempt_no: u32_from(opt_int(attempt, "attempt_no").unwrap_or(0)),
+                state: parse_stored::<AttemptState>(&text_or(attempt, "state"))?,
+                exit_code: opt_int(attempt, "exit_code"),
+                failure_reason: parse_opt_failure(opt_text(attempt, "failure_reason"))?,
+                started_at: opt_text(attempt, "started_at"),
+                finished_at: opt_text(attempt, "finished_at"),
+                log_available,
+                summary: opt_text(attempt, "summary"),
+                results_truncated: flag(attempt, "results_truncated"),
+            });
+        }
+
+        let artifact_rows = self.db.read_json(
+            "SELECT id, run_id, kind, path, label, description, available, truncated, created_at
+             FROM artifacts WHERE execution_id = ?1
+             ORDER BY created_at ASC, id ASC",
+            &[&execution_id],
+        )?;
+        let mut artifacts = Vec::with_capacity(artifact_rows.len());
+        for artifact in &artifact_rows {
+            artifacts.push(ArtifactDto {
+                id: text_or(artifact, "id"),
+                run_id: opt_text(artifact, "run_id"),
+                kind: text_or(artifact, "kind"),
+                path: text_or(artifact, "path"),
+                label: opt_text(artifact, "label"),
+                description: opt_text(artifact, "description"),
+                available: flag(artifact, "available"),
+                truncated: flag(artifact, "truncated"),
+                created_at: text_or(artifact, "created_at"),
+            });
+        }
+
+        let event_rows = self.db.read_json(
+            "SELECT id, seq, event_type, payload_json, created_at
+             FROM structured_events WHERE execution_id = ?1
+             ORDER BY seq ASC, id ASC",
+            &[&execution_id],
+        )?;
+        let mut structured_events = Vec::with_capacity(event_rows.len());
+        for event in &event_rows {
+            let payload = opt_text(event, "payload_json")
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or(Value::Null);
+            structured_events.push(StructuredEventDto {
+                id: opt_int(event, "id").unwrap_or(0),
+                seq: opt_int(event, "seq").unwrap_or(0),
+                event_type: text_or(event, "event_type"),
+                payload,
+                created_at: text_or(event, "created_at"),
+            });
+        }
+
+        Ok(ExecutionDetail {
+            revision: self.db.current_revision()?,
+            execution,
+            task_name,
+            registration_id,
+            attempts,
+            artifacts,
+            structured_events,
+            ui_blocks: Vec::new(),
+            protocol_warnings: Vec::new(),
+        })
+    }
+
+    // -- Service detail -----------------------------------------------------
+
+    pub fn service_detail(&self, registration_id: &str) -> Result<ServiceDetail, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT id, path, manifest_id, name, version, kind, trusted, auto_start,
+                    available, removed_at
+             FROM registered_scripts WHERE id = ?1",
+            &[&registration_id],
+        )?;
+        let Some(reg) = rows.first() else {
+            return Err(ReadModelError::not_found(format!(
+                "registration `{registration_id}` was not found"
+            )));
+        };
+        if text_or(reg, "kind") != "service" || opt_text(reg, "removed_at").is_some() {
+            return Err(ReadModelError::not_found(format!(
+                "service registration `{registration_id}` was not found"
+            )));
+        }
+        let def_rows = self.db.read_json(
+            "SELECT id, display_name, ready_timeout_seconds, max_restarts,
+                    restart_backoff_seconds_json, auto_restart_enabled,
+                    stable_reset_seconds, stop_grace_seconds
+             FROM service_definitions WHERE registration_id = ?1 LIMIT 1",
+            &[&registration_id],
+        )?;
+        let Some(def) = def_rows.first() else {
+            return Err(ReadModelError::not_found(format!(
+                "service definition for `{registration_id}` was not found"
+            )));
+        };
+        let service_id = text_or(def, "id");
+        let max_restarts = u32_from(opt_int(def, "max_restarts").unwrap_or(0));
+        let backoff: Vec<u64> =
+            serde_json::from_str(&text_or(def, "restart_backoff_seconds_json")).map_err(
+                |error| ReadModelError::storage(format!("bad restartBackoffSeconds JSON: {error}")),
+            )?;
+        let policy = ServicePolicyDto {
+            auto_start: flag(reg, "auto_start"),
+            ready_timeout_seconds: u64::try_from(opt_int(def, "ready_timeout_seconds").unwrap_or(0))
+                .unwrap_or(0),
+            max_restarts,
+            restart_backoff_seconds: backoff,
+            auto_restart_enabled: flag(def, "auto_restart_enabled"),
+            stable_reset_seconds: u64::try_from(opt_int(def, "stable_reset_seconds").unwrap_or(0))
+                .unwrap_or(0),
+            stop_grace_seconds: u64::try_from(opt_int(def, "stop_grace_seconds").unwrap_or(0))
+                .unwrap_or(0),
+        };
+
+        let recent_sessions = self.service_sessions_for(&service_id, 20)?;
+        let recovery_chain = self.latest_recovery_chain(&service_id)?;
+        let current_session = recent_sessions
+            .iter()
+            .find(|session| session.state != ServiceState::Stopped)
+            .cloned();
+        let last_session = recent_sessions
+            .iter()
+            .find(|session| {
+                current_session
+                    .as_ref()
+                    .is_none_or(|current| current.session_id != session.session_id)
+            })
+            .cloned();
+        let state = effective_service_state(current_session.as_ref(), recovery_chain.as_ref());
+        let runnable = flag(reg, "trusted") && flag(reg, "available");
+        let summary_kind = service_summary_kind(
+            runnable,
+            current_session.as_ref().map(|session| session.state),
+            recovery_chain.as_ref().map(|chain| chain.state.as_str()),
+        );
+        let (ready_url, ready_message, ready_links) = match &current_session {
+            Some(session) if session.state == ServiceState::Ready => (
+                session.ready_url.clone(),
+                session.ready_message.clone(),
+                session.ready_links.clone(),
+            ),
+            _ => (None, None, Vec::new()),
+        };
+        let restart_attempt = recovery_chain
+            .as_ref()
+            .map(|chain| chain.restart_attempt)
+            .unwrap_or(0);
+        let restart_budget_used = recovery_chain
+            .as_ref()
+            .map(|chain| chain.restart_budget_used)
+            .unwrap_or(0);
+        let remaining_restarts = max_restarts.saturating_sub(restart_budget_used);
+        let next_restart_at = recovery_chain
+            .as_ref()
+            .and_then(|chain| chain.next_restart_at.clone());
+
+        let mut allowed_actions = Vec::new();
+        if !runnable {
+            for action in ["start", "stop", "restart"] {
+                allowed_actions.push(AllowedAction::denied(
+                    action,
+                    "service is unavailable or not trusted",
+                ));
+            }
+        } else {
+            let running_like = state.is_running_like();
+            let can_stop = running_like || state == ServiceState::WaitingRestart;
+            allowed_actions.push(if can_stop {
+                AllowedAction::allowed("stop")
+            } else {
+                AllowedAction::denied("stop", "service is not running")
+            });
+            let can_start = matches!(
+                state,
+                ServiceState::Stopped
+                    | ServiceState::StartFailed
+                    | ServiceState::Crashed
+                    | ServiceState::RestartFailed
+            );
+            allowed_actions.push(if can_start {
+                AllowedAction::allowed("start")
+            } else if state == ServiceState::WaitingRestart {
+                AllowedAction::denied("start", "service is waiting to restart; stop or restart it")
+            } else {
+                AllowedAction::denied("start", "service is already running")
+            });
+            // A stopping service may already hold a pending restart request.
+            let can_restart = state != ServiceState::Stopping;
+            allowed_actions.push(if can_restart {
+                AllowedAction::allowed("restart")
+            } else {
+                AllowedAction::denied("restart", "service is stopping; wait for it to settle")
+            });
+        }
+
+        Ok(ServiceDetail {
+            revision: self.db.current_revision()?,
+            registration_id: registration_id.to_string(),
+            service_definition_id: service_id,
+            kind: "service".to_string(),
+            manifest_id: text_or(reg, "manifest_id"),
+            name: opt_text(def, "display_name")
+                .or_else(|| opt_text(reg, "name"))
+                .unwrap_or_default(),
+            version: opt_text(reg, "version"),
+            package_path: text_or(reg, "path"),
+            available: runnable,
+            trusted: flag(reg, "trusted"),
+            summary_kind,
+            state,
+            policy,
+            current_session,
+            last_session,
+            recent_sessions,
+            recovery_chain,
+            restart_attempt,
+            restart_budget_used,
+            remaining_restarts,
+            next_restart_at,
+            ready_url,
+            ready_message,
+            ready_links,
+            ai_policy: None,
+            contributed_tabs: Vec::new(),
+            contributed_actions: Vec::new(),
+            allowed_actions,
+        })
+    }
+
+    fn service_sessions_for(
+        &self,
+        service_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ServiceSessionDto>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT id, recovery_chain_id, trigger_type, caller_id, state, pid,
+                    started_at, ready_at, finished_at, exit_code, ready_addresses_json,
+                    summary
+             FROM service_sessions
+             WHERE service_id = ?1
+             ORDER BY COALESCE(started_at, created_at) DESC, rowid DESC
+             LIMIT ?2",
+            &[&service_id, &(limit as i64)],
+        )?;
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let (ready_url, ready_message, ready_links) =
+                parse_ready(opt_text(row, "ready_addresses_json").as_deref())
+                    .unwrap_or((None, None, Vec::new()));
+            sessions.push(ServiceSessionDto {
+                session_id: text_or(row, "id"),
+                state: parse_stored::<ServiceState>(&text_or(row, "state"))?,
+                trigger_type: text_or(row, "trigger_type"),
+                caller_id: opt_text(row, "caller_id"),
+                pid: opt_int(row, "pid"),
+                started_at: opt_text(row, "started_at"),
+                ready_at: opt_text(row, "ready_at"),
+                finished_at: opt_text(row, "finished_at"),
+                exit_code: opt_int(row, "exit_code"),
+                summary: opt_text(row, "summary"),
+                recovery_chain_id: opt_text(row, "recovery_chain_id"),
+                ready_url,
+                ready_message,
+                ready_links,
+            });
+        }
+        Ok(sessions)
+    }
+
+    fn latest_recovery_chain(
+        &self,
+        service_id: &str,
+    ) -> Result<Option<RecoveryChainDto>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT id, state, restart_attempt, restart_budget_used, next_restart_at,
+                    created_at, updated_at
+             FROM recovery_chains
+             WHERE service_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            &[&service_id],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let state = text_or(row, "state");
+        if !matches!(
+            state.as_str(),
+            "active" | "waiting_restart" | "restart_failed" | "cancelled"
+        ) {
+            return Err(ReadModelError::storage(format!(
+                "invalid stored recovery chain state `{state}`"
+            )));
+        }
+        Ok(Some(RecoveryChainDto {
+            chain_id: text_or(row, "id"),
+            state,
+            restart_attempt: u32_from(opt_int(row, "restart_attempt").unwrap_or(0)),
+            restart_budget_used: u32_from(opt_int(row, "restart_budget_used").unwrap_or(0)),
+            next_restart_at: opt_text(row, "next_restart_at"),
+            created_at: text_or(row, "created_at"),
+            updated_at: text_or(row, "updated_at"),
+        }))
+    }
+
+    // -- Appearance settings ------------------------------------------------
+
+    pub fn appearance_settings(&self) -> Result<AppearanceSettings, ReadModelError> {
+        let revision = self.db.current_revision()?;
+        let read_text = |key: &str, fallback: &str| -> Result<String, ReadModelError> {
+            Ok(match self.read_setting(key)? {
+                Some(Value::String(value)) => value,
+                _ => fallback.to_string(),
+            })
+        };
+        Ok(AppearanceSettings {
+            revision,
+            theme: read_text("theme", DEFAULT_THEME)?,
+            preferred_light_theme: read_text(
+                "preferred_light_theme",
+                DEFAULT_PREFERRED_LIGHT_THEME,
+            )?,
+            preferred_dark_theme: read_text("preferred_dark_theme", DEFAULT_PREFERRED_DARK_THEME)?,
+            density: read_text("density", DEFAULT_DENSITY)?,
+        })
+    }
+
+    pub fn update_appearance_settings(
+        &self,
+        request: &UpdateAppearanceSettingsRequest,
+    ) -> Result<AppearanceSettings, ReadModelError> {
+        let mut updates: Vec<(&'static str, String)> = Vec::new();
+        if let Some(theme) = &request.theme {
+            if !BUILT_IN_THEMES.contains(&theme.as_str()) {
+                return Err(ReadModelError::validation(format!(
+                    "unsupported theme `{theme}`; expected one of system, notion-linear, cyberpunk-2077"
+                )));
+            }
+            updates.push(("theme", encode_setting_string(theme)));
+        }
+        if let Some(theme) = &request.preferred_light_theme {
+            if !BUILT_IN_PREFERRED_THEMES.contains(&theme.as_str()) {
+                return Err(ReadModelError::validation(format!(
+                    "unsupported preferredLightTheme `{theme}`; expected notion-linear or cyberpunk-2077"
+                )));
+            }
+            updates.push(("preferred_light_theme", encode_setting_string(theme)));
+        }
+        if let Some(theme) = &request.preferred_dark_theme {
+            if !BUILT_IN_PREFERRED_THEMES.contains(&theme.as_str()) {
+                return Err(ReadModelError::validation(format!(
+                    "unsupported preferredDarkTheme `{theme}`; expected notion-linear or cyberpunk-2077"
+                )));
+            }
+            updates.push(("preferred_dark_theme", encode_setting_string(theme)));
+        }
+        if let Some(density) = &request.density {
+            if !DENSITIES.contains(&density.as_str()) {
+                return Err(ReadModelError::validation(format!(
+                    "unsupported density `{density}`; expected comfortable or compact"
+                )));
+            }
+            updates.push(("density", encode_setting_string(density)));
+        }
+        if updates.is_empty() {
+            return Err(ReadModelError::validation(
+                "at least one appearance setting is required",
+            ));
+        }
+        self.db.with_write_txn(|tx| {
+            for (key, value_json) in &updates {
+                upsert_setting_tx(tx, key, value_json)?;
+            }
+            Ok(())
+        })?;
+        self.appearance_settings()
+    }
+
+    // -- Notification read cursor -------------------------------------------
+
+    pub fn mark_notifications_read(
+        &self,
+        through_activity_id: Option<i64>,
+    ) -> Result<NotificationReadState, ReadModelError> {
+        if let Some(id) = through_activity_id {
+            if id < 0 {
+                return Err(ReadModelError::validation(
+                    "throughActivityId must be a non-negative activity id",
+                ));
+            }
+        }
+        let current = self.notification_read_cursor()?;
+        let (_, latest_before) = self.notification_stats()?;
+        let latest_cap = latest_before.unwrap_or(0);
+        let requested = through_activity_id.unwrap_or(latest_cap).min(latest_cap);
+        let next = current.max(requested);
+        if next > current {
+            self.db.with_write_txn(|tx| {
+                upsert_setting_tx(tx, NOTIFICATION_READ_CURSOR_KEY, &next.to_string())?;
+                Ok(())
+            })?;
+        }
+        let revision = self.db.current_revision()?;
+        let (unread, latest) = self.notification_stats()?;
+        Ok(NotificationReadState {
+            revision,
+            read_through_id: next,
+            unread_notification_count: u32_from(unread),
+            latest_notification_id: latest,
+        })
+    }
+
+    fn read_setting(&self, key: &str) -> Result<Option<Value>, ReadModelError> {
+        let rows = self.db.read_json(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            &[&key],
+        )?;
+        let Some(raw) = rows
+            .first()
+            .and_then(|row| row.get("value_json"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str::<Value>(raw)
+            .map(Some)
+            .map_err(|error| ReadModelError::storage(format!("settings.{key} is not valid JSON: {error}")))
+    }
+
+    fn notification_read_cursor(&self) -> Result<i64, ReadModelError> {
+        Ok(self
+            .read_setting(NOTIFICATION_READ_CURSOR_KEY)?
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0)
+            .max(0))
+    }
+
+    fn notification_stats(&self) -> Result<(i64, Option<i64>), ReadModelError> {
+        let cursor = self.notification_read_cursor()?;
+        let unread_rows = self.db.read_json(
+            "SELECT COUNT(*) AS n FROM activities
+             WHERE entity_type IN ('notify', 'notification') AND id > ?1",
+            &[&cursor],
+        )?;
+        let unread = unread_rows
+            .first()
+            .and_then(|row| opt_int(row, "n"))
+            .unwrap_or(0)
+            .max(0);
+        let latest_rows = self.db.read_json(
+            "SELECT MAX(id) AS latest FROM activities
+             WHERE entity_type IN ('notify', 'notification')",
+            &[],
+        )?;
+        let latest = latest_rows.first().and_then(|row| opt_int(row, "latest"));
+        Ok((unread, latest))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+fn encode_setting_string(value: &str) -> String {
+    Value::String(value.to_string()).to_string()
+}
+
+fn upsert_setting_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    value_json: &str,
+) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![key, value_json],
+    )?;
+    Ok(())
+}
+
+fn manifest_inputs(manifest_json: Option<&str>) -> Vec<Value> {
+    manifest_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|manifest| manifest.get("inputs").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+}
+
+fn execution_card_from_row(row: &ReadRow) -> Result<ExecutionCard, ReadModelError> {
+    Ok(ExecutionCard {
+        execution_id: text_or(row, "execution_id"),
+        request_id: text_or(row, "request_id"),
+        registration_id: text_or(row, "registration_id"),
+        status: parse_stored::<ExecutionState>(&text_or(row, "state"))?,
+        attempt: u32_from(opt_int(row, "attempt_count").unwrap_or(0)),
+        run_id: opt_text(row, "run_id"),
+        trigger_type: opt_text(row, "trigger_type"),
+        principal_type: opt_text(row, "principal_type"),
+        principal_id: opt_text(row, "principal_id"),
+        started_at: opt_text(row, "started_at"),
+        finished_at: opt_text(row, "finished_at"),
+        next_retry_at: opt_text(row, "next_retry_at"),
+        exit_code: opt_int(row, "exit_code"),
+        failure_reason: parse_opt_failure(opt_text(row, "failure_reason"))?,
+        inputs_summary: opt_text(row, "inputs_summary"),
+        stage: None,
+        progress: None,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TaskStats {
+    stopping: u32,
+    running: u32,
+    waiting_retry: u32,
+    active: u32,
+    queued: u32,
+}
+
+fn task_summary_kind(available: bool, stats: &TaskStats, terminal_attention: bool) -> SummaryKind {
+    if !available {
+        SummaryKind::Unavailable
+    } else if stats.stopping > 0 {
+        SummaryKind::Stopping
+    } else if stats.running > 0 {
+        SummaryKind::Running
+    } else if stats.waiting_retry > 0 || stats.queued > 0 {
+        SummaryKind::Waiting
+    } else if terminal_attention {
+        SummaryKind::Attention
+    } else {
+        SummaryKind::Idle
+    }
+}
+
+fn service_summary_kind(
+    available: bool,
+    session_state: Option<ServiceState>,
+    chain_state: Option<&str>,
+) -> SummaryKind {
+    if !available {
+        return SummaryKind::Unavailable;
+    }
+    match session_state {
+        Some(ServiceState::Stopping) => SummaryKind::Stopping,
+        Some(ServiceState::Ready) => SummaryKind::Running,
+        Some(ServiceState::Starting) | Some(ServiceState::RunningNotReady) => {
+            SummaryKind::Waiting
+        }
+        Some(ServiceState::Crashed)
+        | Some(ServiceState::StartFailed)
+        | Some(ServiceState::RestartFailed)
+        | Some(ServiceState::WaitingRestart) => SummaryKind::Attention,
+        Some(ServiceState::Stopped) | None => {
+            if chain_state == Some("waiting_restart") {
+                SummaryKind::Attention
+            } else {
+                SummaryKind::Idle
+            }
+        }
+    }
+}
+
+fn service_session_active(state: ServiceState) -> bool {
+    matches!(
+        state,
+        ServiceState::Starting
+            | ServiceState::Ready
+            | ServiceState::RunningNotReady
+            | ServiceState::WaitingRestart
+            | ServiceState::Stopping
+    )
+}
+
+fn effective_service_state(
+    current_session: Option<&ServiceSessionDto>,
+    chain: Option<&RecoveryChainDto>,
+) -> ServiceState {
+    match current_session {
+        Some(session) => session.state,
+        None => {
+            if chain.is_some_and(|chain| chain.state == "waiting_restart") {
+                ServiceState::WaitingRestart
+            } else {
+                ServiceState::Stopped
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Activity mapping
+// ---------------------------------------------------------------------------
+
+struct ActivityResolver<'a> {
+    db: &'a Database,
+    /// registration id -> (kind, removed)
+    scripts: HashMap<String, (String, bool)>,
+    /// task definition id -> registration id
+    tasks: HashMap<String, String>,
+    /// service definition id -> registration id
+    services: HashMap<String, String>,
+    /// request id -> registration id
+    requests: HashMap<String, String>,
+    /// execution id -> (registration id, request id)
+    executions: HashMap<String, (String, String)>,
+    /// attempt id -> (registration id, request id)
+    attempts: HashMap<String, (String, String)>,
+}
+
+impl<'a> ActivityResolver<'a> {
+    fn new(db: &'a Database) -> Result<Self, ReadModelError> {
+        let mut scripts = HashMap::new();
+        for row in db.read_json(
+            "SELECT id, kind, removed_at FROM registered_scripts",
+            &[],
+        )? {
+            let id = text_or(&row, "id");
+            scripts.insert(
+                id,
+                (text_or(&row, "kind"), opt_text(&row, "removed_at").is_some()),
+            );
+        }
+        let mut tasks = HashMap::new();
+        for row in db.read_json("SELECT id, registration_id FROM task_definitions", &[])? {
+            tasks.insert(text_or(&row, "id"), text_or(&row, "registration_id"));
+        }
+        let mut services = HashMap::new();
+        for row in db.read_json("SELECT id, registration_id FROM service_definitions", &[])? {
+            services.insert(text_or(&row, "id"), text_or(&row, "registration_id"));
+        }
+        Ok(Self {
+            db,
+            scripts,
+            tasks,
+            services,
+            requests: HashMap::new(),
+            executions: HashMap::new(),
+            attempts: HashMap::new(),
+        })
+    }
+
+    fn is_removed(&self, registration_id: &Option<String>) -> bool {
+        registration_id
+            .as_ref()
+            .and_then(|id| self.scripts.get(id))
+            .is_some_and(|(_, removed)| *removed)
+    }
+
+    /// Route for a registration: live detail route, or the read-only history
+    /// route once the registration has been removed (doc/04 §4.1/§4.5).
+    fn route(&self, registration_id: &str) -> Option<String> {
+        let (kind, removed) = self.scripts.get(registration_id)?;
+        if *removed {
+            return Some(format!("/history/removed/{registration_id}"));
+        }
+        match kind.as_str() {
+            "task" => Some(format!("/tasks/{registration_id}")),
+            "service" => Some(format!("/services/{registration_id}")),
+            "plugin" => Some(format!("/plugins/{registration_id}")),
+            _ => None,
+        }
+    }
+
+    fn registration_of_request(
+        &mut self,
+        request_id: &str,
+    ) -> Result<Option<String>, ReadModelError> {
+        if let Some(reg) = self.requests.get(request_id) {
+            return Ok(Some(reg.clone()));
+        }
+        let rows = self.db.read_json(
+            "SELECT registration_id FROM task_requests WHERE id = ?1",
+            &[&request_id],
+        )?;
+        let reg = rows.first().and_then(|row| opt_text(row, "registration_id"));
+        if let Some(reg) = &reg {
+            self.requests.insert(request_id.to_string(), reg.clone());
+        }
+        Ok(reg)
+    }
+
+    fn registration_of_execution(
+        &mut self,
+        execution_id: &str,
+    ) -> Result<Option<String>, ReadModelError> {
+        if let Some((reg, _)) = self.executions.get(execution_id) {
+            return Ok(Some(reg.clone()));
+        }
+        let rows = self.db.read_json(
+            "SELECT t.registration_id AS registration_id, e.request_id AS request_id
+             FROM executions e JOIN task_definitions t ON t.id = e.task_id
+             WHERE e.id = ?1",
+            &[&execution_id],
+        )?;
+        let found = rows.first().map(|row| {
+            (
+                text_or(row, "registration_id"),
+                text_or(row, "request_id"),
+            )
+        });
+        if let Some((reg, request_id)) = &found {
+            self.executions
+                .insert(execution_id.to_string(), (reg.clone(), request_id.clone()));
+        }
+        Ok(found.map(|(reg, _)| reg))
+    }
+
+    fn registration_of_attempt(
+        &mut self,
+        attempt_id: &str,
+    ) -> Result<Option<String>, ReadModelError> {
+        if let Some((reg, _)) = self.attempts.get(attempt_id) {
+            return Ok(Some(reg.clone()));
+        }
+        let rows = self.db.read_json(
+            "SELECT t.registration_id AS registration_id, e.request_id AS request_id
+             FROM attempts a
+             JOIN executions e ON e.id = a.execution_id
+             JOIN task_definitions t ON t.id = e.task_id
+             WHERE a.id = ?1",
+            &[&attempt_id],
+        )?;
+        let found = rows.first().map(|row| {
+            (
+                text_or(row, "registration_id"),
+                text_or(row, "request_id"),
+            )
+        });
+        if let Some((reg, request_id)) = &found {
+            self.attempts
+                .insert(attempt_id.to_string(), (reg.clone(), request_id.clone()));
+        }
+        Ok(found.map(|(reg, _)| reg))
+    }
+
+    fn resolve_notification(&mut self, payload: Option<&Value>) -> (Option<String>, Option<String>) {
+        let entity_type = payload
+            .and_then(|p| p.get("entityType"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let entity_id = payload
+            .and_then(|p| p.get("entityId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match entity_type {
+            "task" => {
+                // `NotificationActivation::task` stores the registration id.
+                let route = self.route(entity_id);
+                let reg = route.as_ref().map(|_| entity_id.to_string());
+                (reg, route)
+            }
+            "service" => {
+                // Host-generated service notifications carry the service
+                // definition id; accept a registration id too.
+                let reg = self
+                    .services
+                    .get(entity_id)
+                    .cloned()
+                    .or_else(|| {
+                        self.scripts
+                            .get(entity_id)
+                            .filter(|(kind, _)| kind == "service")
+                            .map(|_| entity_id.to_string())
+                    });
+                let route = reg.as_deref().and_then(|id| self.route(id));
+                (reg, route)
+            }
+            "gateway" => (None, Some("/gateway".to_string())),
+            "activity" | "system" => (None, Some("/activity".to_string())),
+            _ => (None, None),
+        }
+    }
+
+    fn map_row(&mut self, row: &ReadRow) -> Result<ActivityItem, ReadModelError> {
+        let id = opt_int(row, "id").unwrap_or(0);
+        let entity_type = text_or(row, "entity_type");
+        let entity_id = text_or(row, "entity_id");
+        let kind = text_or(row, "kind");
+        let message = text_or(row, "message");
+        let created_at = text_or(row, "created_at");
+        let payload = opt_text(row, "payload_json").and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let category = activity_category(&entity_type);
+
+        let (registration_id, navigate_to) = match entity_type.as_str() {
+            "request" => {
+                let reg = self.registration_of_request(&entity_id)?;
+                let nav = reg.as_deref().and_then(|id| self.route(id));
+                (reg, nav)
+            }
+            "execution" => {
+                let reg = self.registration_of_execution(&entity_id)?;
+                let nav = reg.as_deref().and_then(|id| self.route(id));
+                (reg, nav)
+            }
+            "attempt" => {
+                let reg = self.registration_of_attempt(&entity_id)?;
+                let nav = reg.as_deref().and_then(|id| self.route(id));
+                (reg, nav)
+            }
+            "service" => {
+                // Service Activity rows normally carry the service definition
+                // id; registration lifecycle rows (`registration_created`,
+                // `registration_updated`, ...) carry the registration id.
+                let reg = self
+                    .services
+                    .get(&entity_id)
+                    .cloned()
+                    .or_else(|| {
+                        self.scripts
+                            .get(&entity_id)
+                            .filter(|(kind, _)| kind == "service")
+                            .map(|_| entity_id.clone())
+                    });
+                let nav = reg.as_deref().and_then(|id| self.route(id));
+                (reg, nav)
+            }
+            "task" => {
+                // Registration lifecycle rows use the registration id; other
+                // task rows may reference the task definition id.
+                let reg = self
+                    .scripts
+                    .get(&entity_id)
+                    .filter(|(kind, _)| kind == "task")
+                    .map(|_| entity_id.clone())
+                    .or_else(|| self.tasks.get(&entity_id).cloned());
+                let nav = reg.as_deref().and_then(|id| self.route(id));
+                (reg, nav)
+            }
+            "plugin" => {
+                if self.scripts.contains_key(&entity_id) {
+                    (Some(entity_id.clone()), self.route(&entity_id))
+                } else {
+                    (None, None)
+                }
+            }
+            "gateway" => (None, Some("/gateway".to_string())),
+            "protocol" => (None, None),
+            "notify" | "notification" => self.resolve_notification(payload.as_ref()),
+            _ => (None, Some("/activity".to_string())),
+        };
+
+        let severity = activity_severity(&entity_type, &kind, payload.as_ref());
+        Ok(ActivityItem {
+            id,
+            category,
+            severity,
+            entity_type,
+            entity_id,
+            registration_id,
+            kind,
+            message,
+            created_at,
+            navigate_to,
+            payload,
+        })
+    }
+}
+
+fn activity_category(entity_type: &str) -> ActivityCategory {
+    match entity_type {
+        "request" | "execution" | "attempt" | "task" => ActivityCategory::Task,
+        "service" => ActivityCategory::Service,
+        "plugin" => ActivityCategory::Plugin,
+        "gateway" => ActivityCategory::Gateway,
+        "notify" | "notification" => ActivityCategory::Notify,
+        "protocol" => ActivityCategory::Protocol,
+        _ => ActivityCategory::System,
+    }
+}
+
+fn activity_severity(
+    entity_type: &str,
+    kind: &str,
+    payload: Option<&Value>,
+) -> ActivitySeverity {
+    if matches!(entity_type, "notify" | "notification") {
+        return match payload
+            .and_then(|p| p.get("level"))
+            .and_then(Value::as_str)
+        {
+            Some("error") => ActivitySeverity::Error,
+            Some("warning") => ActivitySeverity::Warning,
+            _ => ActivitySeverity::Info,
+        };
+    }
+    let lower = kind.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if has(&[
+        "failed",
+        "failure",
+        "exhausted",
+        "error",
+        "crashed",
+        "timed_out",
+        "timeout",
+        "interrupted",
+        "degraded",
+    ]) {
+        ActivitySeverity::Error
+    } else if has(&[
+        "retry", "waiting", "restart", "cancel", "skip", "replaced", "stopping", "queue",
+        "warning",
+    ]) {
+        ActivitySeverity::Warning
+    } else {
+        ActivitySeverity::Info
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn models() -> ReadModels {
+        ReadModels::new(Arc::new(Database::open_in_memory().unwrap()))
+    }
+
+    fn insert_activity(db: &Database, entity_type: &str, entity_id: &str, kind: &str, payload: Option<Value>) {
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO activities (entity_type, entity_id, kind, message, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '2026-01-01T00:00:00.000Z')",
+                params![
+                    entity_type,
+                    entity_id,
+                    kind,
+                    format!("message-{kind}"),
+                    payload.map(|p| p.to_string())
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn appearance_defaults_match_first_start_migration_and_updates_bump_revision() {
+        let models = models();
+        let initial = models.appearance_settings().unwrap();
+        assert_eq!(initial.theme, "system");
+        assert_eq!(initial.preferred_light_theme, "notion-linear");
+        assert_eq!(initial.preferred_dark_theme, "cyberpunk-2077");
+        assert_eq!(initial.density, "comfortable");
+
+        let updated = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                theme: Some("cyberpunk-2077".to_string()),
+                density: Some("compact".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.theme, "cyberpunk-2077");
+        assert_eq!(updated.density, "compact");
+        assert_eq!(updated.preferred_light_theme, "notion-linear");
+        assert!(updated.revision > initial.revision);
+
+        let reread = models.appearance_settings().unwrap();
+        assert_eq!(reread.theme, "cyberpunk-2077");
+        assert_eq!(reread.density, "compact");
+        assert_eq!(reread.revision, updated.revision);
+    }
+
+    #[test]
+    fn appearance_update_rejects_unknown_or_non_builtin_values_without_writing() {
+        let models = models();
+        let before = models.appearance_settings().unwrap();
+
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                theme: Some("tokyo-night".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                theme: Some("plugin:com.example:dark".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                preferred_light_theme: Some("system".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                density: Some("cozy".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest::default())
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        // A partially invalid update must not persist its valid fields.
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                density: Some("compact".to_string()),
+                theme: Some("tokyo-night".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        let after = models.appearance_settings().unwrap();
+        assert_eq!(after.theme, before.theme);
+        assert_eq!(after.density, before.density);
+        assert_eq!(after.revision, before.revision);
+    }
+
+    #[test]
+    fn notification_cursor_counts_unread_and_is_monotonic() {
+        let models = models();
+        let db = models.database();
+        let baseline = models.shell_navigation().unwrap();
+        assert_eq!(baseline.unread_notification_count, 0);
+        assert_eq!(baseline.latest_notification_id, None);
+
+        insert_activity(&db, "notify", "reg-1", "notification", Some(json!({"level": "warning"})));
+        insert_activity(&db, "request", "req-1", "request_started", None);
+        insert_activity(&db, "notify", "reg-1", "notification", Some(json!({"level": "error"})));
+
+        let nav = models.shell_navigation().unwrap();
+        assert_eq!(nav.unread_notification_count, 2);
+        assert!(nav.latest_notification_id.is_some());
+        let latest = nav.latest_notification_id.unwrap();
+
+        // Marking through the first notification leaves the second unread.
+        let partial = models.mark_notifications_read(Some(latest - 1)).unwrap();
+        assert_eq!(partial.read_through_id, latest - 1);
+        assert_eq!(partial.unread_notification_count, 1);
+
+        // Cursor never moves backwards, and ids past the latest are clamped.
+        let clamped = models.mark_notifications_read(Some(1_000_000)).unwrap();
+        assert_eq!(clamped.read_through_id, latest);
+        assert_eq!(clamped.unread_notification_count, 0);
+        let backwards = models.mark_notifications_read(Some(1)).unwrap();
+        assert_eq!(backwards.read_through_id, latest);
+        assert_eq!(backwards.unread_notification_count, 0);
+
+        // New notifications after the cursor become unread again.
+        insert_activity(&db, "notify", "reg-2", "notification", Some(json!({"level": "info"})));
+        let nav = models.shell_navigation().unwrap();
+        assert_eq!(nav.unread_notification_count, 1);
+        assert!(nav.latest_notification_id.unwrap() > latest);
+
+        let all = models.mark_notifications_read(None).unwrap();
+        assert_eq!(all.unread_notification_count, 0);
+        assert_eq!(all.latest_notification_id, nav.latest_notification_id);
+    }
+
+    #[test]
+    fn activity_page_maps_categories_severity_routes_and_filters() {
+        let models = models();
+        let db = models.database();
+        insert_activity(&db, "notify", "reg-1", "notification", Some(json!({"level": "warning"})));
+        insert_activity(&db, "gateway", "gateway", "gateway_error", None);
+        insert_activity(&db, "protocol", "proto", "protocol_warning", None);
+        insert_activity(&db, "custom_stream", "x", "something_happened", None);
+
+        let page = models.activity_page(&ActivityQuery::default()).unwrap();
+        assert_eq!(page.items.len(), 4);
+        // Newest first.
+        assert!(page.items[0].id > page.items[3].id);
+        let by_kind = |kind: &str| page.items.iter().find(|item| item.kind == kind).unwrap();
+
+        let notify = by_kind("notification");
+        assert_eq!(notify.category, ActivityCategory::Notify);
+        assert_eq!(notify.severity, ActivitySeverity::Warning);
+        // Unresolvable registration -> no fabricated route.
+        assert_eq!(notify.navigate_to, None);
+
+        let gateway = by_kind("gateway_error");
+        assert_eq!(gateway.category, ActivityCategory::Gateway);
+        assert_eq!(gateway.severity, ActivitySeverity::Error);
+        assert_eq!(gateway.navigate_to.as_deref(), Some("/gateway"));
+
+        assert_eq!(by_kind("protocol_warning").category, ActivityCategory::Protocol);
+        let system = by_kind("something_happened");
+        assert_eq!(system.category, ActivityCategory::System);
+        assert_eq!(system.navigate_to.as_deref(), Some("/activity"));
+
+        // Category + severity filters, and id-cursor pagination.
+        let only_notify = models
+            .activity_page(&ActivityQuery {
+                category: Some(ActivityCategory::Notify),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(only_notify.items.len(), 1);
+        assert_eq!(only_notify.items[0].id, notify.id);
+
+        let errors = models
+            .activity_page(&ActivityQuery {
+                severity: Some(ActivitySeverity::Error),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(errors.items.len(), 1);
+        assert_eq!(errors.items[0].id, gateway.id);
+
+        let newest = page.items[0].id;
+        let older = models
+            .activity_page(&ActivityQuery {
+                before_id: Some(newest),
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(older.items.len(), 2);
+        assert!(older.items.iter().all(|item| item.id < newest));
+        assert_eq!(older.next_cursor, Some(older.items[1].id));
+    }
+
+    #[test]
+    fn missing_details_return_not_found() {
+        let models = models();
+        assert_eq!(
+            models.task_detail("missing").unwrap_err().code,
+            ReadModelErrorCode::NotFound
+        );
+        assert_eq!(
+            models.service_detail("missing").unwrap_err().code,
+            ReadModelErrorCode::NotFound
+        );
+        assert_eq!(
+            models.execution_detail("missing").unwrap_err().code,
+            ReadModelErrorCode::NotFound
+        );
+    }
+}

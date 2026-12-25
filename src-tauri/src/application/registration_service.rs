@@ -21,6 +21,7 @@ use crate::protocol::manifest_loader::{
 };
 use crate::protocol::path_resolver::validate_local_drive_absolute_path;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -104,7 +105,8 @@ impl std::fmt::Display for RegistrationError {
 
 impl std::error::Error for RegistrationError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct TaskPolicy {
     pub timeout_seconds: Option<u64>,
     pub max_retries: u32,
@@ -164,7 +166,8 @@ impl TaskPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ServicePolicy {
     pub auto_start: bool,
     pub ready_timeout_seconds: u64,
