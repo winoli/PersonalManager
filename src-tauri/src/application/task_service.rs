@@ -48,7 +48,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
@@ -221,6 +221,7 @@ pub type ExecutionListener = Arc<dyn Fn(&str) + Send + Sync>;
 /// running attempt.
 pub struct RunControl {
     reason: AtomicU8,
+    force_terminate: AtomicBool,
     event_sink: Mutex<Option<TaskEventSink>>,
 }
 
@@ -236,6 +237,7 @@ impl Default for RunControl {
     fn default() -> Self {
         Self {
             reason: AtomicU8::new(Self::NONE),
+            force_terminate: AtomicBool::new(false),
             event_sink: Mutex::new(None),
         }
     }
@@ -281,6 +283,16 @@ impl RunControl {
 
     pub fn is_cancelled(&self) -> bool {
         self.reason.load(Ordering::SeqCst) != Self::NONE
+    }
+
+    /// Shutdown global deadline elapsed: the process executor must drop its
+    /// owned Job Object immediately instead of waiting for the grace period.
+    pub fn request_force_terminate(&self) {
+        self.force_terminate.store(true, Ordering::SeqCst);
+    }
+
+    pub fn force_terminate_requested(&self) -> bool {
+        self.force_terminate.load(Ordering::SeqCst)
     }
 
     pub fn set_event_sink(&self, sink: TaskEventSink) {
@@ -436,6 +448,14 @@ impl ScriptExecutor for ProcessExecutor {
             .timeout_seconds
             .map(|seconds| Instant::now() + StdDuration::from_secs(seconds));
         loop {
+            if control.force_terminate_requested() {
+                // Dropping the ManagedProcess closes its Job Object
+                // (KILL_ON_JOB_CLOSE), terminating only the owned tree.
+                drop(process);
+                return Ok(ExecutorOutcome::Failed {
+                    message: "forced shutdown deadline elapsed".to_string(),
+                });
+            }
             if let Some(reason) = control.cancel_reason() {
                 if let Err(error) = process.request_cancel(reason) {
                     // Without a cancel marker the supervisor's `wait()` would
@@ -751,6 +771,7 @@ struct TaskServiceInner {
     attempt_updates: Mutex<HashMap<String, AttemptUpdateState>>,
     listeners: Mutex<Vec<(u64, ExecutionListener)>>,
     next_listener_id: AtomicU64,
+    shutting_down: AtomicBool,
     #[cfg(test)]
     hooks: TestHooks,
 }
@@ -803,13 +824,27 @@ impl TaskService {
                 attempt_updates: Mutex::new(HashMap::new()),
                 listeners: Mutex::new(Vec::new()),
                 next_listener_id: AtomicU64::new(1),
+                shutting_down: AtomicBool::new(false),
                 #[cfg(test)]
                 hooks: TestHooks::default(),
             }),
         }
     }
 
+    /// Mark the application as shutting down: new submissions and due retry
+    /// launches are refused from this point on.
+    pub fn begin_shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.shutting_down.load(Ordering::SeqCst)
+    }
+
     pub fn submit(&self, request: SubmitRequest) -> Result<RequestReceipt, TaskError> {
+        if self.is_shutting_down() {
+            return Err(TaskError::conflict("application is shutting down"));
+        }
         self.inner.submit(request, None)
     }
 
@@ -820,6 +855,9 @@ impl TaskService {
         request: SubmitRequest,
         schedule: ScheduleAcceptance,
     ) -> Result<RequestReceipt, TaskError> {
+        if self.is_shutting_down() {
+            return Err(TaskError::conflict("application is shutting down"));
+        }
         if request.trigger_type != TriggerType::Schedule {
             return Err(TaskError::invalid_argument(
                 "scheduled admission requires trigger_type schedule",
@@ -913,6 +951,27 @@ impl TaskService {
         self.inner.stop_all()
     }
 
+    /// Shutdown cancellation: queued requests and active executions are
+    /// cancelled with the `shutdown` reason/cancel marker.
+    pub fn stop_all_for_shutdown(&self) -> Result<Vec<ExecutionSnapshot>, TaskError> {
+        self.inner.stop_all_for_shutdown()
+    }
+
+    /// Global shutdown deadline elapsed: ask process executors to drop their
+    /// owned Job Objects immediately (no extra grace wait).
+    pub fn force_shutdown(&self) {
+        for control in self
+            .inner
+            .runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+        {
+            control.request_cancel(ProcessCancelReason::Shutdown);
+            control.request_force_terminate();
+        }
+    }
+
     pub fn stop_all_for_registration(
         &self,
         registration_id: &str,
@@ -922,6 +981,9 @@ impl TaskService {
 
     /// Start attempts whose retry instant has been reached.
     pub fn process_due_retries(&self) -> Result<usize, TaskError> {
+        if self.is_shutting_down() {
+            return Ok(0);
+        }
         self.inner.process_due_retries()
     }
 
@@ -2239,6 +2301,19 @@ impl TaskServiceInner {
         self: &Arc<Self>,
         execution_id: &str,
     ) -> Result<ExecutionSnapshot, TaskError> {
+        self.stop_execution_inner_with(
+            execution_id,
+            ProcessCancelReason::User,
+            RequestReason::User,
+        )
+    }
+
+    fn stop_execution_inner_with(
+        self: &Arc<Self>,
+        execution_id: &str,
+        cancel_reason: ProcessCancelReason,
+        request_reason: RequestReason,
+    ) -> Result<ExecutionSnapshot, TaskError> {
         let lock = self.exec_lock(execution_id);
         let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let now_ts = format_ts(self.clock.now());
@@ -2291,14 +2366,14 @@ impl TaskServiceInner {
                         "Execution cancelled",
                         Some(&json!({
                             "requestId": execution.request_id,
-                            "reason": "user"
+                            "reason": request_reason.as_str()
                         })),
                         &now_ts,
                     )?;
                     return Ok(StopTxn::Final { registration_id });
                 }
                 if let Some(control) = &control {
-                    control.request_cancel(ProcessCancelReason::User);
+                    control.request_cancel(cancel_reason);
                 }
                 let mut changed = false;
                 if execution.state != ExecutionState::Stopping {
@@ -2361,6 +2436,18 @@ impl TaskServiceInner {
     }
 
     fn stop_all(self: &Arc<Self>) -> Result<Vec<ExecutionSnapshot>, TaskError> {
+        self.stop_all_with(ProcessCancelReason::User, RequestReason::User)
+    }
+
+    fn stop_all_for_shutdown(self: &Arc<Self>) -> Result<Vec<ExecutionSnapshot>, TaskError> {
+        self.stop_all_with(ProcessCancelReason::Shutdown, RequestReason::Shutdown)
+    }
+
+    fn stop_all_with(
+        self: &Arc<Self>,
+        cancel_reason: ProcessCancelReason,
+        request_reason: RequestReason,
+    ) -> Result<Vec<ExecutionSnapshot>, TaskError> {
         let rows = self
             .db
             .read_json(
@@ -2385,7 +2472,11 @@ impl TaskServiceInner {
             .collect();
         let mut snapshots = Vec::new();
         for registration_id in registrations {
-            snapshots.extend(self.stop_all_for_registration(&registration_id)?);
+            snapshots.extend(self.stop_all_for_registration_with(
+                &registration_id,
+                cancel_reason,
+                request_reason,
+            )?);
         }
         Ok(snapshots)
     }
@@ -2393,6 +2484,19 @@ impl TaskServiceInner {
     fn stop_all_for_registration(
         self: &Arc<Self>,
         registration_id: &str,
+    ) -> Result<Vec<ExecutionSnapshot>, TaskError> {
+        self.stop_all_for_registration_with(
+            registration_id,
+            ProcessCancelReason::User,
+            RequestReason::User,
+        )
+    }
+
+    fn stop_all_for_registration_with(
+        self: &Arc<Self>,
+        registration_id: &str,
+        cancel_reason: ProcessCancelReason,
+        request_reason: RequestReason,
     ) -> Result<Vec<ExecutionSnapshot>, TaskError> {
         let now_ts = format_ts(self.clock.now());
         let active_ids = {
@@ -2408,7 +2512,7 @@ impl TaskServiceInner {
                             &queued.id,
                             RequestStatus::Queued,
                             RequestStatus::Cancelled,
-                            Some(RequestReason::User),
+                            Some(request_reason),
                             &now_ts,
                         )? {
                             repo::insert_activity_tx(
@@ -2419,7 +2523,7 @@ impl TaskServiceInner {
                                 "Queued request cancelled",
                                 Some(&json!({
                                     "registrationId": registration_id,
-                                    "reason": "user"
+                                    "reason": request_reason.as_str()
                                 })),
                                 &now_ts,
                             )?;
@@ -2444,7 +2548,7 @@ impl TaskServiceInner {
         };
         let mut snapshots = Vec::new();
         for execution_id in active_ids {
-            match self.stop_execution_inner(&execution_id) {
+            match self.stop_execution_inner_with(&execution_id, cancel_reason, request_reason) {
                 Ok(snapshot) => snapshots.push(snapshot),
                 Err(error) if error.code == TaskErrorCode::Conflict => {}
                 Err(error) => return Err(error),

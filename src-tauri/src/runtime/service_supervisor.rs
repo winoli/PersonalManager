@@ -626,6 +626,16 @@ impl ServiceSupervisor {
         self.request(|response| Command::Stop { reason, response })
     }
 
+    /// Deliver a stop command without waiting for the actor response (used by
+    /// the application shutdown pipeline; the actor may be blocked in a host
+    /// callback). Any later response is ignored.
+    pub fn request_stop(&self, reason: CancelReason) {
+        let (response, _receiver) = mpsc::channel();
+        let _ = self
+            .sender
+            .send(Message::Command(Command::Stop { reason, response }));
+    }
+
     pub fn restart(&self, policy: &SupervisorPolicy) -> Result<ServiceSnapshot, String> {
         let policy = policy.clone();
         let gate = RestartGate::new();
@@ -670,6 +680,15 @@ impl ServiceSupervisor {
     pub fn snapshot(&self) -> Result<ServiceSnapshot, String> {
         self.request(|response| Command::Snapshot { response })
     }
+
+    /// Out-of-band shutdown: sets the flag immediately and wakes an idle
+    /// actor with the Shutdown command. Does not wait for the actor.
+    pub fn request_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        let _ = self
+            .sender
+            .send(Message::Command(Command::Shutdown { response: None }));
+    }
 }
 
 impl Drop for ServiceSupervisor {
@@ -677,10 +696,7 @@ impl Drop for ServiceSupervisor {
         // Signal shutdown out-of-band so a blocked actor observes it as soon as
         // its current host/factory call returns; the queued Shutdown command
         // only wakes an idle actor quickly.
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        let _ = self
-            .sender
-            .send(Message::Command(Command::Shutdown { response: None }));
+        self.request_shutdown();
         let completed = match self
             .done
             .lock()

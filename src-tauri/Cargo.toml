@@ -29,6 +29,9 @@ jsonschema = { version = "0.61", default-features = false }
 url = "2"
 regex = "1"
 windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Cryptography",

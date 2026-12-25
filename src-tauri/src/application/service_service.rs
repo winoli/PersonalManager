@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 use uuid::Uuid;
@@ -1101,6 +1101,7 @@ impl ServiceSupervisorHost for ServiceHost {
 struct ServiceServiceInner {
     ctx: Arc<ServiceHostContext>,
     supervisors: Mutex<HashMap<String, Arc<ServiceSupervisor>>>,
+    shutting_down: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -1134,6 +1135,7 @@ impl ServiceService {
             inner: Arc::new(ServiceServiceInner {
                 ctx,
                 supervisors: Mutex::new(HashMap::new()),
+                shutting_down: AtomicBool::new(false),
             }),
         }
     }
@@ -1193,11 +1195,54 @@ impl ServiceService {
         Ok(target)
     }
 
+    pub fn begin_shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Non-blocking cooperative stop request for every live supervisor
+    /// (shutdown reason); does not wait for actor responses.
+    pub fn request_shutdown_stop(&self) {
+        let supervisors = self
+            .inner
+            .supervisors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for supervisor in supervisors {
+            supervisor.request_stop(crate::runtime::process_supervisor::CancelReason::Shutdown);
+        }
+    }
+
+    /// Out-of-band forced shutdown after the global deadline: asks every
+    /// supervisor to terminate its owned process tree and clean up.
+    pub fn force_shutdown(&self) {
+        let supervisors = self
+            .inner
+            .supervisors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for supervisor in supervisors {
+            supervisor.request_shutdown();
+        }
+    }
+
     pub fn start(
         &self,
         registration_id: &str,
         trigger: ServiceTrigger,
     ) -> Result<ServiceSnapshot, ServiceError> {
+        if self.is_shutting_down() {
+            return Err(ServiceError::conflict("application is shutting down"));
+        }
         let target = self.require_target(registration_id)?;
         let supervisor = self.supervisor_for(registration_id, &target.service_id);
         supervisor
@@ -1230,6 +1275,9 @@ impl ServiceService {
     }
 
     pub fn restart(&self, registration_id: &str) -> Result<ServiceSnapshot, ServiceError> {
+        if self.is_shutting_down() {
+            return Err(ServiceError::conflict("application is shutting down"));
+        }
         let target = self.require_target(registration_id)?;
         let supervisor = self.supervisor_for(registration_id, &target.service_id);
         supervisor
