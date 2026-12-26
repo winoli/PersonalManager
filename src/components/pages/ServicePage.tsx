@@ -3,16 +3,19 @@
  * - 页头：服务状态、运行时长、主访问地址与复制/打开、启动/停止/重新启动。
  * - 启停重启严格按 `allowedActions` 启用，禁用时保留按钮并给出原因；
  *   操作受理与否都重新调用 `getServiceDetail` 取权威状态，不把“已受理”显示为“已就绪”。
- * - 当前会话、自动恢复、就绪地址与最近会话均来自服务详情读模型。
+ * - 当前会话、自动恢复、就绪地址与历史会话均来自服务详情读模型与真实历史 IPC。
+ * - 历史会话：游标分页、按需读取会话详情与结构化事件；无历史时回退展示上次会话。
+ * - 日志：受管日志面板查看当前会话或历史会话的真实日志（stdout / stderr 筛选、
+ *   向前加载更早、刷新尾部、缺失与截断说明），不接受任意文件路径。
  * - 策略：可编辑随客户端启动、就绪超时、独立的自动重启开关、最大重启次数、重启退避、
  *   稳定重置窗口与停止宽限期；保存经真实 IPC 并回读权威详情，不触发启停，修改在下次
  *   启动或重启服务（自启在下次打开客户端）时生效。
- * - 历史分页、日志、AI 网关访问策略、协议诊断、取消自动恢复等尚未接入，页面明确说明。
+ * - AI 网关访问策略、协议诊断、取消自动恢复等尚未接入，页面明确说明。
  */
 import { useCallback, useState } from 'react'
 import { ExternalLink, Play, RotateCw, Square } from 'lucide-react'
 
-import type { ServiceDetail, ServiceSessionDto } from '@/api/client'
+import type { ServiceDetail } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
 import { describeFailure } from './errors'
@@ -20,10 +23,11 @@ import {
   actionAvailability,
   serviceStateLabel,
   serviceStateTone,
-  triggerLabel,
 } from './labels'
+import { ManagedLogPanel } from './ManagedLog'
 import type { PagesPort } from './port'
 import { ServicePolicyEditor } from './ServicePolicyEditor'
+import { serviceSessionItems, ServiceSessionHistory } from './ServiceHistory'
 import { formatCountdown, formatElapsed } from './time'
 import {
   ActionButton,
@@ -53,65 +57,6 @@ function serviceRevision(detail: ServiceDetail): number {
   return detail.revision
 }
 
-function sessionItems(session: ServiceSessionDto): KeyValueItem[] {
-  const items: KeyValueItem[] = [
-    { label: t('service.sessionId'), value: <Mono>{session.sessionId}</Mono> },
-  ]
-  if (session.pid !== null) {
-    items.push({
-      label: t('service.pid'),
-      value: <span className="pm-tabular">{session.pid}</span>,
-    })
-  }
-  items.push({ label: t('service.trigger'), value: triggerLabel(session.triggerType) })
-  if (session.callerId) {
-    items.push({ label: t('service.caller'), value: session.callerId })
-  }
-  if (session.startedAt) {
-    items.push({
-      label: t('service.startedAt'),
-      value: (
-        <span className="pm-tabular" title={isoTitle(session.startedAt)}>
-          {formatDateTime(session.startedAt)}
-        </span>
-      ),
-    })
-  }
-  if (session.readyAt) {
-    items.push({
-      label: t('service.readyAt'),
-      value: (
-        <span className="pm-tabular" title={isoTitle(session.readyAt)}>
-          {formatDateTime(session.readyAt)}
-        </span>
-      ),
-    })
-  }
-  if (session.finishedAt) {
-    items.push({
-      label: t('service.finishedAt'),
-      value: (
-        <span className="pm-tabular" title={isoTitle(session.finishedAt)}>
-          {formatDateTime(session.finishedAt)}
-        </span>
-      ),
-    })
-  }
-  if (session.exitCode !== null) {
-    items.push({
-      label: t('service.sessionExitCode'),
-      value: <span className="pm-tabular">{session.exitCode}</span>,
-    })
-  }
-  if (session.readyMessage) {
-    items.push({ label: t('service.readyMessage'), value: session.readyMessage })
-  }
-  if (session.summary) {
-    items.push({ label: t('service.sessionSummary'), value: session.summary })
-  }
-  return items
-}
-
 export function ServicePage({ port, registrationId, refreshToken }: ServicePageProps) {
   const load = useCallback(() => port.getServiceDetail(registrationId), [port, registrationId])
   const resource = usePageResource(load, { refreshToken, getRevision: serviceRevision })
@@ -125,6 +70,9 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
   const [pendingAction, setPendingAction] = useState<ServiceActionName | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionDone, setActionDone] = useState<string | null>(null)
+
+  const [logSessionId, setLogSessionId] = useState<string | null>(null)
+  const [historyNonce, setHistoryNonce] = useState(0)
 
   if (resource.status === 'loading' && !detail) {
     return (
@@ -192,6 +140,7 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
       )
     } finally {
       setPendingAction(null)
+      setHistoryNonce((value) => value + 1)
       // 无论成败都以重新读取的服务详情为准（doc/04 §4.4）。
       resource.reload()
     }
@@ -240,8 +189,8 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
     })
   }
 
-  const recentSessions = detail.recentSessions
-  const fallbackSession = recentSessions.length === 0 ? detail.lastSession : null
+  const currentSession = detail.currentSession
+  const fallbackSession = detail.recentSessions[0] ?? detail.lastSession
 
   return (
     <div className="pm-page">
@@ -339,8 +288,15 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
       </header>
 
       <Section title={t('service.currentSessionTitle')}>
-        {detail.currentSession ? (
-          <KeyValueList items={sessionItems(detail.currentSession)} />
+        {currentSession ? (
+          <div className="pm-stack">
+            <KeyValueList items={serviceSessionItems(currentSession)} />
+            <div className="pm-page__actions">
+              <ActionButton size="sm" onClick={() => setLogSessionId(currentSession.sessionId)}>
+                {t('history.viewLog')}
+              </ActionButton>
+            </div>
+          </div>
         ) : (
           <div className="pm-page__state" data-state="empty">
             <p className="pm-page__text">{t('service.currentSessionEmpty')}</p>
@@ -381,36 +337,28 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
         </Section>
       ) : null}
 
-      <Section title={t('service.recentSessionsTitle')}>
-        {recentSessions.length === 0 && fallbackSession === null ? (
-          <div className="pm-page__state" data-state="empty">
-            <p className="pm-page__text">{t('service.recentSessionsEmpty')}</p>
-          </div>
-        ) : recentSessions.length === 0 && fallbackSession ? (
-          <div className="pm-card">
-            <div className="pm-section__head">
-              <h3 className="pm-card__title">{t('service.lastSessionTitle')}</h3>
-              <StatusBadge
-                label={serviceStateLabel(fallbackSession.state)}
-                tone={serviceStateTone(fallbackSession.state)}
-              />
-            </div>
-            <KeyValueList items={sessionItems(fallbackSession)} />
+      <ServiceSessionHistory
+        port={port}
+        registrationId={registrationId}
+        reloadToken={refreshToken + historyNonce}
+        fallbackSession={fallbackSession}
+        onSelectLog={setLogSessionId}
+      />
+
+      <Section title={t('service.logTitle')}>
+        {logSessionId ? (
+          <div className="pm-stack">
+            <p className="pm-meta">{t('logPanel.currentSession', { sessionId: logSessionId })}</p>
+            <ManagedLogPanel
+              key={logSessionId}
+              port={port}
+              source={{ kind: 'service', sessionId: logSessionId }}
+            />
           </div>
         ) : (
-          <ul className="pm-list">
-            {recentSessions.map((session) => (
-              <li key={session.sessionId} className="pm-list__row pm-stack pm-stack--tight">
-                <div className="pm-row pm-row--wrap">
-                  <StatusBadge
-                    label={serviceStateLabel(session.state)}
-                    tone={serviceStateTone(session.state)}
-                  />
-                </div>
-                <KeyValueList items={sessionItems(session)} />
-              </li>
-            ))}
-          </ul>
+          <div className="pm-page__state" data-state="empty">
+            <p className="pm-page__text">{t('logPanel.noSelectionService')}</p>
+          </div>
         )}
       </Section>
 

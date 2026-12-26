@@ -10,8 +10,15 @@ import {
   getActivityPage,
   getDashboard,
   getExecutionDetail,
+  getExecutionHistory,
+  getRequestDetail,
+  getRunLogPage,
   getServiceDetail,
+  getServiceLogPage,
+  getServiceSessionDetail,
+  getServiceSessionHistory,
   getTaskDetail,
+  getTaskRequestHistory,
   getTaskSchedule,
   precheckRegistration,
   previewConfigImport,
@@ -25,6 +32,8 @@ import {
   stopExecution,
   stopService,
   stopTaskExecutions,
+  tailRunLog,
+  tailServiceLog,
   updateServicePolicy,
   updateTaskPolicy,
 } from '@/api/client'
@@ -60,5 +69,17 @@ export function createPagesClientPort(): PagesPort {
     deleteTaskSchedule: (registrationId) => deleteTaskSchedule(registrationId),
     updateTaskPolicy: (registrationId, policy) => updateTaskPolicy(registrationId, policy),
     updateServicePolicy: (registrationId, policy) => updateServicePolicy(registrationId, policy),
+    getTaskRequestHistory: (registrationId, query = {}) =>
+      getTaskRequestHistory(registrationId, query),
+    getRequestDetail: (requestId) => getRequestDetail(requestId),
+    getExecutionHistory: (registrationId, query = {}) =>
+      getExecutionHistory(registrationId, query),
+    getServiceSessionHistory: (registrationId, query = {}) =>
+      getServiceSessionHistory(registrationId, query),
+    getServiceSessionDetail: (sessionId) => getServiceSessionDetail(sessionId),
+    getRunLogPage: (runId, query = {}) => getRunLogPage(runId, query),
+    tailRunLog: (runId, query = {}) => tailRunLog(runId, query),
+    getServiceLogPage: (sessionId, query = {}) => getServiceLogPage(sessionId, query),
+    tailServiceLog: (sessionId, query = {}) => tailServiceLog(sessionId, query),
   }
 }

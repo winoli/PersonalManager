@@ -9,7 +9,10 @@
  *   保存、启停与二次确认删除；任务策略支持重叠策略、并行上限、超时、重试与停止宽限。
  *   写操作全部经真实 IPC 并在成功后权威回读，不会运行任务。
  * - 最近执行结果：按需读取 `getExecutionDetail` 展开尝试、产物与结构化事件。
- * - 历史、日志、AI 网关访问策略、协议诊断等尚未接入，页面明确说明，不显示示例数据。
+ * - 请求历史与执行历史：游标分页、按需读取请求详情；日志区复用受管日志面板
+ *   查看真实 run 日志（stdout / stderr 筛选、向前加载、刷新尾部）。
+ * - 计划与任务策略：写操作成功后刷新详情与历史；AI 网关访问策略、协议诊断、
+ *   计划参数预设、插件扩展标签与声明式结果区尚未接入，页面明确说明，不显示示例数据。
  */
 import { useCallback, useRef, useState } from 'react'
 import { Play, Square } from 'lucide-react'
@@ -38,7 +41,9 @@ import {
   summaryTone,
   triggerLabel,
 } from './labels'
+import { ManagedLogPanel } from './ManagedLog'
 import type { PagesPort } from './port'
+import { TaskExecutionHistory, TaskRequestHistory } from './TaskHistory'
 import { TaskPolicyEditor } from './TaskPolicyEditor'
 import { TaskScheduleEditor } from './TaskScheduleEditor'
 import { formatSpan } from './time'
@@ -168,6 +173,10 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
   const [execDetailLoading, setExecDetailLoading] = useState(false)
   const detailRequestRef = useRef(0)
 
+  const [logRunId, setLogRunId] = useState<string | null>(null)
+  const [historyNonce, setHistoryNonce] = useState(0)
+  const bumpHistory = () => setHistoryNonce((value) => value + 1)
+
   const submitRun = async (key: string) => {
     setRunPending(true)
     setRunError(null)
@@ -176,6 +185,7 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
       const result = await port.runTask(registrationId, null, key)
       setUncertain(null)
       setReceipt(result)
+      bumpHistory()
       resource.reload()
     } catch (cause) {
       const failure = describeFailure(cause)
@@ -269,6 +279,7 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
     setStoppingIds((previous) => [...previous, executionId])
     try {
       await port.stopExecution(executionId)
+      bumpHistory()
       resource.reload()
     } catch (cause) {
       setStopError({
@@ -289,6 +300,7 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
     try {
       await port.stopTaskExecutions(registrationId)
       setStopAllMessage(t('task.stopAllDone'))
+      bumpHistory()
       resource.reload()
     } catch (cause) {
       setStopError({
@@ -307,6 +319,7 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
     setQueuedOutcome(null)
     try {
       const view = await port.cancelQueuedRequest(requestId)
+      bumpHistory()
       if (view.status === 'cancelled') {
         setQueuedOutcome({
           tone: 'success',
@@ -551,31 +564,70 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
             <p className="pm-page__stateText">{t('task.currentEmptyHint')}</p>
           </div>
         ) : (
-          detail.activeExecutions.map((card) => (
-            <article
-              key={card.executionId}
-              className="pm-card"
-              aria-label={t('task.executionCardLabel', { executionId: card.executionId })}
-            >
-              <ExecutionFacts card={card} now={now} />
-              <div className="pm-page__actions">
-                <ActionButton
-                  size="sm"
-                  onClick={() => void stopOne(card.executionId, 'card')}
-                  disabled={!stopExecutionAction.allowed}
-                  reason={stopExecutionAction.reason}
-                  pending={stoppingIds.includes(card.executionId)}
-                  pendingLabel={t('task.stopPending')}
-                  icon={<Square size={14} strokeWidth={1.75} aria-hidden="true" />}
-                >
-                  {t('task.stopExecution')}
-                </ActionButton>
-              </div>
-              {stopError?.source === 'card' && stopError.target === card.executionId ? (
-                <InlineNotice tone="error">{stopError.message}</InlineNotice>
-              ) : null}
-            </article>
-          ))
+          detail.activeExecutions.map((card) => {
+            const runId = card.runId
+            return (
+              <article
+                key={card.executionId}
+                className="pm-card"
+                aria-label={t('task.executionCardLabel', { executionId: card.executionId })}
+              >
+                <ExecutionFacts card={card} now={now} />
+                <div className="pm-page__actions">
+                  <ActionButton
+                    size="sm"
+                    onClick={() => void stopOne(card.executionId, 'card')}
+                    disabled={!stopExecutionAction.allowed}
+                    reason={stopExecutionAction.reason}
+                    pending={stoppingIds.includes(card.executionId)}
+                    pendingLabel={t('task.stopPending')}
+                    icon={<Square size={14} strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {t('task.stopExecution')}
+                  </ActionButton>
+                  {runId ? (
+                    <ActionButton size="sm" onClick={() => setLogRunId(runId)}>
+                      {t('history.viewLog')}
+                    </ActionButton>
+                  ) : null}
+                </div>
+                {stopError?.source === 'card' && stopError.target === card.executionId ? (
+                  <InlineNotice tone="error">{stopError.message}</InlineNotice>
+                ) : null}
+              </article>
+            )
+          })
+        )}
+      </Section>
+
+      <TaskRequestHistory
+        port={port}
+        registrationId={registrationId}
+        reloadToken={refreshToken + historyNonce}
+        onSelectLog={setLogRunId}
+      />
+
+      <TaskExecutionHistory
+        port={port}
+        registrationId={registrationId}
+        reloadToken={refreshToken + historyNonce}
+        onSelectLog={setLogRunId}
+      />
+
+      <Section title={t('task.logTitle')}>
+        {logRunId ? (
+          <div className="pm-stack">
+            <p className="pm-meta">{t('logPanel.currentRun', { runId: logRunId })}</p>
+            <ManagedLogPanel
+              key={logRunId}
+              port={port}
+              source={{ kind: 'run', runId: logRunId }}
+            />
+          </div>
+        ) : (
+          <div className="pm-page__state" data-state="empty">
+            <p className="pm-page__text">{t('logPanel.noSelectionRun')}</p>
+          </div>
         )}
       </Section>
 
@@ -628,7 +680,9 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
                   <LoadingState label={t('task.executionDetailLoading')} />
                 ) : null}
                 {execDetailError ? <InlineNotice tone="error">{execDetailError}</InlineNotice> : null}
-                {execDetail ? <ExecutionDetailView detail={execDetail} /> : null}
+                {execDetail ? (
+                  <ExecutionDetailView detail={execDetail} onSelectLog={setLogRunId} />
+                ) : null}
               </div>
             ) : null}
           </div>

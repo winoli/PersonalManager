@@ -355,3 +355,67 @@ describe('LogViewer 降级、截断、清理与复制', () => {
     expect(await screen.findByText('已复制 1 行日志')).toBeInTheDocument()
   })
 })
+
+describe('LogViewer 受管日志扩展：行截断与可选流筛选', () => {
+  it('lineTruncated 行显示“行已截断”标记、悬停说明与数据属性', () => {
+    render(
+      <LogViewer
+        lines={[
+          { seq: 1, stream: 'stdout', text: 'short line' },
+          { seq: 2, stream: 'stderr', text: 'a very long line', lineTruncated: true },
+        ]}
+      />,
+    )
+    expect(screen.getByText('short line')).toBeInTheDocument()
+    const marker = screen.getByText('行已截断')
+    expect(marker).toHaveAttribute('data-line-truncated', 'true')
+    expect(marker).toHaveAttribute('title', '该行超过单行上限，已截断显示')
+  })
+
+  it('availableStreams 只显示允许的流筛选按钮，行截断标记保持可选', () => {
+    const lines = [
+      line(1, 'stdout', 'out 1'),
+      line(2, 'stderr', 'err 1'),
+      line(3, 'stdout', 'out 2'),
+    ]
+    const { container } = render(
+      <LogViewer lines={lines} availableStreams={['stdout', 'stderr']} height={220} />,
+    )
+    const filters = screen.getByRole('group', { name: '日志流筛选' })
+    expect(within(filters).getByRole('button', { name: '全部，3 行' })).toBeInTheDocument()
+    expect(within(filters).getByRole('button', { name: '标准输出，2 行' })).toBeInTheDocument()
+    expect(within(filters).getByRole('button', { name: '错误输出，1 行' })).toBeInTheDocument()
+    expect(within(filters).queryByRole('button', { name: /协议事件/ })).toBeNull()
+    expect(within(filters).queryByRole('button', { name: /协议警告/ })).toBeNull()
+
+    fireEvent.click(within(filters).getByRole('button', { name: '错误输出，1 行' }))
+    expect(countByDataAttribute(container, 'data-log-line')).toBe(1)
+    expect(screen.getByText('err 1')).toBeInTheDocument()
+    expect(screen.queryByText('out 1')).toBeNull()
+  })
+
+  it('向前加载更早日志（prepend）时保持当前阅读位置不跳动', () => {
+    const initial = Array.from({ length: 6 }, (_, index) =>
+      line(10 + index * 10, 'stdout', `row ${10 + index * 10}`),
+    )
+    const view = render(
+      <LogViewer lines={initial} height={44} rowHeight={22} defaultFollowing={false} />,
+    )
+    const viewport = screen.getByRole('log')
+    viewport.scrollTop = 22
+    fireEvent.scroll(viewport)
+    expect(screen.getByText('row 20')).toBeInTheDocument()
+
+    const earlier = [line(0, 'stdout', 'row 0'), line(5, 'stdout', 'row 5')]
+    view.rerender(
+      <LogViewer
+        lines={[...earlier, ...initial]}
+        height={44}
+        rowHeight={22}
+        defaultFollowing={false}
+      />,
+    )
+    expect(screen.getByRole('log').scrollTop).toBe(66)
+    expect(screen.getByText('row 20')).toBeInTheDocument()
+  })
+})

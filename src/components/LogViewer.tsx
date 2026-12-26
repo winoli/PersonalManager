@@ -33,6 +33,8 @@ export interface LogLine {
   timestamp?: string
   stream: LogStream
   text: string
+  /** 该行超过单行上限已被截断：在行尾显示标记，不改变原文。 */
+  lineTruncated?: boolean
 }
 
 export type LoggingState = 'ok' | 'degraded'
@@ -54,6 +56,8 @@ export interface LogViewerProps {
   subscribe?: (onBatch: (batch: readonly LogLine[]) => void) => () => void
   /** 自定义复制实现（如走桌面 IPC 剪贴板）；未提供时使用 navigator.clipboard。 */
   onCopy?: (text: string) => void | Promise<void>
+  /** 只允许这些流出现在筛选按钮中（受管日志只用 stdout / stderr）；未提供时显示全部。 */
+  availableStreams?: readonly LogStream[]
   defaultFollowing?: boolean
   height?: number | string
   rowHeight?: number
@@ -152,6 +156,7 @@ export function LogViewer({
   byteLimit,
   subscribe,
   onCopy,
+  availableStreams,
   defaultFollowing = true,
   height = FALLBACK_HEIGHT,
   rowHeight = FALLBACK_ROW_HEIGHT,
@@ -210,6 +215,17 @@ export function LogViewer({
 
   const streamCounts = useMemo(() => countStreams(displayLines), [displayLines])
 
+  const filterOptions = useMemo(
+    () =>
+      FILTERS.filter(
+        (option) =>
+          option.id === 'all' ||
+          !availableStreams ||
+          availableStreams.some((stream) => stream === option.id),
+      ),
+    [availableStreams],
+  )
+
   const needle = query.trim().toLocaleLowerCase()
 
   const matches = useMemo<SearchMatch[]>(() => findMatches(rows, needle), [rows, needle])
@@ -245,6 +261,32 @@ export function LogViewer({
     for (let index = startRow; index < endRow; index += 1) indices.push(index)
     return indices
   }, [startRow, endRow])
+
+  // 向前加载更早日志（prepend）：保持原本首行的视口位置，避免阅读位置跳动。
+  // 声明在跟随 effect 之前：跟随开启时随后由跟随 effect 覆盖为底部。
+  const anchorRef = useRef<{ lines: readonly LogLine[]; filter: StreamFilter }>({
+    lines: [],
+    filter: 'all',
+  })
+  useEffect(() => {
+    const previous = anchorRef.current
+    anchorRef.current = { lines: displayLines, filter }
+    if (previous.filter !== filter) return
+    const oldFirstSeq = previous.lines[0]?.seq
+    if (oldFirstSeq === undefined || previous.lines.length === 0) return
+    const newFirstSeq = displayLines[0]?.seq
+    if (newFirstSeq === oldFirstSeq) return
+    const oldIndex = displayLines.findIndex((line) => line.seq === oldFirstSeq)
+    if (oldIndex <= 0) return
+    const addedRows =
+      filter === 'all'
+        ? oldIndex
+        : displayLines.slice(0, oldIndex).filter((line) => line.stream === filter).length
+    if (addedRows <= 0) return
+    const viewport = viewportRef.current
+    if (viewport) viewport.scrollTop += addedRows * rh
+    setScrollTop((previousTop) => previousTop + addedRows * rh)
+  }, [displayLines, filter, rh])
 
   // 跟随模式：行数变化或重新开启跟随时滚动到底部。
   useEffect(() => {
@@ -423,7 +465,7 @@ export function LogViewer({
 
       <div className="pm-log__toolbar" role="toolbar" aria-label={t('log.toolbarLabel')}>
         <div className="pm-log__filters" role="group" aria-label={t('log.filtersLabel')}>
-          {FILTERS.map((option) => {
+          {filterOptions.map((option) => {
             const label = t(option.labelKey)
             const count = option.id === 'all' ? displayLines.length : streamCounts[option.id]
             return (
@@ -660,6 +702,15 @@ export function LogViewer({
                     {streamGlyph(line.stream)}
                   </span>
                   <span className="pm-log__text">{renderRowText(rowIndex, line.text)}</span>
+                  {line.lineTruncated ? (
+                    <span
+                      className="pm-log__truncated"
+                      data-line-truncated="true"
+                      title={t('log.lineTruncatedHint')}
+                    >
+                      {t('log.lineTruncatedMark')}
+                    </span>
+                  ) : null}
                 </div>
               )
             })}

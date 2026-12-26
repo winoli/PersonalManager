@@ -14,10 +14,18 @@ import type {
   ConfigImportResult,
   DashboardSnapshot,
   ExecutionDetail,
+  ExecutionHistoryPage,
+  ExecutionHistoryQuery,
   ExecutionSnapshot,
+  LogPage,
+  LogPageQuery,
+  LogTailQuery,
   PrecheckResult,
   RegisterPackageRequest,
   RegisterPackageResult,
+  RequestHistoryItem,
+  RequestHistoryPage,
+  RequestHistoryQuery,
   RequestReceipt,
   RequestView,
   ScheduleSpec,
@@ -25,6 +33,9 @@ import type {
   ServiceDetail,
   ServicePolicyDto,
   ServicePolicySnapshot,
+  ServiceSessionDetail,
+  ServiceSessionHistoryPage,
+  ServiceSessionHistoryQuery,
   TaskDetail,
   TaskPolicyDto,
   TaskPolicySnapshot,
@@ -68,4 +79,23 @@ export interface PagesPort {
   deleteTaskSchedule(registrationId: string): Promise<TaskScheduleDeleteResult>
   updateTaskPolicy(registrationId: string, policy: TaskPolicyDto): Promise<TaskPolicySnapshot>
   updateServicePolicy(registrationId: string, policy: ServicePolicyDto): Promise<ServicePolicySnapshot>
+  // 请求 / 执行 / 服务会话历史与受管日志（只读；游标分页）
+  getTaskRequestHistory(
+    registrationId: string,
+    query?: RequestHistoryQuery,
+  ): Promise<RequestHistoryPage>
+  getRequestDetail(requestId: string): Promise<RequestHistoryItem>
+  getExecutionHistory(
+    registrationId: string,
+    query?: ExecutionHistoryQuery,
+  ): Promise<ExecutionHistoryPage>
+  getServiceSessionHistory(
+    registrationId: string,
+    query?: ServiceSessionHistoryQuery,
+  ): Promise<ServiceSessionHistoryPage>
+  getServiceSessionDetail(sessionId: string): Promise<ServiceSessionDetail>
+  getRunLogPage(runId: string, query?: LogPageQuery): Promise<LogPage>
+  tailRunLog(runId: string, query?: LogTailQuery): Promise<LogPage>
+  getServiceLogPage(sessionId: string, query?: LogPageQuery): Promise<LogPage>
+  tailServiceLog(sessionId: string, query?: LogTailQuery): Promise<LogPage>
 }

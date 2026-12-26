@@ -13,17 +13,28 @@ import type {
   DashboardSnapshot,
   ExecutionCard,
   ExecutionDetail,
+  ExecutionHistoryItem,
+  ExecutionHistoryPage,
   ExecutionResultDto,
   ExecutionSnapshot,
+  LogEntryDto,
+  LogPage,
   PrecheckResult,
   RegisterPackageResult,
+  RequestHistoryAttempt,
+  RequestHistoryExecution,
+  RequestHistoryItem,
+  RequestHistoryPage,
   RequestReceipt,
   RequestView,
   ServiceActionSnapshot,
   ServiceDetail,
   ServicePolicyDto,
   ServicePolicySnapshot,
+  ServiceSessionDetail,
   ServiceSessionDto,
+  ServiceSessionHistoryItem,
+  ServiceSessionHistoryPage,
   TaskDetail,
   TaskPolicyDto,
   TaskPolicySnapshot,
@@ -794,6 +805,185 @@ export function taskScheduleDeleteResult(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 历史与受管日志夹具（仅测试使用）
+// ---------------------------------------------------------------------------
+
+export function requestHistoryAttempt(
+  overrides: Partial<RequestHistoryAttempt> = {},
+): RequestHistoryAttempt {
+  return {
+    runId: 'run-1',
+    attemptNo: 1,
+    state: 'succeeded',
+    exitCode: 0,
+    failureReason: null,
+    startedAt: SAMPLE_TIME,
+    finishedAt: '2026-12-26T01:02:33.000Z',
+    durationMs: 30000,
+    summary: '已同步 3 条记录',
+    resultsTruncated: false,
+    logAvailable: true,
+    ...overrides,
+  }
+}
+
+export function requestHistoryExecution(
+  overrides: Partial<RequestHistoryExecution> = {},
+): RequestHistoryExecution {
+  return {
+    executionId: 'exec-1',
+    state: 'succeeded',
+    attemptCount: 1,
+    startedAt: SAMPLE_TIME,
+    finishedAt: '2026-12-26T01:02:33.000Z',
+    nextRetryAt: null,
+    exitCode: 0,
+    failureReason: null,
+    summary: '已同步 3 条记录',
+    durationMs: 30000,
+    attempts: [requestHistoryAttempt()],
+    ...overrides,
+  }
+}
+
+export function requestHistoryItem(
+  overrides: Partial<RequestHistoryItem> = {},
+): RequestHistoryItem {
+  return {
+    requestId: 'req-1',
+    registrationId: 't1',
+    triggerType: 'manual',
+    principalType: 'user',
+    principalId: 'local',
+    scheduledAt: null,
+    inputsSummary: null,
+    outcome: 'started',
+    status: 'started',
+    reason: null,
+    createdAt: SAMPLE_TIME,
+    updatedAt: SAMPLE_TIME,
+    execution: requestHistoryExecution(),
+    ...overrides,
+  }
+}
+
+export function requestHistoryPage(
+  items: RequestHistoryItem[] = [],
+  overrides: Partial<RequestHistoryPage> = {},
+): RequestHistoryPage {
+  return { revision: 1, items, nextCursor: null, ...overrides }
+}
+
+export function executionHistoryItem(
+  overrides: Partial<ExecutionHistoryItem> = {},
+): ExecutionHistoryItem {
+  return {
+    executionId: 'exec-1',
+    requestId: 'req-1',
+    registrationId: 't1',
+    taskName: '订单同步',
+    state: 'succeeded',
+    attemptCount: 1,
+    runId: 'run-1',
+    triggerType: 'manual',
+    principalType: 'user',
+    principalId: 'local',
+    inputsSummary: null,
+    startedAt: SAMPLE_TIME,
+    finishedAt: '2026-12-26T01:02:33.000Z',
+    nextRetryAt: null,
+    exitCode: 0,
+    failureReason: null,
+    summary: '已同步 3 条记录',
+    durationMs: 30000,
+    ...overrides,
+  }
+}
+
+export function executionHistoryPage(
+  items: ExecutionHistoryItem[] = [],
+  overrides: Partial<ExecutionHistoryPage> = {},
+): ExecutionHistoryPage {
+  return { revision: 1, items, nextCursor: null, ...overrides }
+}
+
+export function serviceSessionHistoryItem(
+  overrides: Partial<ServiceSessionHistoryItem> = {},
+): ServiceSessionHistoryItem {
+  return {
+    sessionId: 'sess-1',
+    serviceDefinitionId: 'def-s1',
+    registrationId: 's1',
+    state: 'ready',
+    triggerType: 'manual',
+    callerId: null,
+    pid: 4321,
+    startedAt: SAMPLE_TIME,
+    readyAt: SAMPLE_TIME,
+    finishedAt: null,
+    durationMs: null,
+    exitCode: null,
+    summary: null,
+    recoveryChainId: null,
+    restartAttempt: 0,
+    readyUrl: 'http://127.0.0.1:8080/',
+    readyMessage: null,
+    readyLinks: [],
+    logAvailable: true,
+    ...overrides,
+  }
+}
+
+export function serviceSessionHistoryPage(
+  items: ServiceSessionHistoryItem[] = [],
+  overrides: Partial<ServiceSessionHistoryPage> = {},
+): ServiceSessionHistoryPage {
+  return { revision: 1, items, nextCursor: null, ...overrides }
+}
+
+export function serviceSessionDetail(
+  overrides: Partial<ServiceSessionDetail> = {},
+): ServiceSessionDetail {
+  return {
+    revision: 1,
+    session: serviceSessionHistoryItem(),
+    structuredEvents: [],
+    ...overrides,
+  }
+}
+
+export function logEntry(overrides: Partial<LogEntryDto> = {}): LogEntryDto {
+  return {
+    seq: 0,
+    offset: 0,
+    stream: 'stdout',
+    text: 'server ready',
+    timestamp: SAMPLE_TIME,
+    lineTruncated: false,
+    ...overrides,
+  }
+}
+
+export function logPage(overrides: Partial<LogPage> = {}): LogPage {
+  return {
+    direction: 'backward',
+    entries: [],
+    byteCursor: 0,
+    nextCursor: null,
+    eof: true,
+    logAvailable: true,
+    loggingState: 'ok',
+    degradedReason: null,
+    truncated: false,
+    truncatedAt: null,
+    totalBytes: 0,
+    byteLimit: 268435456,
+    summary: null,
+    ...overrides,
+  }
+}
+
 /** 页面端口假实现：所有方法默认返回真实形状的空值，测试按需覆盖。 */
 export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
   return {
@@ -823,6 +1013,15 @@ export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
     deleteTaskSchedule: vi.fn().mockResolvedValue(taskScheduleDeleteResult()),
     updateTaskPolicy: vi.fn().mockResolvedValue(taskPolicySnapshot()),
     updateServicePolicy: vi.fn().mockResolvedValue(servicePolicySnapshot()),
+    getTaskRequestHistory: vi.fn().mockResolvedValue(requestHistoryPage()),
+    getRequestDetail: vi.fn().mockResolvedValue(requestHistoryItem()),
+    getExecutionHistory: vi.fn().mockResolvedValue(executionHistoryPage()),
+    getServiceSessionHistory: vi.fn().mockResolvedValue(serviceSessionHistoryPage()),
+    getServiceSessionDetail: vi.fn().mockResolvedValue(serviceSessionDetail()),
+    getRunLogPage: vi.fn().mockResolvedValue(logPage()),
+    tailRunLog: vi.fn().mockResolvedValue(logPage({ direction: 'forward', nextCursor: 0 })),
+    getServiceLogPage: vi.fn().mockResolvedValue(logPage()),
+    tailServiceLog: vi.fn().mockResolvedValue(logPage({ direction: 'forward', nextCursor: 0 })),
     ...overrides,
   }
 }

@@ -10,6 +10,8 @@ import {
   serviceActionSnapshot,
   serviceDetail,
   serviceSession,
+  serviceSessionHistoryItem,
+  serviceSessionHistoryPage,
 } from './helpers'
 
 function basePort(overrides: Partial<ShellPort> = {}): ShellPort {
@@ -52,10 +54,13 @@ describe('4.4 服务详情页', () => {
     expect(restart).toHaveAccessibleDescription('服务当前未运行')
 
     expect(screen.getByText('当前没有活动会话。')).toBeInTheDocument()
-    expect(screen.getByText('还没有历史会话。')).toBeInTheDocument()
+    expect(await screen.findByText('还没有历史会话。')).toBeInTheDocument()
+    expect(
+      screen.getByText('在上方当前会话或历史会话中选择“查看日志”，即可查看该会话的日志。'),
+    ).toBeInTheDocument()
     expect(screen.getByRole('heading', { level: 2, name: '策略' })).toBeInTheDocument()
     expect((screen.getByLabelText('重启退避（秒）') as HTMLInputElement).value).toBe('1, 2, 4')
-    expect(screen.getByText(/历史会话分页与详情、实时日志/)).toBeInTheDocument()
+    expect(screen.getByText(/AI 网关访问策略编辑、协议诊断、取消自动恢复/)).toBeInTheDocument()
     expect(port.getServiceDetail).toHaveBeenCalledWith('s1')
   })
 
@@ -234,42 +239,48 @@ describe('4.4 服务详情页', () => {
     expect(start).toBeDisabled()
     expect(start).toHaveAccessibleDescription('服务正在等待自动重启，请先停止或重新启动它')
 
-    const last = screen.getByRole('region', { name: '最近会话' })
-    expect(within(last).getByText('上次会话')).toBeInTheDocument()
+    const last = screen.getByRole('region', { name: '历史会话' })
+    expect(await within(last).findByText('上次会话')).toBeInTheDocument()
     expect(within(last).getByText('sess-old')).toBeInTheDocument()
     expect(within(last).getByText('随客户端启动')).toBeInTheDocument()
     expect(within(last).getByText('进程意外退出')).toBeInTheDocument()
     expect(screen.queryByText('还没有历史会话。')).toBeNull()
   })
 
-  it('展示最近会话列表', async () => {
+  it('展示历史会话列表', async () => {
+    const getServiceSessionHistory = vi.fn().mockResolvedValue(
+      serviceSessionHistoryPage([
+        serviceSessionHistoryItem({ sessionId: 'sess-2', state: 'ready', summary: '第二次启动' }),
+        serviceSessionHistoryItem({
+          sessionId: 'sess-1',
+          state: 'stopped',
+          finishedAt: SAMPLE_TIME,
+          exitCode: 0,
+          summary: null,
+          logAvailable: false,
+        }),
+      ]),
+    )
     const port = pagesPort({
       getServiceDetail: vi.fn().mockResolvedValue(
         serviceDetail({
           state: 'ready',
           summaryKind: 'running',
           currentSession: serviceSession({ sessionId: 'sess-live' }),
-          recentSessions: [
-            serviceSession({ sessionId: 'sess-2', state: 'ready', summary: '第二次启动' }),
-            serviceSession({
-              sessionId: 'sess-1',
-              state: 'stopped',
-              finishedAt: SAMPLE_TIME,
-              exitCode: 0,
-              summary: null,
-            }),
-          ],
           allowedActions: readyActions,
         }),
       ),
+      getServiceSessionHistory,
     })
     renderService(port)
 
-    const recent = await screen.findByRole('region', { name: '最近会话' })
-    expect(within(recent).getByText('sess-2')).toBeInTheDocument()
-    expect(within(recent).getByText('第二次启动')).toBeInTheDocument()
-    expect(within(recent).getByText('sess-1')).toBeInTheDocument()
-    expect(within(recent).queryByText('上次会话')).toBeNull()
+    const history = await screen.findByRole('region', { name: '历史会话' })
+    expect(await within(history).findByText('sess-2')).toBeInTheDocument()
+    expect(getServiceSessionHistory).toHaveBeenCalledWith('s1', {})
+    expect(within(history).getByText('第二次启动')).toBeInTheDocument()
+    expect(within(history).getByText('sess-1')).toBeInTheDocument()
+    expect(within(history).getByText('日志已清理')).toBeInTheDocument()
+    expect(within(history).queryByText('上次会话')).toBeNull()
   })
 
   it('详情读取失败显示页面级错误并可重试', async () => {

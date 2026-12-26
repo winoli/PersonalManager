@@ -390,6 +390,18 @@
   white-space: pre;
 }
 
+.pm-log__truncated {
+  flex: none;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--status-warning-soft);
+  color: var(--status-warning-text);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  white-space: nowrap;
+  user-select: none;
+}
+
 .pm-log__mark {
   padding: 0 1px;
   border-radius: 2px;

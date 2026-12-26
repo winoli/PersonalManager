@@ -6,9 +6,11 @@ import type {
   ActivityCategory,
   ActivitySeverity,
   AllowedAction,
+  AttemptState,
   ExecutionState,
   FailureReason,
   RequestOutcome,
+  RequestReason,
   RequestStatus,
   ScheduleSpec,
   ServiceState,
@@ -232,6 +234,46 @@ const REQUEST_STATUS_KEYS: Record<RequestStatus, MessageKey> = {
 
 export function requestStatusLabel(status: RequestStatus | string): string {
   return translate(REQUEST_STATUS_KEYS, status)
+}
+
+export function requestStatusTone(status: RequestStatus | string): BadgeTone {
+  switch (status) {
+    case 'started':
+      return 'success'
+    case 'queued':
+      return 'waiting'
+    default:
+      return 'neutral'
+  }
+}
+
+const REQUEST_REASON_KEYS: Record<RequestReason, MessageKey> = {
+  overlap: 'requestReason.overlap',
+  parallel_limit: 'requestReason.parallel_limit',
+  user: 'requestReason.user',
+  shutdown: 'requestReason.shutdown',
+  recovery: 'requestReason.recovery',
+  authorization_changed: 'requestReason.authorization_changed',
+  package_changed: 'requestReason.package_changed',
+  validation_failed: 'requestReason.validation_failed',
+}
+
+/** 请求结束原因：空值显示破折号，未知值原样展示。 */
+export function requestReasonLabel(reason: RequestReason | string | null | undefined): string {
+  if (!reason) return t('common.dash')
+  return translate(REQUEST_REASON_KEYS, reason)
+}
+
+const ATTEMPT_KEYS: Record<string, MessageKey> = { created: 'attempt.created' }
+
+/** 尝试状态：`created` 单独译为“已创建”，其余与执行状态共用文案。 */
+export function attemptLabel(state: AttemptState | string): string {
+  const key = ATTEMPT_KEYS[state]
+  return key ? t(key) : translate<ExecutionState>(EXECUTION_KEYS, state)
+}
+
+export function attemptTone(state: AttemptState | string): BadgeTone {
+  return executionTone(state)
 }
 
 const TRIGGER_KEYS: Record<string, MessageKey> = {

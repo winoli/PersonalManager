@@ -76,7 +76,12 @@ describe('4.3 任务详情页', () => {
     expect(screen.getByText('还没有执行结果')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '停止指定执行' })).toBeNull()
     expect(screen.queryByRole('button', { name: '全部停止' })).toBeNull()
-    expect(screen.getByText(/历史列表与分页、实时日志/)).toBeInTheDocument()
+    expect(await screen.findByText('还没有请求历史。')).toBeInTheDocument()
+    expect(screen.getByText('还没有执行历史。')).toBeInTheDocument()
+    expect(
+      screen.getByText('在上方的执行历史、尝试列表或当前执行中选择“查看日志”，即可查看对应运行的日志。'),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/AI 网关访问策略、计划参数预设、协议诊断/)).toBeInTheDocument()
     expect(port.getTaskDetail).toHaveBeenCalledWith('t1')
   })
 
@@ -419,7 +424,7 @@ describe('4.3 任务详情页', () => {
     await waitFor(() => expect(getExecutionDetail).toHaveBeenCalledWith('exec-r'))
     expect(await screen.findByText('尝试记录')).toBeInTheDocument()
     expect(screen.getByText('该次尝试的日志已按保留策略清理')).toBeInTheDocument()
-    expect(screen.getByText('日志文件仍保留（日志查看尚未接入）')).toBeInTheDocument()
+    expect(screen.getByText('日志文件仍保留')).toBeInTheDocument()
     expect(screen.getByText('导出报表')).toBeInTheDocument()
     expect(screen.getByText('C:\\Exports\\report.csv')).toBeInTheDocument()
     expect(screen.getByText('本次导出结果')).toBeInTheDocument()

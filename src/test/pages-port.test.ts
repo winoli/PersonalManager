@@ -10,8 +10,15 @@ const clientMocks = vi.hoisted(() => ({
   getActivityPage: vi.fn(),
   getDashboard: vi.fn(),
   getExecutionDetail: vi.fn(),
+  getExecutionHistory: vi.fn(),
+  getRequestDetail: vi.fn(),
+  getRunLogPage: vi.fn(),
   getServiceDetail: vi.fn(),
+  getServiceLogPage: vi.fn(),
+  getServiceSessionDetail: vi.fn(),
+  getServiceSessionHistory: vi.fn(),
   getTaskDetail: vi.fn(),
+  getTaskRequestHistory: vi.fn(),
   getTaskSchedule: vi.fn(),
   precheckRegistration: vi.fn(),
   previewConfigImport: vi.fn(),
@@ -25,6 +32,8 @@ const clientMocks = vi.hoisted(() => ({
   stopExecution: vi.fn(),
   stopService: vi.fn(),
   stopTaskExecutions: vi.fn(),
+  tailRunLog: vi.fn(),
+  tailServiceLog: vi.fn(),
   updateServicePolicy: vi.fn(),
   updateTaskPolicy: vi.fn(),
 }))
@@ -105,6 +114,58 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
 
     await expect(port.restartService('s1')).resolves.toBe(values.get('restartService'))
     expect(clientMocks.restartService).toHaveBeenCalledWith('s1')
+
+    await expect(port.getTaskRequestHistory('t1')).resolves.toBe(
+      values.get('getTaskRequestHistory'),
+    )
+    expect(clientMocks.getTaskRequestHistory).toHaveBeenLastCalledWith('t1', {})
+    const requestQuery = { status: 'started' as const, beforeId: 12, limit: 20 }
+    await port.getTaskRequestHistory('t1', requestQuery)
+    expect(clientMocks.getTaskRequestHistory).toHaveBeenLastCalledWith('t1', requestQuery)
+
+    await expect(port.getRequestDetail('req-1')).resolves.toBe(values.get('getRequestDetail'))
+    expect(clientMocks.getRequestDetail).toHaveBeenCalledWith('req-1')
+
+    await expect(port.getExecutionHistory('t1')).resolves.toBe(values.get('getExecutionHistory'))
+    expect(clientMocks.getExecutionHistory).toHaveBeenLastCalledWith('t1', {})
+    const executionQuery = { state: 'failed' as const, beforeId: 9, limit: 20 }
+    await port.getExecutionHistory('t1', executionQuery)
+    expect(clientMocks.getExecutionHistory).toHaveBeenLastCalledWith('t1', executionQuery)
+
+    await expect(port.getServiceSessionHistory('s1')).resolves.toBe(
+      values.get('getServiceSessionHistory'),
+    )
+    expect(clientMocks.getServiceSessionHistory).toHaveBeenLastCalledWith('s1', {})
+    const sessionQuery = { state: 'ready' as const, beforeId: 5, limit: 20 }
+    await port.getServiceSessionHistory('s1', sessionQuery)
+    expect(clientMocks.getServiceSessionHistory).toHaveBeenLastCalledWith('s1', sessionQuery)
+
+    await expect(port.getServiceSessionDetail('sess-1')).resolves.toBe(
+      values.get('getServiceSessionDetail'),
+    )
+    expect(clientMocks.getServiceSessionDetail).toHaveBeenCalledWith('sess-1')
+
+    await expect(port.getRunLogPage('run-1')).resolves.toBe(values.get('getRunLogPage'))
+    expect(clientMocks.getRunLogPage).toHaveBeenLastCalledWith('run-1', {})
+    const beforeQuery = { stream: 'stderr' as const, beforeOffset: 2048, limit: 100 }
+    await port.getRunLogPage('run-1', beforeQuery)
+    expect(clientMocks.getRunLogPage).toHaveBeenLastCalledWith('run-1', beforeQuery)
+
+    await expect(port.tailRunLog('run-1')).resolves.toBe(values.get('tailRunLog'))
+    expect(clientMocks.tailRunLog).toHaveBeenLastCalledWith('run-1', {})
+    const afterQuery = { stream: 'stdout' as const, afterOffset: 1024, limit: 100 }
+    await port.tailRunLog('run-1', afterQuery)
+    expect(clientMocks.tailRunLog).toHaveBeenLastCalledWith('run-1', afterQuery)
+
+    await expect(port.getServiceLogPage('sess-1')).resolves.toBe(values.get('getServiceLogPage'))
+    expect(clientMocks.getServiceLogPage).toHaveBeenLastCalledWith('sess-1', {})
+    await port.getServiceLogPage('sess-1', beforeQuery)
+    expect(clientMocks.getServiceLogPage).toHaveBeenLastCalledWith('sess-1', beforeQuery)
+
+    await expect(port.tailServiceLog('sess-1')).resolves.toBe(values.get('tailServiceLog'))
+    expect(clientMocks.tailServiceLog).toHaveBeenLastCalledWith('sess-1', {})
+    await port.tailServiceLog('sess-1', afterQuery)
+    expect(clientMocks.tailServiceLog).toHaveBeenLastCalledWith('sess-1', afterQuery)
   })
 
   it('runTask 透传 inputs 与幂等键，缺省时补 null', async () => {
@@ -235,8 +296,11 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
 
     await expect(port.getServiceDetail('s1')).rejects.toBe(failure)
     await expect(port.runTask('t1')).rejects.toBe(failure)
+    clientMocks.getRunLogPage.mockRejectedValueOnce(failure)
+    await expect(port.getRunLogPage('run-1')).rejects.toBe(failure)
     expect(clientMocks.getServiceDetail).toHaveBeenCalledTimes(1)
     expect(clientMocks.runTask).toHaveBeenCalledTimes(1)
+    expect(clientMocks.getRunLogPage).toHaveBeenCalledTimes(1)
   })
 })
 
