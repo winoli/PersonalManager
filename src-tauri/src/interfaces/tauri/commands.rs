@@ -686,11 +686,12 @@ impl AppState {
         registration_id: &str,
         spec: &ScheduleSpec,
         enabled: Option<bool>,
+        scheduled_inputs: Option<serde_json::Value>,
     ) -> Result<TaskScheduleSnapshot, IpcError> {
         let db = self.lifecycle.database();
         let scheduler = self.lifecycle.scheduler();
         ManagementService::new(db.as_ref(), &scheduler, self.lifecycle.is_shutting_down())
-            .save_schedule(registration_id, spec, enabled)
+            .save_schedule_with_inputs(registration_id, spec, enabled, scheduled_inputs)
             .map_err(Into::into)
     }
 
@@ -1154,9 +1155,10 @@ pub async fn save_task_schedule(
     registration_id: String,
     spec: ScheduleSpec,
     enabled: Option<bool>,
+    scheduled_inputs: Option<serde_json::Value>,
 ) -> Result<TaskScheduleSnapshot, IpcError> {
     run_blocking(state, move |app| {
-        app.save_task_schedule(&registration_id, &spec, enabled)
+        app.save_task_schedule(&registration_id, &spec, enabled, scheduled_inputs)
     })
     .await
 }
@@ -2218,7 +2220,7 @@ mod tests {
 
         let saved = env
             .app
-            .save_task_schedule(&task_reg, &spec, Some(true))
+            .save_task_schedule(&task_reg, &spec, Some(true), None)
             .unwrap();
         assert!(saved.enabled);
         assert!(!saved.schedule_id.is_empty());
@@ -2357,7 +2359,7 @@ mod tests {
         let preview = env.app.preview_task_schedule(&spec, Some(5)).unwrap();
         assert_eq!(preview.occurrences.len(), 5);
         for error in [
-            env.app.save_task_schedule(&task_reg, &spec, Some(true)).unwrap_err(),
+            env.app.save_task_schedule(&task_reg, &spec, Some(true), None).unwrap_err(),
             env.app.set_task_schedule_enabled(&task_reg, true).unwrap_err(),
             env.app.delete_task_schedule(&task_reg).unwrap_err(),
             env.app.update_task_policy(&task_reg, &TaskPolicy::default()).unwrap_err(),

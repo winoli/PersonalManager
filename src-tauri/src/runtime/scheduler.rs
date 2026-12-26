@@ -33,6 +33,8 @@ pub struct ScheduleRecord {
     pub enabled: bool,
     pub last_scheduled_at: Option<String>,
     pub next_occurrence_utc: Option<String>,
+    /// Non-sensitive preset applied to scheduled triggers (doc/01 §6.2.2).
+    pub scheduled_inputs: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -288,6 +290,12 @@ impl Scheduler {
             enabled,
             last_scheduled_at,
             next_occurrence_utc: next_ts,
+            scheduled_inputs: existing
+                .as_ref()
+                .and_then(|row| row.scheduled_inputs_json.as_deref())
+                .and_then(|raw| {
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
+                }),
         })
     }
 
@@ -302,6 +310,42 @@ impl Scheduler {
             )));
         };
         self.put_schedule(registration_id, &existing.spec, enabled)
+    }
+
+    /// Replace the non-sensitive preset applied to scheduled triggers
+    /// (doc/01 §6.2.2). Validation against the manifest happens in the
+    /// application layer; this only persists the JSON object.
+    pub fn set_scheduled_inputs(
+        &self,
+        registration_id: &str,
+        preset: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<(), SchedulerError> {
+        let Some(task_id) = self.inner.task_id_for(registration_id)? else {
+            return Err(SchedulerError::NotFound(format!(
+                "no task definition for registration `{registration_id}`"
+            )));
+        };
+        let raw = match preset {
+            Some(preset) => Some(
+                serde_json::to_string(preset)
+                    .map_err(|error| SchedulerError::Storage(error.to_string()))?,
+            ),
+            None => None,
+        };
+        self.inner.db.with_write_txn(|tx| {
+            let changed = tx.execute(
+                "UPDATE schedules SET scheduled_inputs_json = ?2, updated_at = ?3
+                 WHERE task_id = ?1",
+                rusqlite::params![&task_id, raw.as_deref(), format_ts(self.inner.clock.now())],
+            )?;
+            if changed != 1 {
+                return Err(DbError::Msg(format!(
+                    "no schedule for registration `{registration_id}`"
+                )));
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn remove_schedule(&self, registration_id: &str) -> Result<bool, SchedulerError> {
@@ -357,6 +401,7 @@ impl Scheduler {
                     s.last_occurrence_utc AS last_occurrence_utc,
                     s.next_occurrence_utc AS next_occurrence_utc,
                     s.last_scheduled_at AS last_scheduled_at,
+        s.scheduled_inputs_json AS scheduled_inputs_json,
                     s.created_at AS created_at
              FROM schedules s
              JOIN task_definitions t ON t.id = s.task_id
@@ -532,7 +577,8 @@ impl Scheduler {
             let request =
                 SubmitRequest::new(&row.registration_id, Principal::system(SCHEDULER_PRINCIPAL_ID))
                     .with_trigger(TriggerType::Schedule)
-                    .with_scheduled_at(scheduled_ts.clone());
+                    .with_scheduled_at(scheduled_ts.clone())
+                    .with_inputs(preset_map(row));
             let acceptance = ScheduleAcceptance {
                 schedule_id: row.id.clone(),
                 expected_spec_json: row.spec_json.clone(),
@@ -611,6 +657,7 @@ struct ScheduleRow {
     last_occurrence_utc: Option<String>,
     next_occurrence_utc: Option<String>,
     last_scheduled_at: Option<String>,
+    scheduled_inputs_json: Option<String>,
     created_at: String,
 }
 
@@ -651,7 +698,16 @@ fn row_to_schedule_record(
         enabled: row_bool(row, "enabled"),
         last_scheduled_at: row_opt_text(row, "last_scheduled_at"),
         next_occurrence_utc: row_opt_text(row, "next_occurrence_utc"),
+        scheduled_inputs: row_opt_text(row, "scheduled_inputs_json")
+            .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok()),
     })
+}
+
+fn preset_map(row: &ScheduleRow) -> serde_json::Map<String, serde_json::Value> {
+    row.scheduled_inputs_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok())
+        .unwrap_or_default()
 }
 
 fn parse_row_spec(row: &ScheduleRow) -> Result<ScheduleSpec, SchedulerError> {
@@ -680,6 +736,7 @@ impl SchedulerInner {
                     s.last_occurrence_utc AS last_occurrence_utc,
                     s.next_occurrence_utc AS next_occurrence_utc,
                     s.last_scheduled_at AS last_scheduled_at,
+        s.scheduled_inputs_json AS scheduled_inputs_json,
                     s.created_at AS created_at
              FROM schedules s
              JOIN task_definitions t ON t.id = s.task_id
@@ -697,6 +754,7 @@ impl SchedulerInner {
                     s.last_occurrence_utc AS last_occurrence_utc,
                     s.next_occurrence_utc AS next_occurrence_utc,
                     s.last_scheduled_at AS last_scheduled_at,
+        s.scheduled_inputs_json AS scheduled_inputs_json,
                     s.created_at AS created_at
              FROM schedules s
              JOIN task_definitions t ON t.id = s.task_id
@@ -790,6 +848,7 @@ fn row_to_schedule_row(
         last_occurrence_utc: row_opt_text(row, "last_occurrence_utc"),
         next_occurrence_utc: row_opt_text(row, "next_occurrence_utc"),
         last_scheduled_at: row_opt_text(row, "last_scheduled_at"),
+        scheduled_inputs_json: row_opt_text(row, "scheduled_inputs_json"),
         created_at: row_opt_text(row, "created_at").unwrap_or_default(),
     })
 }

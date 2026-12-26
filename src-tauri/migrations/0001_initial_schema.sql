@@ -107,6 +107,10 @@ CREATE TABLE IF NOT EXISTS task_definitions (
     max_parallel_executions INTEGER NOT NULL DEFAULT 4
         CHECK (typeof(max_parallel_executions) = 'integer'
                AND max_parallel_executions BETWEEN 1 AND 16),
+    -- doc/01 §6.2.2: last manual run values for one-click refill. Secret
+    -- inputs are never written here.
+    last_manual_inputs_json TEXT
+        CHECK (last_manual_inputs_json IS NULL OR json_valid(last_manual_inputs_json)),
     created_at              TEXT NOT NULL,
     updated_at              TEXT NOT NULL
 );
@@ -131,6 +135,10 @@ CREATE TABLE IF NOT EXISTS schedules (
     -- cleaned-up request row can never re-fire a past occurrence
     -- (doc/01 §6.2.1: 系统时钟回拨不得重复触发).
     last_scheduled_at   TEXT,
+    -- doc/01 §6.2.2: non-sensitive preset applied to scheduled triggers.
+    -- Secret inputs are rejected by the application layer.
+    scheduled_inputs_json TEXT
+        CHECK (scheduled_inputs_json IS NULL OR json_valid(scheduled_inputs_json)),
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );

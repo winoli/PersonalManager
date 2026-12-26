@@ -219,12 +219,21 @@ describe('typed Tauri client', () => {
       registrationId: 'reg-task',
       spec,
       enabled: true,
+      scheduledInputs: null,
+    })
+    await saveTaskSchedule('reg-task', spec, false, { query: 'backup' })
+    expect(invokeMock).toHaveBeenLastCalledWith('save_task_schedule', {
+      registrationId: 'reg-task',
+      spec,
+      enabled: false,
+      scheduledInputs: { query: 'backup' },
     })
     await saveTaskSchedule('reg-task', spec)
     expect(invokeMock).toHaveBeenLastCalledWith('save_task_schedule', {
       registrationId: 'reg-task',
       spec,
       enabled: null,
+      scheduledInputs: null,
     })
     await setTaskScheduleEnabled('reg-task', false)
     expect(invokeMock).toHaveBeenLastCalledWith('set_task_schedule_enabled', {
@@ -264,7 +273,7 @@ describe('typed Tauri client', () => {
       policy: servicePolicy,
     })
 
-    expect(invokeMock).toHaveBeenCalledTimes(9)
+    expect(invokeMock).toHaveBeenCalledTimes(10)
   })
 
   it('binds history and managed log commands with typed payloads', async () => {

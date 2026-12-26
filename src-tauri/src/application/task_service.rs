@@ -1819,6 +1819,23 @@ impl TaskServiceInner {
                     )))
                 })?;
                 let inputs_digest = redacted_inputs_digest(&resolved);
+        if request.trigger_type == TriggerType::Manual {
+            // One-click refill of the last manual run (doc/01 §6.2.2); secret
+            // inputs are dropped before anything is persisted.
+            let manual = crate::application::inputs::redacted_manual_inputs(&manifest, &resolved);
+            let manual_json = serde_json::to_string(&manual).map_err(|error| {
+                task_error_to_db(TaskError::new(
+                    TaskErrorCode::Storage,
+                    format!("cannot serialize manual inputs: {error}"),
+                ))
+            })?;
+            tx.execute(
+                "UPDATE task_definitions
+                 SET last_manual_inputs_json = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                rusqlite::params![&target.task_id, manual_json, now_ts.as_str()],
+            )?;
+        }
 
                 let active = repo::active_execution_count_tx(tx, &target.task_id)?;
                 let has_queued =

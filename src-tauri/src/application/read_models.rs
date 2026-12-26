@@ -1463,7 +1463,7 @@ impl ReadModels {
 
         let def_rows = self.db.read_json(
             "SELECT id, display_name, timeout_seconds, max_retries, retry_interval_seconds,
-                    stop_grace_seconds, overlap_policy, max_parallel_executions
+                    stop_grace_seconds, overlap_policy, max_parallel_executions, last_manual_inputs_json
              FROM task_definitions WHERE registration_id = ?1 LIMIT 1",
             &[&registration_id],
         )?;
@@ -1488,6 +1488,17 @@ impl ReadModels {
         let schedule = self.task_schedule(&task_id)?;
         let manifest_json = opt_text(reg, "manifest_json");
         let input_specs = manifest_inputs(manifest_json.as_deref());
+        let last_manual_inputs = opt_text(def, "last_manual_inputs_json")
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let scheduled_inputs = self
+            .db
+            .read_json(
+                "SELECT scheduled_inputs_json FROM schedules WHERE task_id = ?1 LIMIT 1",
+                &[&task_id],
+            )?
+            .first()
+            .and_then(|row| opt_text(row, "scheduled_inputs_json"))
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
 
         let active_executions = self.active_cards_for_task(&task_id)?;
         let queued_one = self.queued_card(registration_id)?;
@@ -1570,8 +1581,8 @@ impl ReadModels {
             queued_one,
             next_retry_at,
             recent_result,
-            last_manual_inputs: None,
-            scheduled_inputs: None,
+            last_manual_inputs,
+            scheduled_inputs,
             ai_policy: None,
             allowed_input_roots: Vec::new(),
             contributed_tabs: Vec::new(),

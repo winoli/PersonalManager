@@ -116,7 +116,7 @@ pub struct TaskSchedulePreview {
     pub occurrences: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskScheduleSnapshot {
     pub revision: i64,
@@ -127,6 +127,8 @@ pub struct TaskScheduleSnapshot {
     pub last_scheduled_at: Option<String>,
     pub last_occurrence_utc: Option<String>,
     pub next_occurrence_utc: Option<String>,
+    /// Non-sensitive preset applied to scheduled triggers (doc/01 §6.2.2).
+    pub scheduled_inputs: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,17 +207,53 @@ impl<'a> ManagementService<'a> {
 
     /// Create or replace the single schedule bound to a task. Editing keeps
     /// the persisted high-water mark (`last_scheduled_at`).
+    #[cfg(test)]
     pub fn save_schedule(
         &self,
         registration_id: &str,
         spec: &ScheduleSpec,
         enabled: Option<bool>,
     ) -> Result<TaskScheduleSnapshot, ManagementError> {
+        self.save_schedule_with_inputs(registration_id, spec, enabled, None)
+    }
+
+    /// Same as [`Self::save_schedule`] plus the non-sensitive preset for
+    /// scheduled triggers (doc/01 §6.2.2). `None` keeps the stored preset,
+    /// `Some(Value::Null)` clears it, `Some(object)` replaces it.
+    pub fn save_schedule_with_inputs(
+        &self,
+        registration_id: &str,
+        spec: &ScheduleSpec,
+        enabled: Option<bool>,
+        scheduled_inputs: Option<Value>,
+    ) -> Result<TaskScheduleSnapshot, ManagementError> {
         self.ensure_not_shutting_down()?;
         self.require_registration(registration_id, "task", true)?;
-        let record = self
-            .scheduler
-            .put_schedule(registration_id, spec, enabled.unwrap_or(true))?;
+        let enabling = enabled.unwrap_or(true);
+        let (preset, replace) = match scheduled_inputs {
+            None => (None, false),
+            Some(Value::Null) => (None, true),
+            Some(Value::Object(map)) => (Some(map), true),
+            Some(_) => {
+                return Err(ManagementError::validation(
+                    "invalid_scheduled_inputs",
+                    "scheduledInputs must be a JSON object",
+                ))
+            }
+        };
+        let effective = if replace {
+            preset.clone()
+        } else {
+            self.scheduler
+                .get_schedule(registration_id)?
+                .and_then(|record| record.scheduled_inputs)
+        };
+        self.check_scheduled_inputs(registration_id, effective.as_ref(), enabling)?;
+        let record = self.scheduler.put_schedule(registration_id, spec, enabling)?;
+        if replace {
+            self.scheduler
+                .set_scheduled_inputs(registration_id, preset.as_ref())?;
+        }
         let mut snapshot = self
             .schedule_snapshot(registration_id)?
             .ok_or_else(|| ManagementError::storage("schedule was not persisted"))?;
@@ -230,6 +268,13 @@ impl<'a> ManagementService<'a> {
     ) -> Result<TaskScheduleSnapshot, ManagementError> {
         self.ensure_not_shutting_down()?;
         self.require_registration(registration_id, "task", true)?;
+        if enabled {
+            let preset = self
+                .scheduler
+                .get_schedule(registration_id)?
+                .and_then(|record| record.scheduled_inputs);
+            self.check_scheduled_inputs(registration_id, preset.as_ref(), true)?;
+        }
         let record = self
             .scheduler
             .set_schedule_enabled(registration_id, enabled)?;
@@ -526,7 +571,8 @@ impl<'a> ManagementService<'a> {
             "SELECT s.id AS schedule_id, s.spec_json AS spec_json, s.enabled AS enabled,
                     s.last_scheduled_at AS last_scheduled_at,
                     s.last_occurrence_utc AS last_occurrence_utc,
-                    s.next_occurrence_utc AS next_occurrence_utc
+                    s.next_occurrence_utc AS next_occurrence_utc,
+                    s.scheduled_inputs_json AS scheduled_inputs_json
              FROM schedules s
              JOIN task_definitions t ON t.id = s.task_id
              WHERE t.registration_id = ?1
@@ -547,7 +593,58 @@ impl<'a> ManagementService<'a> {
             last_scheduled_at: row_opt_text(row, "last_scheduled_at"),
             last_occurrence_utc: row_opt_text(row, "last_occurrence_utc"),
             next_occurrence_utc: row_opt_text(row, "next_occurrence_utc"),
+            scheduled_inputs: row_opt_text(row, "scheduled_inputs_json").and_then(|raw| {
+                serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok()
+            }),
         }))
+    }
+
+    /// Stored manifest of a registration, or `None` when it cannot be parsed.
+    fn stored_manifest(
+        &self,
+        registration_id: &str,
+    ) -> Option<crate::protocol::manifest_loader::Manifest> {
+        let rows = self
+            .db
+            .read_json(
+                "SELECT manifest_json FROM registered_scripts WHERE id = ?1",
+                &[&registration_id],
+            )
+            .ok()?;
+        let raw = row_opt_text(rows.first()?, "manifest_json")?;
+        crate::protocol::manifest_loader::parse_manifest_bytes(raw.as_bytes()).ok()
+    }
+
+    /// Validate a preset and, when the schedule would be enabled, require
+    /// that every required input is satisfied (doc/01 §6.2.2).
+    fn check_scheduled_inputs(
+        &self,
+        registration_id: &str,
+        preset: Option<&serde_json::Map<String, Value>>,
+        enabling: bool,
+    ) -> Result<(), ManagementError> {
+        let Some(manifest) = self.stored_manifest(registration_id) else {
+            return Ok(());
+        };
+        if let Some(preset) = preset {
+            let violations = crate::application::inputs::preset_violations(&manifest, preset);
+            if !violations.is_empty() {
+                return Err(ManagementError::validation(
+                    "invalid_scheduled_inputs",
+                    violations.join("; "),
+                ));
+            }
+        }
+        if enabling {
+            let blockers = crate::application::inputs::enable_blockers(&manifest, preset);
+            if !blockers.is_empty() {
+                return Err(ManagementError::validation(
+                    "schedule_inputs_unsatisfied",
+                    blockers.join("; "),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn write_txn<T>(
@@ -1446,5 +1543,109 @@ mod tests {
         assert_eq!(rows[0]["auto_start"], 0);
         assert_eq!(rows[0]["max_restarts"], 3);
         assert_eq!(fixture.db.current_revision().unwrap(), service_revision);
+    }
+    fn register_task_with_inputs(fixture: &TempFixture, label: &str, inputs: Value) -> String {
+        let pkg = fixture.root.join(format!("pkg-task-{label}"));
+        fs::create_dir_all(&pkg).unwrap();
+        let manifest = json!({
+            "manifestVersion": 1,
+            "protocolVersion": "1.1",
+            "id": format!("pm.test.manage.{label}"),
+            "name": format!("Managed {label}"),
+            "version": "1.0.0",
+            "kind": "task",
+            "entry": {
+                "executable": "./run.exe",
+                "args": [],
+                "workingDirectory": "."
+            },
+            "inputs": inputs
+        });
+        fs::write(pkg.join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(pkg.join("run.exe"), b"").unwrap();
+        let request = RegisterRequest::new(&pkg)
+            .with_trust_confirmed(true)
+            .with_task_policy(TaskPolicy::default());
+        RegistrationService::new(&fixture.db)
+            .register(request)
+            .unwrap_or_else(|error| panic!("register {label}: {error}"))
+            .id
+    }
+
+    #[test]
+    fn scheduled_inputs_guard_enabling_and_reject_secrets() {
+        let fixture = TempFixture::new("sched-inputs");
+        let task = register_task_with_inputs(
+            &fixture,
+            "inputs",
+            json!([
+                {"key": "query", "label": "Q", "type": "string", "required": true},
+                {"key": "token", "label": "T", "type": "string", "secret": true},
+                {"key": "flag", "label": "F", "type": "boolean", "required": true}
+            ]),
+        );
+        let management = fixture.management(false);
+        let spec = ScheduleSpec::Daily {
+            local_time: time(9, 0),
+            time_zone: "UTC".to_string(),
+        };
+
+        // Enabling without a preset is refused: `query` has no default.
+        let error = management
+            .save_schedule(&task, &spec, Some(true))
+            .unwrap_err();
+        assert_eq!(error.detail.as_deref(), Some("schedule_inputs_unsatisfied"));
+        assert!(error.message.contains("required input `query`"), "{error:?}");
+
+        // A disabled schedule may be stored without a preset, but enabling it
+        // later still requires one.
+        let disabled = management
+            .save_schedule(&task, &spec, Some(false))
+            .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.scheduled_inputs, None);
+        assert!(management
+            .set_schedule_enabled(&task, true)
+            .unwrap_err()
+            .message
+            .contains("required input `query`"));
+
+        // Secret keys can never be preset.
+        let error = management
+            .save_schedule_with_inputs(
+                &task,
+                &spec,
+                Some(false),
+                Some(json!({"query": "backup", "token": "s3cret"})),
+            )
+            .unwrap_err();
+        assert_eq!(error.detail.as_deref(), Some("invalid_scheduled_inputs"));
+
+        // A valid preset satisfies the required input and is persisted.
+        let saved = management
+            .save_schedule_with_inputs(&task, &spec, Some(true), Some(json!({"query": "backup"})))
+            .unwrap();
+        assert!(saved.enabled);
+        assert_eq!(
+            saved.scheduled_inputs.as_ref().and_then(|p| p.get("query")),
+            Some(&Value::String("backup".into()))
+        );
+
+        // The scheduled trigger runs with the preset; without it admission
+        // would reject the missing required input.
+        fixture.clock.set(utc("2026-12-30T09:00:00Z"));
+        assert_eq!(fixture.scheduler.tick().unwrap().fired, 1);
+        wait_for_requests(&fixture, &task, 1);
+        let rows = fixture
+            .db
+            .read_json(
+                "SELECT inputs_digest FROM task_requests ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .unwrap();
+        let digest = rows[0]["inputs_digest"].as_str().unwrap_or_default();
+        assert!(digest.contains("query"), "{digest}");
+        assert!(!digest.contains("backup"), "{digest}");
+        assert!(!digest.contains("s3cret"), "{digest}");
     }
 }

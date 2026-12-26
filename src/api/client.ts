@@ -825,6 +825,8 @@ export interface TaskScheduleSnapshot {
   lastScheduledAt: string | null
   lastOccurrenceUtc: string | null
   nextOccurrenceUtc: string | null
+  /** Non-sensitive preset applied to scheduled triggers (doc/01 §6.2.2). */
+  scheduledInputs?: Record<string, unknown> | null
 }
 
 export interface TaskScheduleDeleteResult {
@@ -1259,11 +1261,13 @@ export function saveTaskSchedule(
   registrationId: string,
   spec: ScheduleSpec,
   enabled?: boolean | null,
+  scheduledInputs?: Record<string, unknown> | null,
 ): Promise<TaskScheduleSnapshot> {
   return call<TaskScheduleSnapshot>(IPC_COMMANDS.saveTaskSchedule, {
     registrationId,
     spec,
     enabled: enabled ?? null,
+    scheduledInputs: scheduledInputs ?? null,
   })
 }
 
