@@ -14,7 +14,7 @@
  * - 计划与任务策略：写操作成功后刷新详情与历史；AI 网关访问策略、协议诊断、
  *   计划参数预设、插件扩展标签与声明式结果区尚未接入，页面明确说明，不显示示例数据。
  */
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Play, Square } from 'lucide-react'
 
 import type {
@@ -28,6 +28,15 @@ import { formatDateTime, isoTitle, t } from '@/i18n'
 import { describeFailure } from './errors'
 import { ExecutionDetailView } from './ExecutionDetail'
 import { ExecutionFacts } from './execution'
+import { InputForm } from './InputForm'
+import {
+  clearSecretValues,
+  defaultDraft,
+  parseInputSpecs,
+  refillDraft,
+  validateDraft,
+  type InputDraft,
+} from './inputModel'
 import {
   actionAvailability,
   executionLabel,
@@ -85,6 +94,7 @@ interface QueuedOutcome {
 interface UncertainSubmission {
   key: string
   message: string
+  inputs: Record<string, unknown> | null
 }
 
 function taskRevision(detail: TaskDetail): number {
@@ -151,6 +161,20 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
   const resource = usePageResource(load, { refreshToken, getRevision: taskRevision })
   const detail = resource.data
 
+  const inputSpecs = useMemo(() => parseInputSpecs(detail?.inputSpecs ?? []), [detail?.inputSpecs])
+  const inputSignature = useMemo(
+    () => JSON.stringify(detail?.inputSpecs ?? []),
+    [detail?.inputSpecs],
+  )
+  const [inputDraft, setInputDraft] = useState<InputDraft>({})
+  useEffect(() => {
+    setInputDraft(defaultDraft(inputSpecs))
+    // inputSignature 覆盖声明内容变化；inputSpecs 每次重载都会换引用。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inputSignature])
+  const inputValidation = validateDraft(inputSpecs, inputDraft)
+  const lastManualInputs = detail?.lastManualInputs ?? null
+
   const ticking = detail !== null && (detail.activeExecutions.length > 0 || detail.nextRetryAt !== null)
   const now = useNow(ticking)
 
@@ -177,20 +201,21 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
   const [historyNonce, setHistoryNonce] = useState(0)
   const bumpHistory = () => setHistoryNonce((value) => value + 1)
 
-  const submitRun = async (key: string) => {
+  const submitRun = async (key: string, inputs: Record<string, unknown> | null) => {
     setRunPending(true)
     setRunError(null)
     setReceipt(null)
     try {
-      const result = await port.runTask(registrationId, null, key)
+      const result = await port.runTask(registrationId, inputs, key)
       setUncertain(null)
       setReceipt(result)
+      setInputDraft((current) => clearSecretValues(inputSpecs, current))
       bumpHistory()
       resource.reload()
     } catch (cause) {
       const failure = describeFailure(cause)
       if (failure.uncertain) {
-        setUncertain({ key, message: failure.message })
+        setUncertain({ key, message: failure.message, inputs })
       } else {
         setUncertain(null)
         setRunError(t('task.runError', { message: failure.message }))
@@ -247,30 +272,31 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
   const stopExecutionAction = actionAvailability(detail.allowedActions, 'stopExecution')
   const stopAllAction = actionAvailability(detail.allowedActions, 'stopAll')
   const cancelQueuedAction = actionAvailability(detail.allowedActions, 'cancelQueued')
-  const hasInputSpecs = detail.inputSpecs.length > 0
+  const hasInputSpecs = inputSpecs.length > 0
   const singleExecution = detail.activeExecutions.length === 1 ? detail.activeExecutions[0] : null
-  const runDisabled = hasInputSpecs || !runAction.allowed || uncertain !== null
-  const runBlockReason = hasInputSpecs
-    ? t('task.runDisabledParamInputs')
-    : !runAction.allowed
-      ? runAction.reason
-      : uncertain !== null
-        ? t('task.runDisabledPending')
+  const inputsInvalid = hasInputSpecs && !inputValidation.valid
+  const runDisabled = !runAction.allowed || uncertain !== null || inputsInvalid
+  const runBlockReason = !runAction.allowed
+    ? runAction.reason
+    : uncertain !== null
+      ? t('task.runDisabledPending')
+      : inputsInvalid
+        ? t('task.inputs.invalid')
         : ''
 
   const handleRun = () => {
     if (runDisabled || runPending) return
-    void submitRun(newIdempotencyKey())
+    void submitRun(newIdempotencyKey(), hasInputSpecs ? inputValidation.payload : null)
   }
 
   const handleRetrySame = () => {
     if (!uncertain || runPending) return
-    void submitRun(uncertain.key)
+    void submitRun(uncertain.key, uncertain.inputs)
   }
 
   const handleStartNew = () => {
     if (runPending) return
-    void submitRun(newIdempotencyKey())
+    void submitRun(newIdempotencyKey(), uncertain?.inputs ?? null)
   }
 
   const stopOne = async (executionId: string, source: 'header' | 'card') => {
@@ -459,7 +485,19 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
           ) : null}
         </div>
         {hasInputSpecs ? (
-          <p className="pm-page__stateText">{t('task.runDisabledParamInputs')}</p>
+          <InputForm
+            specs={inputSpecs}
+            draft={inputDraft}
+            errors={inputValidation.errors}
+            disabled={runPending || uncertain !== null}
+            canRefill={lastManualInputs !== null}
+            onChange={(key, value) => setInputDraft((current) => ({ ...current, [key]: value }))}
+            onRefill={() =>
+              setInputDraft(
+                (current) => refillDraft(inputSpecs, lastManualInputs, current) ?? current,
+              )
+            }
+          />
         ) : null}
         {runError ? <InlineNotice tone="error">{runError}</InlineNotice> : null}
         {stopError?.source === 'header' ? (

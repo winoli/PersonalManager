@@ -171,24 +171,20 @@ describe('4.3 任务详情页', () => {
     expect(await screen.findByText('req-new')).toBeInTheDocument()
   })
 
-  it('声明了输入参数或 allowedActions 禁止时保留运行按钮并给出原因', async () => {
+  it('声明了必填输入参数或 allowedActions 禁止时保留运行按钮并给出原因', async () => {
     const port = pagesPort({
       getTaskDetail: vi.fn().mockResolvedValue(
-        taskDetail({ inputSpecs: [{ name: 'query', type: 'string' }] }),
+        taskDetail({
+          inputSpecs: [{ key: 'query', label: '查询', type: 'string', required: true }],
+        }),
       ),
     })
     const first = renderTask(port)
     const runButton = await screen.findByRole('button', { name: '运行' })
     expect(runButton).toBeDisabled()
-    expect(runButton).toHaveAccessibleDescription(
-      '该任务声明了输入参数，参数化运行表单尚未接入，暂时不能从界面运行。',
-    )
+    expect(runButton).toHaveAccessibleDescription('请先修正运行参数表单中的错误。')
     fireEvent.click(runButton)
     expect(port.runTask).not.toHaveBeenCalled()
-    expect(
-      screen.getAllByText('该任务声明了输入参数，参数化运行表单尚未接入，暂时不能从界面运行。')
-        .length,
-    ).toBeGreaterThanOrEqual(2)
     first.unmount()
 
     const port2 = pagesPort({
