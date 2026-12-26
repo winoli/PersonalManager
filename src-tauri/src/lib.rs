@@ -41,7 +41,7 @@ pub fn run() {
     };
     let setup_lifecycle = lifecycle.clone();
     tauri::Builder::default()
-        .manage(AppState::new(lifecycle))
+        .manage(AppState::new(lifecycle, data_dir.clone()))
         .invoke_handler(tauri::generate_handler![
             commands::get_shell_navigation,
             commands::get_dashboard,
@@ -74,6 +74,15 @@ pub fn run() {
             commands::start_service,
             commands::stop_service,
             commands::restart_service,
+            commands::get_task_request_history,
+            commands::get_request_detail,
+            commands::get_execution_history,
+            commands::get_service_session_history,
+            commands::get_service_session_detail,
+            commands::get_run_log_page,
+            commands::tail_run_log,
+            commands::get_service_log_page,
+            commands::tail_service_log,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

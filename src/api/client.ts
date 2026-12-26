@@ -952,6 +952,187 @@ export interface ServiceActionSnapshot {
 }
 
 // ---------------------------------------------------------------------------
+// History & managed log DTOs
+// ---------------------------------------------------------------------------
+
+export type LogPageDirection = 'backward' | 'forward'
+export type LogStream = 'stdout' | 'stderr'
+export type LoggingState = 'ok' | 'degraded'
+
+export interface RequestHistoryQuery {
+  status?: RequestStatus | null
+  /** Cursor: only requests with `rowid < beforeId` are returned. */
+  beforeId?: number | null
+  limit?: number | null
+}
+
+export interface RequestHistoryAttempt {
+  runId: string
+  attemptNo: number
+  state: AttemptState
+  exitCode: number | null
+  failureReason: FailureReason | null
+  startedAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+  summary: string | null
+  resultsTruncated: boolean
+  logAvailable: boolean
+}
+
+export interface RequestHistoryExecution {
+  executionId: string
+  state: ExecutionState
+  attemptCount: number
+  startedAt: string | null
+  finishedAt: string | null
+  nextRetryAt: string | null
+  exitCode: number | null
+  failureReason: FailureReason | null
+  summary: string | null
+  durationMs: number | null
+  attempts: RequestHistoryAttempt[]
+}
+
+export interface RequestHistoryItem {
+  requestId: string
+  registrationId: string
+  triggerType: string
+  principalType: string
+  principalId: string
+  scheduledAt: string | null
+  inputsSummary: string | null
+  outcome: RequestOutcome
+  status: RequestStatus
+  reason: RequestReason | null
+  createdAt: string
+  updatedAt: string
+  execution: RequestHistoryExecution | null
+}
+
+export interface RequestHistoryPage {
+  revision: number
+  items: RequestHistoryItem[]
+  nextCursor: number | null
+}
+
+export interface ExecutionHistoryQuery {
+  state?: ExecutionState | null
+  /** Cursor: only executions with `rowid < beforeId` are returned. */
+  beforeId?: number | null
+  limit?: number | null
+}
+
+export interface ExecutionHistoryItem {
+  executionId: string
+  requestId: string
+  registrationId: string
+  taskName: string
+  state: ExecutionState
+  attemptCount: number
+  runId: string | null
+  triggerType: string
+  principalType: string
+  principalId: string
+  inputsSummary: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  nextRetryAt: string | null
+  exitCode: number | null
+  failureReason: FailureReason | null
+  summary: string | null
+  durationMs: number | null
+}
+
+export interface ExecutionHistoryPage {
+  revision: number
+  items: ExecutionHistoryItem[]
+  nextCursor: number | null
+}
+
+export interface ServiceSessionHistoryQuery {
+  state?: ServiceState | null
+  /** Cursor: only sessions with `rowid < beforeId` are returned. */
+  beforeId?: number | null
+  limit?: number | null
+}
+
+export interface ServiceSessionHistoryItem {
+  sessionId: string
+  serviceDefinitionId: string
+  registrationId: string
+  state: ServiceState
+  triggerType: string
+  callerId: string | null
+  pid: number | null
+  startedAt: string | null
+  readyAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+  exitCode: number | null
+  summary: string | null
+  recoveryChainId: string | null
+  restartAttempt: number
+  readyUrl: string | null
+  readyMessage: string | null
+  readyLinks: ReadyLink[]
+  logAvailable: boolean
+}
+
+export interface ServiceSessionHistoryPage {
+  revision: number
+  items: ServiceSessionHistoryItem[]
+  nextCursor: number | null
+}
+
+export interface ServiceSessionDetail {
+  revision: number
+  session: ServiceSessionHistoryItem
+  structuredEvents: StructuredEventDto[]
+}
+
+export interface LogPageQuery {
+  stream?: LogStream | null
+  /** Cursor: read lines that end at or before this byte offset (default file end). */
+  beforeOffset?: number | null
+  limit?: number | null
+}
+
+export interface LogTailQuery {
+  stream?: LogStream | null
+  /** Cursor: read lines starting at or after this byte offset (default 0). */
+  afterOffset?: number | null
+  limit?: number | null
+}
+
+export interface LogEntryDto {
+  /** Stable line identity: the line's starting byte offset. */
+  seq: number
+  /** The line's starting byte offset in the log file. */
+  offset: number
+  stream: LogStream
+  text: string
+  timestamp: string | null
+  lineTruncated: boolean
+}
+
+export interface LogPage {
+  direction: LogPageDirection
+  entries: LogEntryDto[]
+  byteCursor: number
+  nextCursor: number | null
+  eof: boolean
+  logAvailable: boolean
+  loggingState: LoggingState
+  degradedReason: string | null
+  truncated: boolean
+  truncatedAt: string | null
+  totalBytes: number
+  byteLimit: number
+  summary: string | null
+}
+
+// ---------------------------------------------------------------------------
 // Typed command bindings
 // ---------------------------------------------------------------------------
 
@@ -987,6 +1168,15 @@ export const IPC_COMMANDS = {
   startService: 'start_service',
   stopService: 'stop_service',
   restartService: 'restart_service',
+  getTaskRequestHistory: 'get_task_request_history',
+  getRequestDetail: 'get_request_detail',
+  getExecutionHistory: 'get_execution_history',
+  getServiceSessionHistory: 'get_service_session_history',
+  getServiceSessionDetail: 'get_service_session_detail',
+  getRunLogPage: 'get_run_log_page',
+  tailRunLog: 'tail_run_log',
+  getServiceLogPage: 'get_service_log_page',
+  tailServiceLog: 'tail_service_log',
 } as const
 
 export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS]
@@ -1178,4 +1368,60 @@ export function stopService(registrationId: string): Promise<ServiceActionSnapsh
 
 export function restartService(registrationId: string): Promise<ServiceActionSnapshot> {
   return call<ServiceActionSnapshot>(IPC_COMMANDS.restartService, { registrationId })
+}
+
+// -- History & managed logs ------------------------------------------------
+
+export function getTaskRequestHistory(
+  registrationId: string,
+  query: RequestHistoryQuery = {},
+): Promise<RequestHistoryPage> {
+  return call<RequestHistoryPage>(IPC_COMMANDS.getTaskRequestHistory, {
+    registrationId,
+    query,
+  })
+}
+
+export function getRequestDetail(requestId: string): Promise<RequestHistoryItem> {
+  return call<RequestHistoryItem>(IPC_COMMANDS.getRequestDetail, { requestId })
+}
+
+export function getExecutionHistory(
+  registrationId: string,
+  query: ExecutionHistoryQuery = {},
+): Promise<ExecutionHistoryPage> {
+  return call<ExecutionHistoryPage>(IPC_COMMANDS.getExecutionHistory, {
+    registrationId,
+    query,
+  })
+}
+
+export function getServiceSessionHistory(
+  registrationId: string,
+  query: ServiceSessionHistoryQuery = {},
+): Promise<ServiceSessionHistoryPage> {
+  return call<ServiceSessionHistoryPage>(IPC_COMMANDS.getServiceSessionHistory, {
+    registrationId,
+    query,
+  })
+}
+
+export function getServiceSessionDetail(sessionId: string): Promise<ServiceSessionDetail> {
+  return call<ServiceSessionDetail>(IPC_COMMANDS.getServiceSessionDetail, { sessionId })
+}
+
+export function getRunLogPage(runId: string, query: LogPageQuery = {}): Promise<LogPage> {
+  return call<LogPage>(IPC_COMMANDS.getRunLogPage, { runId, query })
+}
+
+export function tailRunLog(runId: string, query: LogTailQuery = {}): Promise<LogPage> {
+  return call<LogPage>(IPC_COMMANDS.tailRunLog, { runId, query })
+}
+
+export function getServiceLogPage(sessionId: string, query: LogPageQuery = {}): Promise<LogPage> {
+  return call<LogPage>(IPC_COMMANDS.getServiceLogPage, { sessionId, query })
+}
+
+export function tailServiceLog(sessionId: string, query: LogTailQuery = {}): Promise<LogPage> {
+  return call<LogPage>(IPC_COMMANDS.tailServiceLog, { sessionId, query })
 }

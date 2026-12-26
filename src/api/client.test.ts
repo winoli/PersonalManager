@@ -12,10 +12,17 @@ import {
   getAppearanceSettings,
   getDashboard,
   getExecutionDetail,
+  getExecutionHistory,
   getNotificationPage,
+  getRequestDetail,
+  getRunLogPage,
   getServiceDetail,
+  getServiceLogPage,
+  getServiceSessionDetail,
+  getServiceSessionHistory,
   getShellNavigation,
   getTaskDetail,
+  getTaskRequestHistory,
   getTaskSchedule,
   markNotificationIdsRead,
   markNotificationsRead,
@@ -33,6 +40,8 @@ import {
   stopExecution,
   stopService,
   stopTaskExecutions,
+  tailRunLog,
+  tailServiceLog,
   updateAppearanceSettings,
   updateServicePolicy,
   updateTaskPolicy,
@@ -256,6 +265,79 @@ describe('typed Tauri client', () => {
     })
 
     expect(invokeMock).toHaveBeenCalledTimes(9)
+  })
+
+  it('binds history and managed log commands with typed payloads', async () => {
+    invokeMock.mockResolvedValue(undefined)
+
+    await getTaskRequestHistory('reg-task')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_task_request_history', {
+      registrationId: 'reg-task',
+      query: {},
+    })
+    await getTaskRequestHistory('reg-task', { status: 'started', beforeId: 7, limit: 20 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_task_request_history', {
+      registrationId: 'reg-task',
+      query: { status: 'started', beforeId: 7, limit: 20 },
+    })
+
+    await getRequestDetail('req-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_request_detail', { requestId: 'req-1' })
+
+    await getExecutionHistory('reg-task', { state: 'failed', limit: 10 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_execution_history', {
+      registrationId: 'reg-task',
+      query: { state: 'failed', limit: 10 },
+    })
+
+    await getServiceSessionHistory('reg-service', { state: 'ready', beforeId: 3 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_service_session_history', {
+      registrationId: 'reg-service',
+      query: { state: 'ready', beforeId: 3 },
+    })
+
+    await getServiceSessionDetail('session-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_service_session_detail', {
+      sessionId: 'session-1',
+    })
+
+    await getRunLogPage('run-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_run_log_page', {
+      runId: 'run-1',
+      query: {},
+    })
+    await getRunLogPage('run-1', { stream: 'stderr', beforeOffset: 1024, limit: 200 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_run_log_page', {
+      runId: 'run-1',
+      query: { stream: 'stderr', beforeOffset: 1024, limit: 200 },
+    })
+
+    await tailRunLog('run-1', { stream: 'stdout', afterOffset: 512, limit: 50 })
+    expect(invokeMock).toHaveBeenLastCalledWith('tail_run_log', {
+      runId: 'run-1',
+      query: { stream: 'stdout', afterOffset: 512, limit: 50 },
+    })
+    await tailRunLog('run-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('tail_run_log', { runId: 'run-1', query: {} })
+
+    await getServiceLogPage('session-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_service_log_page', {
+      sessionId: 'session-1',
+      query: {},
+    })
+    await getServiceLogPage('session-1', { limit: 100 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_service_log_page', {
+      sessionId: 'session-1',
+      query: { limit: 100 },
+    })
+
+    await tailServiceLog('session-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('tail_service_log', {
+      sessionId: 'session-1',
+      query: {},
+    })
+
+    expect(invokeMock).toHaveBeenCalledTimes(13)
   })
 
   it('normalizes structured, stringified, and transport errors to IpcErrorException', async () => {
