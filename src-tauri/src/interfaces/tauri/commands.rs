@@ -815,13 +815,72 @@ impl AppState {
         &self,
         settings: GatewaySettings,
     ) -> Result<GatewaySettings, IpcError> {
-        self.ai_gateway()
+        let saved = self
+            .ai_gateway()
             .update_gateway_settings(settings)
-            .map_err(Into::into)
+            .map_err(IpcError::from)?;
+        self.sync_gateway_listener(&saved)?;
+        Ok(saved)
+    }
+
+    pub fn start_gateway(&self) -> Result<GatewayStatus, IpcError> {
+        let mut settings = self.ai_gateway().get_gateway_settings()?;
+        self.lifecycle
+            .gateway_http()
+            .start(settings.port)
+            .map_err(|message| {
+                IpcError::new(IpcErrorCode::Unavailable, message)
+                    .with_detail("gateway_bind_failed")
+                    .retryable(true)
+            })?;
+        if !settings.enabled {
+            settings.enabled = true;
+            self.ai_gateway()
+                .update_gateway_settings(settings)
+                .map_err(IpcError::from)?;
+        }
+        self.get_gateway_status()
+    }
+
+    pub fn stop_gateway(&self) -> Result<GatewayStatus, IpcError> {
+        self.lifecycle.gateway_http().stop();
+        let settings = self.ai_gateway().get_gateway_settings()?;
+        if settings.enabled {
+            self.ai_gateway()
+                .update_gateway_settings(GatewaySettings {
+                    enabled: false,
+                    ..settings
+                })
+                .map_err(IpcError::from)?;
+        }
+        self.get_gateway_status()
+    }
+
+    fn sync_gateway_listener(&self, settings: &GatewaySettings) -> Result<(), IpcError> {
+        if settings.enabled {
+            self.lifecycle
+                .gateway_http()
+                .start(settings.port)
+                .map_err(|message| {
+                    IpcError::new(IpcErrorCode::Unavailable, message)
+                        .with_detail("gateway_bind_failed")
+                        .retryable(true)
+                })?;
+        } else {
+            self.lifecycle.gateway_http().stop();
+        }
+        Ok(())
     }
 
     pub fn get_gateway_status(&self) -> Result<GatewayStatus, IpcError> {
-        self.ai_gateway().get_gateway_status().map_err(Into::into)
+        let mut status = self.ai_gateway().get_gateway_status()?;
+        let server = self.lifecycle.gateway_http();
+        status.listening = server.is_listening();
+        status.bind_error = server.last_bind_error();
+        if let Some(addr) = server.local_addr() {
+            status.listen_address = addr.to_string();
+        }
+        Ok(status)
     }
 
     pub fn list_ai_providers(&self) -> Result<Vec<AiProviderView>, IpcError> {
@@ -1632,6 +1691,16 @@ pub async fn update_gateway_settings(
 #[tauri::command]
 pub async fn get_gateway_status(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
     run_blocking(state, |app| app.get_gateway_status()).await
+}
+
+#[tauri::command]
+pub async fn start_gateway(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
+    run_blocking(state, |app| app.start_gateway()).await
+}
+
+#[tauri::command]
+pub async fn stop_gateway(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
+    run_blocking(state, |app| app.stop_gateway()).await
 }
 
 #[tauri::command]
@@ -2714,6 +2783,11 @@ mod tests {
             }
             std::thread::sleep(StdDuration::from_millis(5));
         }
+    }
+
+    fn free_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
     }
 
     fn action<'a>(actions: &'a [AllowedAction], name: &str) -> &'a AllowedAction {
@@ -4387,19 +4461,21 @@ mod tests {
         assert!(!defaults.auto_start);
         assert_eq!(defaults.port, 17890);
         assert_eq!(defaults.listen_host, "127.0.0.1");
+        let gateway_port = free_loopback_port();
         let settings = env
             .app
             .update_gateway_settings(GatewaySettings {
                 enabled: true,
                 auto_start: true,
-                port: 18080,
+                port: gateway_port,
                 listen_host: "127.0.0.1".into(),
             })
             .unwrap();
         assert!(settings.enabled && settings.auto_start);
         assert_eq!(env.app.get_gateway_settings().unwrap(), settings);
         let status = env.app.get_gateway_status().unwrap();
-        assert_eq!(status.listen_address, "127.0.0.1:18080");
+        assert_eq!(status.listen_address, format!("127.0.0.1:{gateway_port}"));
+        assert!(status.listening);
         assert!(!status.circuit_broken);
         let bad_settings = env
             .app
@@ -4693,6 +4769,81 @@ mod tests {
     }
 
     #[test]
+    fn gateway_listener_defaults_off_and_commands_start_stop_loopback_only() {
+        let env = TestEnv::new("gateway-listener-cmd");
+        let status = env.app.get_gateway_status().unwrap();
+        assert!(!status.listening, "default gateway must not listen");
+        assert_eq!(status.listen_address, "127.0.0.1:17890");
+        assert!(status.bind_error.is_none());
+
+        let port = free_loopback_port();
+        env.app
+            .update_gateway_settings(GatewaySettings {
+                enabled: false,
+                auto_start: false,
+                port,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap();
+        let status = env.app.get_gateway_status().unwrap();
+        assert!(!status.listening);
+        assert_eq!(status.listen_address, format!("127.0.0.1:{port}"));
+
+        let started = env.app.start_gateway().unwrap();
+        assert!(started.listening);
+        assert!(started.settings.enabled);
+        assert_eq!(started.listen_address, format!("127.0.0.1:{port}"));
+        drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
+
+        let stopped = env.app.stop_gateway().unwrap();
+        assert!(!stopped.listening);
+        assert!(!stopped.settings.enabled);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+
+        // update_gateway_settings synchronizes explicit enable / disable.
+        env.app
+            .update_gateway_settings(GatewaySettings {
+                enabled: true,
+                auto_start: false,
+                port,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap();
+        assert!(env.app.get_gateway_status().unwrap().listening);
+        env.app
+            .update_gateway_settings(GatewaySettings {
+                enabled: false,
+                auto_start: false,
+                port,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap();
+        assert!(!env.app.get_gateway_status().unwrap().listening);
+
+        // Occupied port reports an explicit unavailable bind error and never
+        // reports a false listening state.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let error = env
+            .app
+            .update_gateway_settings(GatewaySettings {
+                enabled: true,
+                auto_start: false,
+                port,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::Unavailable);
+        assert_eq!(error.detail.as_deref(), Some("gateway_bind_failed"));
+        let status = env.app.get_gateway_status().unwrap();
+        assert!(!status.listening);
+        assert!(status.bind_error.is_some());
+        drop(occupied);
+        let started = env.app.start_gateway().unwrap();
+        assert!(started.listening);
+        assert!(started.bind_error.is_none());
+    }
+
+    #[test]
     fn ai_gateway_error_mapping_is_stable() {
         let validation: IpcError = AiGatewayError::validation("bad").into();
         assert_eq!(validation.code, IpcErrorCode::Validation);
@@ -4822,11 +4973,12 @@ mod tests {
     #[test]
     fn task_and_service_runs_inject_ai_token_and_revoke_on_exit() {
         let env = TestEnv::new("ai-run-inject");
+        let gateway_port = free_loopback_port();
         env.app
             .update_gateway_settings(GatewaySettings {
                 enabled: true,
                 auto_start: false,
-                port: 18081,
+                port: gateway_port,
                 listen_host: "127.0.0.1".into(),
             })
             .unwrap();
@@ -4864,7 +5016,10 @@ mod tests {
                 .last_environment()
                 .filter(|values| values.contains_key("PM_AI_TOKEN"))
         });
-        assert_eq!(task_env["PM_AI_BASE_URL"], "http://127.0.0.1:18081/v1");
+        assert_eq!(
+            task_env["PM_AI_BASE_URL"],
+            format!("http://127.0.0.1:{gateway_port}/v1")
+        );
         assert_eq!(task_env["PM_AI_DEFAULT_MODEL"], "fast");
         let task_token = task_env["PM_AI_TOKEN"].clone();
         assert!(task_token.starts_with("pmai_"));
@@ -4895,7 +5050,10 @@ mod tests {
                 .latest_environment()
                 .filter(|values| values.contains_key("PM_AI_TOKEN"))
         });
-        assert_eq!(service_env["PM_AI_BASE_URL"], "http://127.0.0.1:18081/v1");
+        assert_eq!(
+            service_env["PM_AI_BASE_URL"],
+            format!("http://127.0.0.1:{gateway_port}/v1")
+        );
         assert_eq!(service_env["PM_AI_DEFAULT_MODEL"], "fast");
         let service_token = service_env["PM_AI_TOKEN"].clone();
         assert!(service_token.starts_with("pmai_"));

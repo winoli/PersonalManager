@@ -580,6 +580,9 @@ export interface GatewayStatus {
   activeRunTokens: number
   circuitBroken: boolean
   circuitPrincipals: string[]
+  /** True only while the loopback HTTP/MCP listener is bound. */
+  listening?: boolean
+  bindError?: string | null
 }
 
 export interface AiProviderInput {
@@ -1462,6 +1465,8 @@ export const IPC_COMMANDS = {
   getGatewaySettings: 'get_gateway_settings',
   updateGatewaySettings: 'update_gateway_settings',
   getGatewayStatus: 'get_gateway_status',
+  startGateway: 'start_gateway',
+  stopGateway: 'stop_gateway',
   listAiProviders: 'list_ai_providers',
   getAiProvider: 'get_ai_provider',
   createAiProvider: 'create_ai_provider',
@@ -1644,6 +1649,14 @@ export function updateGatewaySettings(settings: GatewaySettings): Promise<Gatewa
 
 export function getGatewayStatus(): Promise<GatewayStatus> {
   return call<GatewayStatus>(IPC_COMMANDS.getGatewayStatus)
+}
+
+export function startGateway(): Promise<GatewayStatus> {
+  return call<GatewayStatus>(IPC_COMMANDS.startGateway)
+}
+
+export function stopGateway(): Promise<GatewayStatus> {
+  return call<GatewayStatus>(IPC_COMMANDS.stopGateway)
 }
 
 export function listAiProviders(): Promise<AiProviderView[]> {

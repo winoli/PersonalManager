@@ -416,6 +416,12 @@ pub struct GatewayStatus {
     pub active_run_tokens: usize,
     pub circuit_broken: bool,
     pub circuit_principals: Vec<String>,
+    /// True only while the loopback HTTP listener is actually bound.
+    #[serde(default)]
+    pub listening: bool,
+    /// Last listener bind/start error (if any); cleared on successful start/stop.
+    #[serde(default)]
+    pub bind_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,6 +1778,8 @@ impl AiGateway {
             active_run_tokens: self.active_run_token_count(),
             circuit_broken: !principals.is_empty(),
             circuit_principals: principals,
+            listening: false,
+            bind_error: None,
         })
     }
 

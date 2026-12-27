@@ -68,8 +68,10 @@ import {
   setCallerScriptPermission,
   setExternalCallerEnabled,
   setTaskScheduleEnabled,
+  startGateway,
   startService,
   stopExecution,
+  stopGateway,
   stopService,
   stopTaskExecutions,
   tailRunLog,
@@ -322,6 +324,10 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('update_gateway_settings', { settings })
     await getGatewayStatus()
     expect(invokeMock).toHaveBeenLastCalledWith('get_gateway_status', undefined)
+    await startGateway()
+    expect(invokeMock).toHaveBeenLastCalledWith('start_gateway', undefined)
+    await stopGateway()
+    expect(invokeMock).toHaveBeenLastCalledWith('stop_gateway', undefined)
 
     await listAiProviders()
     expect(invokeMock).toHaveBeenLastCalledWith('list_ai_providers', undefined)

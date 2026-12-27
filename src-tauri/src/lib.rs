@@ -67,6 +67,8 @@ pub fn run() {
             commands::get_gateway_settings,
             commands::update_gateway_settings,
             commands::get_gateway_status,
+            commands::start_gateway,
+            commands::stop_gateway,
             commands::list_ai_providers,
             commands::get_ai_provider,
             commands::create_ai_provider,

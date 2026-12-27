@@ -5,8 +5,9 @@
 #![allow(dead_code)]
 
 use crate::application::ai_gateway::{
-    AiGateway, AiGatewayOptions, GatewayNotificationSink,
+    AiGateway, AiGatewayOptions, GatewayNotificationSink, GatewaySettings,
 };
+use crate::application::capabilities::{CapabilitiesService, GatewayTaskAuthorizer};
 use crate::application::notification_router::{NotificationRouter, NotificationRouterOptions};
 use crate::application::registration_service::RegistrationService;
 use crate::application::request_repository::insert_activity_tx;
@@ -17,6 +18,7 @@ use crate::application::task_service::{
 };
 use crate::infrastructure::channels::{HttpTransport, WinHttpTransport};
 use crate::infrastructure::db::{Database, DbError};
+use crate::interfaces::http::GatewayHttpServer;
 use crate::platform::windows::credentials::{
     DpapiProtector, DpapiSecretProtector, RequestKeyStore, SecretProtector,
 };
@@ -853,6 +855,8 @@ struct LifecycleInner {
     notifications: NotificationRuntime,
     notification_router: NotificationRouter,
     ai_gateway: AiGateway,
+    capabilities: CapabilitiesService,
+    gateway_http: GatewayHttpServer,
     single_instance: Arc<dyn SingleInstance>,
     clock: Arc<dyn crate::application::task_service::Clock>,
     data_dir: PathBuf,
@@ -939,13 +943,18 @@ impl Lifecycle {
         let key_store = components.key_store.unwrap_or_else(|| {
             Arc::new(RequestKeyStore::dpapi(data_dir.join("request_dedup.key")))
         });
+        let task_authorizer: Arc<dyn crate::application::task_service::TaskAuthorizer> =
+            Arc::new(GatewayTaskAuthorizer::new(
+                db.clone(),
+                components.task_authorizer,
+            ));
         let tasks = TaskService::with_components(
             db.clone(),
             &data_dir,
             key_store,
             TaskComponents::new()
                 .with_clock(components.clock.clone())
-                .with_authorizer(components.task_authorizer)
+                .with_authorizer(task_authorizer)
                 .with_executor(components.task_executor)
                 .with_ai_gateway(ai_gateway.clone()),
         );
@@ -956,6 +965,18 @@ impl Lifecycle {
                 .with_clock(Arc::new(TaskClockServiceAdapter(components.clock.clone())))
                 .with_factory(components.service_factory)
                 .with_ai_gateway(ai_gateway.clone()),
+        );
+        let capabilities = CapabilitiesService::new(
+            db.clone(),
+            components.clock.clone(),
+            tasks.clone(),
+            services.clone(),
+            ai_gateway.clone(),
+        );
+        let gateway_http = GatewayHttpServer::new(
+            capabilities.clone(),
+            ai_gateway.clone(),
+            components.clock.clone(),
         );
 
         // 5. Scheduler computes only future occurrences.
@@ -1031,6 +1052,25 @@ impl Lifecycle {
         // 7. Auto-start trusted services only, each with a fresh chain.
         let (auto_started_services, auto_start_failures) = auto_start_services(&db, &services)?;
 
+        // 7b. Optional loopback gateway listener. Default settings keep it
+        //     closed; explicit enabled/autoStart starts 127.0.0.1:<port> only.
+        let gateway_settings = ai_gateway.get_gateway_settings().unwrap_or_default();
+        if gateway_settings.enabled || gateway_settings.auto_start {
+            if !gateway_settings.enabled {
+                let _ = ai_gateway.update_gateway_settings(GatewaySettings {
+                    enabled: true,
+                    ..gateway_settings.clone()
+                });
+            }
+            if let Err(error) = gateway_http.start(gateway_settings.port) {
+                tracing::warn!(
+                    %error,
+                    port = gateway_settings.port,
+                    "gateway loopback listener failed to start"
+                );
+            }
+        }
+
         let startup_report = StartupReport {
             repaired_executions: counts.repaired_executions,
             repaired_attempts: counts.repaired_attempts,
@@ -1053,6 +1093,8 @@ impl Lifecycle {
                 notifications,
                 notification_router,
                 ai_gateway,
+                capabilities,
+                gateway_http,
                 single_instance: components.single_instance,
                 clock: components.clock,
                 data_dir,
@@ -1147,6 +1189,14 @@ impl Lifecycle {
 
     pub fn ai_gateway(&self) -> AiGateway {
         self.inner.ai_gateway.clone()
+    }
+
+    pub fn capabilities(&self) -> CapabilitiesService {
+        self.inner.capabilities.clone()
+    }
+
+    pub fn gateway_http(&self) -> GatewayHttpServer {
+        self.inner.gateway_http.clone()
     }
 
     pub fn startup_report(&self) -> StartupReport {
@@ -1302,6 +1352,10 @@ impl Lifecycle {
 
         // 1. Refuse new tasks/services (gates set above for services; task gate
         //    is set immediately below before stopping anything).
+        // 1. Refuse new tasks/services (gates set above for services; task gate
+        //    is set immediately below before stopping anything) and close the
+        //    optional loopback gateway listener + bound subscriptions first.
+        self.inner.gateway_http.shutdown();
         self.inner.tasks.begin_shutdown();
         self.inner.services.begin_shutdown();
 

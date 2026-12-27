@@ -1,4 +1,5 @@
 pub mod ai_gateway;
+pub mod capabilities;
 pub mod config_service;
 pub mod history_service;
 pub mod inputs;
