@@ -2,6 +2,7 @@ pub mod config_service;
 pub mod history_service;
 pub mod inputs;
 pub mod management_service;
+pub mod notification_router;
 pub mod read_models;
 pub mod registration_service;
 pub mod request_repository;

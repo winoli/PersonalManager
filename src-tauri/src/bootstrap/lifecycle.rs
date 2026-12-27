@@ -4,6 +4,7 @@
 //! [`LifecycleComponents`] so tests use temporary databases and fixtures.
 #![allow(dead_code)]
 
+use crate::application::notification_router::{NotificationRouter, NotificationRouterOptions};
 use crate::application::registration_service::RegistrationService;
 use crate::application::request_repository::insert_activity_tx;
 use crate::application::service_service::{ServiceComponents, ServiceError, ServiceService};
@@ -11,8 +12,9 @@ use crate::application::task_service::{
     AllowAllAuthorizer, ProcessExecutor, ScriptExecutor, SubmitRequest, TaskAuthorizer,
     TaskComponents, TaskError, TaskService,
 };
+use crate::infrastructure::channels::{HttpTransport, WinHttpTransport};
 use crate::infrastructure::db::{Database, DbError};
-use crate::platform::windows::credentials::RequestKeyStore;
+use crate::platform::windows::credentials::{DpapiProtector, RequestKeyStore, SecretProtector};
 use crate::platform::windows::notifications::{
     DesktopNotification, DesktopNotificationSink, NavigationTarget, NotificationActivation,
     NotificationEvent, NotificationLevel, NotificationSource, WindowsNotificationAdapter,
@@ -22,10 +24,9 @@ use crate::runtime::scheduler::{Scheduler, TickReport};
 use crate::runtime::service_supervisor::{
     RecoveryNotificationKind, ServiceClock, ServiceProcessFactory, ServiceSnapshot, ServiceTrigger,
 };
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::params;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -119,6 +120,8 @@ pub struct LifecycleComponents {
     pub notification_sink: Arc<dyn DesktopNotificationSink>,
     pub single_instance: Arc<dyn SingleInstance>,
     pub key_store: Option<Arc<RequestKeyStore>>,
+    pub notification_transport: Option<Arc<dyn HttpTransport>>,
+    pub notification_protector: Option<Arc<dyn SecretProtector>>,
 }
 
 impl LifecycleComponents {
@@ -131,6 +134,8 @@ impl LifecycleComponents {
             notification_sink: Arc::new(WindowsNotificationAdapter::system()),
             single_instance: Arc::new(WindowsSingleInstance::new(data_dir)),
             key_store: None,
+            notification_transport: None,
+            notification_protector: None,
         }
     }
 
@@ -166,6 +171,16 @@ impl LifecycleComponents {
 
     pub fn with_key_store(mut self, key_store: Arc<RequestKeyStore>) -> Self {
         self.key_store = Some(key_store);
+        self
+    }
+
+    pub fn with_http_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.notification_transport = Some(transport);
+        self
+    }
+
+    pub fn with_secret_protector(mut self, protector: Arc<dyn SecretProtector>) -> Self {
+        self.notification_protector = Some(protector);
         self
     }
 }
@@ -279,9 +294,7 @@ pub enum NotificationDisposition {
 struct NotificationRuntimeInner {
     db: Arc<Database>,
     clock: Arc<dyn crate::application::task_service::Clock>,
-    rate_limit: usize,
-    rate_window: chrono::Duration,
-    buckets: Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>,
+    router: NotificationRouter,
     sender: Mutex<Option<SyncSender<DesktopNotification>>>,
     stop: Arc<AtomicBool>,
     done: Mutex<Option<mpsc::Receiver<()>>>,
@@ -298,8 +311,7 @@ impl NotificationRuntime {
         db: Arc<Database>,
         clock: Arc<dyn crate::application::task_service::Clock>,
         sink: Arc<dyn DesktopNotificationSink>,
-        rate_limit: usize,
-        rate_window: StdDuration,
+        router: NotificationRouter,
         queue_capacity: usize,
     ) -> Self {
         let adapter = WindowsNotificationAdapter::new(sink);
@@ -334,10 +346,7 @@ impl NotificationRuntime {
             inner: Arc::new(NotificationRuntimeInner {
                 db,
                 clock,
-                rate_limit: rate_limit.max(1),
-                rate_window: chrono::Duration::from_std(rate_window)
-                    .unwrap_or_else(|_| Duration::seconds(60)),
-                buckets: Mutex::new(HashMap::new()),
+                router,
                 sender: Mutex::new(Some(sender)),
                 stop,
                 done: Mutex::new(Some(done_rx)),
@@ -385,28 +394,19 @@ impl NotificationRuntime {
                 Ok(())
             })?;
         }
-        let allowed = {
-            let mut buckets = self
-                .inner
-                .buckets
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let queue = buckets.entry(source_key).or_default();
-            while queue
-                .front()
-                .is_some_and(|stamp| now.signed_duration_since(*stamp) >= self.inner.rate_window)
-            {
-                queue.pop_front();
-            }
-            if queue.len() >= self.inner.rate_limit {
-                false
-            } else {
-                queue.push_back(now);
-                true
-            }
-        };
-        if !allowed {
+        // Dual-layer rate limiting, route matching, quiet hours and external
+        // channel enqueueing live in NotificationRouter; source-level
+        // suppression keeps the existing disposition contract.
+        let outcome = self
+            .inner
+            .router
+            .dispatch(&event, now)
+            .map_err(|error| LifecycleError::new(error.to_string()))?;
+        if outcome.source_suppressed {
             return Ok(NotificationDisposition::SuppressedRateLimit);
+        }
+        if !outcome.desktop {
+            return Ok(NotificationDisposition::Delivered);
         }
         let sender = self
             .inner
@@ -463,7 +463,8 @@ impl NotificationRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
         }
-        completed
+        let router_stopped = self.inner.router.shutdown(timeout);
+        completed && router_stopped
     }
 }
 
@@ -831,6 +832,7 @@ struct LifecycleInner {
     services: ServiceService,
     scheduler: Scheduler,
     notifications: NotificationRuntime,
+    notification_router: NotificationRouter,
     single_instance: Arc<dyn SingleInstance>,
     clock: Arc<dyn crate::application::task_service::Clock>,
     data_dir: PathBuf,
@@ -919,13 +921,34 @@ impl Lifecycle {
             .start()
             .map_err(|error| LifecycleError::new(format!("scheduler start failed: {error}")))?;
 
-        // 6. Notifications runtime (Activity persistence + non-blocking queue).
+        // 6. Notifications runtime (Activity persistence + non-blocking queue)
+        //    and multi-channel router (dual-layer limits, quiet hours, async
+        //    external delivery records).
+        let channel_protector = components
+            .notification_protector
+            .clone()
+            .unwrap_or_else(|| Arc::new(DpapiProtector));
+        let channel_transport = components
+            .notification_transport
+            .clone()
+            .unwrap_or_else(|| Arc::new(WinHttpTransport::new()));
+        let notification_router = NotificationRouter::with_options(
+            db.clone(),
+            components.clock.clone(),
+            channel_transport,
+            channel_protector,
+            NotificationRouterOptions {
+                source_rate_limit: config.notification_rate_limit,
+                source_rate_window: config.notification_rate_window,
+                target_rate_window: StdDuration::from_secs(60),
+                queue_capacity: config.notification_queue_capacity,
+            },
+        );
         let notifications = NotificationRuntime::new(
             db.clone(),
             components.clock.clone(),
             components.notification_sink,
-            config.notification_rate_limit,
-            config.notification_rate_window,
+            notification_router.clone(),
             config.notification_queue_capacity,
         );
         {
@@ -976,6 +999,7 @@ impl Lifecycle {
                 services,
                 scheduler,
                 notifications,
+                notification_router,
                 single_instance: components.single_instance,
                 clock: components.clock,
                 data_dir,
@@ -1062,6 +1086,10 @@ impl Lifecycle {
 
     pub fn scheduler(&self) -> Scheduler {
         self.inner.scheduler.clone()
+    }
+
+    pub fn notification_router(&self) -> NotificationRouter {
+        self.inner.notification_router.clone()
     }
 
     pub fn startup_report(&self) -> StartupReport {

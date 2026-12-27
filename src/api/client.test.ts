@@ -6,6 +6,10 @@ import {
   IpcErrorException,
   applyConfigImport,
   cancelQueuedRequest,
+  createNotificationChannel,
+  createNotificationRoute,
+  deleteNotificationChannel,
+  deleteNotificationRoute,
   deleteTaskSchedule,
   exportConfig,
   getActivityPage,
@@ -13,7 +17,9 @@ import {
   getDashboard,
   getExecutionDetail,
   getExecutionHistory,
+  getNotificationDeliveries,
   getNotificationPage,
+  getQuietHours,
   getRequestDetail,
   getRunLogPage,
   getServiceDetail,
@@ -24,6 +30,8 @@ import {
   getTaskDetail,
   getTaskRequestHistory,
   getTaskSchedule,
+  listNotificationChannels,
+  listNotificationRoutes,
   markNotificationIdsRead,
   markNotificationsRead,
   parseIpcError,
@@ -42,7 +50,11 @@ import {
   stopTaskExecutions,
   tailRunLog,
   tailServiceLog,
+  testNotificationChannel,
   updateAppearanceSettings,
+  updateNotificationChannel,
+  updateNotificationRoute,
+  updateQuietHours,
   updateServicePolicy,
   updateTaskPolicy,
 } from './client'
@@ -196,6 +208,79 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('apply_config_import', { request })
 
     expect(invokeMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('binds notification channel, route, delivery and quiet-hours commands', async () => {
+    invokeMock.mockResolvedValue(undefined)
+
+    await listNotificationChannels()
+    expect(invokeMock).toHaveBeenLastCalledWith('list_notification_channels', undefined)
+
+    const channelInput = {
+      name: 'Ops webhook',
+      type: 'webhook' as const,
+      params: { url: 'https://hooks.example.test/ops' },
+      credentials: { token: 'secret-token' },
+      timeoutSeconds: 10,
+      rateLimitPerMinute: 20,
+      followQuietHours: true,
+    }
+    await createNotificationChannel(channelInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('create_notification_channel', {
+      input: channelInput,
+    })
+    await updateNotificationChannel('ch-1', channelInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_notification_channel', {
+      channelId: 'ch-1',
+      input: channelInput,
+    })
+    await deleteNotificationChannel('ch-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_notification_channel', {
+      channelId: 'ch-1',
+    })
+    await testNotificationChannel('ch-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('test_notification_channel', {
+      channelId: 'ch-1',
+    })
+
+    await listNotificationRoutes()
+    expect(invokeMock).toHaveBeenLastCalledWith('list_notification_routes', undefined)
+    const routeInput = {
+      name: 'Warnings to Ops',
+      enabled: true,
+      sortOrder: 10,
+      sourceScope: 'tasks' as const,
+      sourceRegistrationIds: [],
+      minLevel: 'warning' as const,
+      targetChannelIds: ['ch-1'],
+    }
+    await createNotificationRoute(routeInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('create_notification_route', {
+      input: routeInput,
+    })
+    await updateNotificationRoute('route-1', routeInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_notification_route', {
+      routeId: 'route-1',
+      input: routeInput,
+    })
+    await deleteNotificationRoute('route-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_notification_route', {
+      routeId: 'route-1',
+    })
+
+    await getNotificationDeliveries()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_notification_deliveries', { query: {} })
+    await getNotificationDeliveries({ channelId: 'ch-1', status: 'failed', limit: 20 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_notification_deliveries', {
+      query: { channelId: 'ch-1', status: 'failed', limit: 20 },
+    })
+
+    await getQuietHours()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_quiet_hours', undefined)
+    await updateQuietHours({ enabled: true, start: '22:00', end: '07:00', allowError: true })
+    expect(invokeMock).toHaveBeenLastCalledWith('update_quiet_hours', {
+      quietHours: { enabled: true, start: '22:00', end: '07:00', allowError: true },
+    })
   })
 
   it('binds task schedule and task/service policy commands', async () => {

@@ -440,6 +440,130 @@ export interface NotificationPage {
   latestNotificationId: number | null
 }
 
+// -- Multi-channel notification routing (doc/01 §6.6.1) -------------------
+
+export type NotificationChannelType =
+  | 'windows_native'
+  | 'webhook'
+  | 'onebot_v11'
+  | 'bark'
+  | 'feishu_bot'
+  | 'dingtalk_bot'
+
+export type NotificationLevel = 'info' | 'warning' | 'error'
+
+/** Write-only credential payload; never returned by the backend. */
+export interface NotificationChannelCredentials {
+  token?: string
+  secret?: string
+  deviceKey?: string
+}
+
+export interface NotificationChannelInput {
+  name: string
+  type: NotificationChannelType
+  enabled?: boolean
+  params?: Record<string, unknown>
+  credentials?: NotificationChannelCredentials
+  clearCredentials?: boolean
+  timeoutSeconds?: number
+  rateLimitPerMinute?: number
+  followQuietHours?: boolean
+}
+
+export interface NotificationChannelView {
+  id: string
+  name: string
+  type: NotificationChannelType
+  enabled: boolean
+  params: Record<string, unknown>
+  timeoutSeconds: number
+  rateLimitPerMinute: number
+  followQuietHours: boolean
+  builtIn: boolean
+  hasCredentials: boolean
+  credentialsRedacted: true
+  createdAt: string
+  updatedAt: string
+}
+
+export type NotificationRouteSourceScope =
+  | 'all'
+  | 'tasks'
+  | 'services'
+  | 'gateway_system'
+  | 'registrations'
+
+export interface NotificationRouteInput {
+  name: string
+  enabled?: boolean
+  sortOrder?: number
+  sourceScope?: NotificationRouteSourceScope
+  sourceRegistrationIds?: string[]
+  minLevel?: NotificationLevel
+  targetChannelIds: string[]
+}
+
+export interface NotificationRoute {
+  id: string
+  name: string
+  enabled: boolean
+  sortOrder: number
+  sourceScope: NotificationRouteSourceScope
+  sourceRegistrationIds: string[]
+  minLevel: NotificationLevel
+  targetChannelIds: string[]
+  builtIn: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export type NotificationDeliveryStatus =
+  | 'delivered'
+  | 'failed'
+  | 'rate_limited'
+  | 'suppressed_quiet_hours'
+  | 'skipped'
+
+export interface NotificationDeliveryQuery {
+  channelId?: string | null
+  status?: NotificationDeliveryStatus | null
+  limit?: number | null
+}
+
+export interface NotificationDeliveryRecord {
+  id: number
+  channelId: string
+  channelType: NotificationChannelType
+  sourceKey: string
+  level: NotificationLevel
+  title: string
+  status: NotificationDeliveryStatus
+  attempts: number
+  httpStatus: number | null
+  errorSummary: string | null
+  startedAt: string
+  finishedAt: string | null
+  durationMs: number | null
+}
+
+export interface NotificationTestResult {
+  ok: boolean
+  status: NotificationDeliveryStatus
+  attempts: number
+  httpStatus: number | null
+  errorSummary: string | null
+  deliveryId: number | null
+  channelId: string
+}
+
+export interface QuietHours {
+  enabled?: boolean
+  start?: string
+  end?: string
+  allowError?: boolean
+}
+
 export type ShellSearchCategory =
   | 'registration'
   | 'pluginPage'
@@ -1148,6 +1272,18 @@ export const IPC_COMMANDS = {
   getAppearanceSettings: 'get_appearance_settings',
   searchShell: 'search_shell',
   getNotificationPage: 'get_notifications',
+  listNotificationChannels: 'list_notification_channels',
+  createNotificationChannel: 'create_notification_channel',
+  updateNotificationChannel: 'update_notification_channel',
+  deleteNotificationChannel: 'delete_notification_channel',
+  testNotificationChannel: 'test_notification_channel',
+  listNotificationRoutes: 'list_notification_routes',
+  createNotificationRoute: 'create_notification_route',
+  updateNotificationRoute: 'update_notification_route',
+  deleteNotificationRoute: 'delete_notification_route',
+  getNotificationDeliveries: 'get_notification_deliveries',
+  getQuietHours: 'get_quiet_hours',
+  updateQuietHours: 'update_quiet_hours',
   exportConfig: 'export_config',
   previewConfigImport: 'preview_config_import',
   applyConfigImport: 'apply_config_import',
@@ -1225,6 +1361,71 @@ export function searchShell(
 
 export function getNotificationPage(query: NotificationQuery = {}): Promise<NotificationPage> {
   return call<NotificationPage>(IPC_COMMANDS.getNotificationPage, { query })
+}
+
+// -- Multi-channel notification routing ------------------------------------
+
+export function listNotificationChannels(): Promise<NotificationChannelView[]> {
+  return call<NotificationChannelView[]>(IPC_COMMANDS.listNotificationChannels)
+}
+
+export function createNotificationChannel(
+  input: NotificationChannelInput,
+): Promise<NotificationChannelView> {
+  return call<NotificationChannelView>(IPC_COMMANDS.createNotificationChannel, { input })
+}
+
+export function updateNotificationChannel(
+  channelId: string,
+  input: NotificationChannelInput,
+): Promise<NotificationChannelView> {
+  return call<NotificationChannelView>(IPC_COMMANDS.updateNotificationChannel, {
+    channelId,
+    input,
+  })
+}
+
+export function deleteNotificationChannel(channelId: string): Promise<void> {
+  return call<void>(IPC_COMMANDS.deleteNotificationChannel, { channelId })
+}
+
+export function testNotificationChannel(channelId: string): Promise<NotificationTestResult> {
+  return call<NotificationTestResult>(IPC_COMMANDS.testNotificationChannel, { channelId })
+}
+
+export function listNotificationRoutes(): Promise<NotificationRoute[]> {
+  return call<NotificationRoute[]>(IPC_COMMANDS.listNotificationRoutes)
+}
+
+export function createNotificationRoute(
+  input: NotificationRouteInput,
+): Promise<NotificationRoute> {
+  return call<NotificationRoute>(IPC_COMMANDS.createNotificationRoute, { input })
+}
+
+export function updateNotificationRoute(
+  routeId: string,
+  input: NotificationRouteInput,
+): Promise<NotificationRoute> {
+  return call<NotificationRoute>(IPC_COMMANDS.updateNotificationRoute, { routeId, input })
+}
+
+export function deleteNotificationRoute(routeId: string): Promise<void> {
+  return call<void>(IPC_COMMANDS.deleteNotificationRoute, { routeId })
+}
+
+export function getNotificationDeliveries(
+  query: NotificationDeliveryQuery = {},
+): Promise<NotificationDeliveryRecord[]> {
+  return call<NotificationDeliveryRecord[]>(IPC_COMMANDS.getNotificationDeliveries, { query })
+}
+
+export function getQuietHours(): Promise<QuietHours> {
+  return call<QuietHours>(IPC_COMMANDS.getQuietHours)
+}
+
+export function updateQuietHours(quietHours: QuietHours): Promise<QuietHours> {
+  return call<QuietHours>(IPC_COMMANDS.updateQuietHours, { quietHours })
 }
 
 // -- Config export / import -----------------------------------------------

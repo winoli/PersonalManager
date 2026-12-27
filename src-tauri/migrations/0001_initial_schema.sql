@@ -565,6 +565,136 @@ CREATE TABLE IF NOT EXISTS notification_reads (
 );
 
 -- ---------------------------------------------------------------------------
+-- Notification channels (doc/01 §6.6.1, doc/02 §6.7, §13.1 v1.1, §15):
+-- one row per delivery outlet. Built-in `windows_native` is a singleton
+-- (partial unique index below) seeded enabled so the default fallback route
+-- works out of the box. Non-sensitive parameters live in params_json;
+-- credentials (Token / Secret / device key) are NEVER stored in plaintext —
+-- only the DPAPI-protected ciphertext BLOB is persisted. Per-channel timeout
+-- (1..=300s, default 10), minute rate limit (default 20) and quiet-hours
+-- opt-in are stored with the channel.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS notification_channels (
+    id                    TEXT PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    channel_type          TEXT NOT NULL
+        CHECK (channel_type IN ('windows_native', 'webhook', 'onebot_v11',
+                                'bark', 'feishu_bot', 'dingtalk_bot')),
+    enabled               INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    params_json           TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(params_json)),
+    credential_ciphertext BLOB
+        CHECK (credential_ciphertext IS NULL OR length(credential_ciphertext) > 0),
+    timeout_seconds       INTEGER NOT NULL DEFAULT 10
+        CHECK (typeof(timeout_seconds) = 'integer'
+               AND timeout_seconds BETWEEN 1 AND 300),
+    rate_limit_per_minute INTEGER NOT NULL DEFAULT 20
+        CHECK (typeof(rate_limit_per_minute) = 'integer'
+               AND rate_limit_per_minute BETWEEN 1 AND 1000),
+    follow_quiet_hours    INTEGER NOT NULL DEFAULT 1
+        CHECK (follow_quiet_hours IN (0, 1)),
+    built_in              INTEGER NOT NULL DEFAULT 0
+        CHECK (built_in IN (0, 1)),
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_notification_channels_windows_native
+    ON notification_channels (channel_type) WHERE channel_type = 'windows_native';
+CREATE INDEX IF NOT EXISTS ix_notification_channels_type
+    ON notification_channels (channel_type);
+
+-- ---------------------------------------------------------------------------
+-- Notification routes (doc/01 §6.6.1, doc/02 §6.7): ordered matching rules
+-- (sort_order ascending) combining a source scope filter (all / tasks /
+-- services / gateway_system / an explicit registration id list), a minimum
+-- level (info | warning | error) and an ordered set of target channel ids.
+-- The seeded fallback route routes every source at info+ to windows_native.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS notification_routes (
+    id                              TEXT PRIMARY KEY,
+    name                            TEXT NOT NULL,
+    enabled                         INTEGER NOT NULL DEFAULT 1
+        CHECK (enabled IN (0, 1)),
+    sort_order                      INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(sort_order) = 'integer'),
+    source_scope                    TEXT NOT NULL DEFAULT 'all'
+        CHECK (source_scope IN ('all', 'tasks', 'services',
+                                'gateway_system', 'registrations')),
+    source_registration_ids_json    TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(source_registration_ids_json)
+               AND json_type(source_registration_ids_json) = 'array'),
+    min_level                       TEXT NOT NULL DEFAULT 'info'
+        CHECK (min_level IN ('info', 'warning', 'error')),
+    target_channel_ids_json         TEXT NOT NULL
+        CHECK (json_valid(target_channel_ids_json)
+               AND json_type(target_channel_ids_json) = 'array'),
+    built_in                        INTEGER NOT NULL DEFAULT 0
+        CHECK (built_in IN (0, 1)),
+    created_at                      TEXT NOT NULL,
+    updated_at                      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_notification_routes_order
+    ON notification_routes (sort_order, created_at, id);
+
+-- ---------------------------------------------------------------------------
+-- Notification deliveries (doc/01 §6.6.1, doc/02 §13.1 v1.1, §15): recent
+-- external-channel delivery outcomes with diagnostic error summaries
+-- (401..599 / transport failures / rate-limited / quiet-hours suppressed).
+-- Delivery history is intentionally decoupled from channel deletion (no FK)
+-- so recent diagnostics survive channel removal. Only summaries are stored:
+-- never credentials or request URLs carrying tokens.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id    TEXT NOT NULL,
+    channel_type  TEXT NOT NULL
+        CHECK (channel_type IN ('windows_native', 'webhook', 'onebot_v11',
+                                'bark', 'feishu_bot', 'dingtalk_bot')),
+    source_key    TEXT NOT NULL,
+    level         TEXT NOT NULL CHECK (level IN ('info', 'warning', 'error')),
+    title         TEXT NOT NULL,
+    status        TEXT NOT NULL
+        CHECK (status IN ('delivered', 'failed', 'rate_limited',
+                          'suppressed_quiet_hours', 'skipped')),
+    attempts      INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(attempts) = 'integer' AND attempts BETWEEN 0 AND 10),
+    http_status   INTEGER
+        CHECK (http_status IS NULL
+               OR (typeof(http_status) = 'integer' AND http_status BETWEEN 100 AND 599)),
+    error_summary TEXT
+        CHECK (error_summary IS NULL OR length(error_summary) <= 2000),
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    duration_ms   INTEGER
+        CHECK (duration_ms IS NULL
+               OR (typeof(duration_ms) = 'integer' AND duration_ms >= 0))
+);
+CREATE INDEX IF NOT EXISTS ix_notification_deliveries_channel
+    ON notification_deliveries (channel_id, id DESC);
+CREATE INDEX IF NOT EXISTS ix_notification_deliveries_started
+    ON notification_deliveries (started_at);
+
+-- Built-in Windows desktop channel (singleton) and fallback route. Seeded
+-- with OR IGNORE so a fresh database is usable immediately and a re-run
+-- never overwrites user configuration.
+INSERT OR IGNORE INTO notification_channels
+    (id, name, channel_type, enabled, params_json, credential_ciphertext,
+     timeout_seconds, rate_limit_per_minute, follow_quiet_hours, built_in,
+     created_at, updated_at)
+VALUES
+    ('windows_native', 'Windows desktop notifications', 'windows_native', 1,
+     '{}', NULL, 10, 20, 1, 1,
+     '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z');
+INSERT OR IGNORE INTO notification_routes
+    (id, name, enabled, sort_order, source_scope,
+     source_registration_ids_json, min_level, target_channel_ids_json,
+     built_in, created_at, updated_at)
+VALUES
+    ('default_desktop_route', 'Default desktop notifications', 1, 0, 'all',
+     '[]', 'info', '["windows_native"]', 1,
+     '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z');
+
+-- ---------------------------------------------------------------------------
 -- Application settings (doc/01 §6.10, doc/02 §13.1): key → JSON value;
 -- export treats this table separately from registrations (doc/01 §6.9).
 --
