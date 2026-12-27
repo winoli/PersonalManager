@@ -6,22 +6,37 @@ import {
   IpcErrorException,
   applyConfigImport,
   cancelQueuedRequest,
+  createAiModelRoute,
+  createAiProvider,
+  createExternalCaller,
   createNotificationChannel,
   createNotificationRoute,
+  deleteAiModelRoute,
+  deleteAiProvider,
+  deleteCallerScriptPermission,
+  deleteExternalCaller,
   deleteNotificationChannel,
   deleteNotificationRoute,
+  deleteScriptAiPolicy,
   deleteTaskSchedule,
   exportConfig,
   getActivityPage,
+  getAiModelRoute,
+  getAiProvider,
   getAppearanceSettings,
   getDashboard,
   getExecutionDetail,
   getExecutionHistory,
+  getExternalCaller,
+  getGatewayAudit,
+  getGatewaySettings,
+  getGatewayStatus,
   getNotificationDeliveries,
   getNotificationPage,
   getQuietHours,
   getRequestDetail,
   getRunLogPage,
+  getScriptAiPolicy,
   getServiceDetail,
   getServiceLogPage,
   getServiceSessionDetail,
@@ -30,6 +45,10 @@ import {
   getTaskDetail,
   getTaskRequestHistory,
   getTaskSchedule,
+  listAiModelRoutes,
+  listAiProviders,
+  listCallerScriptPermissions,
+  listExternalCallers,
   listNotificationChannels,
   listNotificationRoutes,
   markNotificationIdsRead,
@@ -40,9 +59,14 @@ import {
   previewTaskSchedule,
   registerPackage,
   restartService,
+  revokeExternalCallerToken,
+  rotateExternalCallerToken,
   runTask,
+  saveScriptAiPolicy,
   saveTaskSchedule,
   searchShell,
+  setCallerScriptPermission,
+  setExternalCallerEnabled,
   setTaskScheduleEnabled,
   startService,
   stopExecution,
@@ -50,8 +74,13 @@ import {
   stopTaskExecutions,
   tailRunLog,
   tailServiceLog,
+  testAiProvider,
   testNotificationChannel,
+  updateAiModelRoute,
+  updateAiProvider,
   updateAppearanceSettings,
+  updateExternalCaller,
+  updateGatewaySettings,
   updateNotificationChannel,
   updateNotificationRoute,
   updateQuietHours,
@@ -280,6 +309,153 @@ describe('typed Tauri client', () => {
     await updateQuietHours({ enabled: true, start: '22:00', end: '07:00', allowError: true })
     expect(invokeMock).toHaveBeenLastCalledWith('update_quiet_hours', {
       quietHours: { enabled: true, start: '22:00', end: '07:00', allowError: true },
+    })
+  })
+
+  it('binds AI gateway provider, route, policy, caller, permission and audit commands', async () => {
+    invokeMock.mockResolvedValue(undefined)
+
+    await getGatewaySettings()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_gateway_settings', undefined)
+    const settings = { enabled: true, autoStart: true, port: 18080, listenHost: '127.0.0.1' }
+    await updateGatewaySettings(settings)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_gateway_settings', { settings })
+    await getGatewayStatus()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_gateway_status', undefined)
+
+    await listAiProviders()
+    expect(invokeMock).toHaveBeenLastCalledWith('list_ai_providers', undefined)
+    await getAiProvider('prov-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_ai_provider', { providerId: 'prov-1' })
+    const providerInput = {
+      name: 'Primary',
+      baseUrl: 'https://api.example.test/v1',
+      apiKey: 'sk-secret',
+      timeoutSeconds: 60,
+      enabled: true,
+      models: ['gpt-4o-mini'],
+    }
+    await createAiProvider(providerInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('create_ai_provider', { input: providerInput })
+    await updateAiProvider('prov-1', providerInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_ai_provider', {
+      providerId: 'prov-1',
+      input: providerInput,
+    })
+    await deleteAiProvider('prov-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_ai_provider', { providerId: 'prov-1' })
+    await testAiProvider('prov-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('test_ai_provider', { providerId: 'prov-1' })
+
+    await listAiModelRoutes()
+    expect(invokeMock).toHaveBeenLastCalledWith('list_ai_model_routes', undefined)
+    await getAiModelRoute('route-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_ai_model_route', { routeId: 'route-1' })
+    const routeInput = {
+      alias: 'fast',
+      enabled: true,
+      targets: [{ providerId: 'prov-1', model: 'gpt-4o-mini' }],
+    }
+    await createAiModelRoute(routeInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('create_ai_model_route', { input: routeInput })
+    await updateAiModelRoute('route-1', routeInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_ai_model_route', {
+      routeId: 'route-1',
+      input: routeInput,
+    })
+    await deleteAiModelRoute('route-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_ai_model_route', { routeId: 'route-1' })
+
+    await getScriptAiPolicy('reg-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_script_ai_policy', {
+      registrationId: 'reg-1',
+    })
+    const policy = {
+      registrationId: 'reg-1',
+      enabled: true,
+      defaultModel: 'fast',
+      allowedModels: ['fast'],
+      maxConcurrentStreams: 4,
+      rpmLimit: 60,
+      dailyRequestLimit: 100,
+      dailyTokenLimit: 50000,
+      maxTokensPerRequest: 2048,
+    }
+    await saveScriptAiPolicy(policy)
+    expect(invokeMock).toHaveBeenLastCalledWith('save_script_ai_policy', { policy })
+    await deleteScriptAiPolicy('reg-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_script_ai_policy', {
+      registrationId: 'reg-1',
+    })
+
+    await listExternalCallers()
+    expect(invokeMock).toHaveBeenLastCalledWith('list_external_callers', undefined)
+    await getExternalCaller('caller-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_external_caller', { callerId: 'caller-1' })
+    const callerInput = {
+      name: 'QQ Bot',
+      enabled: true,
+      controlRpmLimit: 60,
+      allowedModels: ['fast'],
+      defaultModel: 'fast',
+      maxConcurrentStreams: 4,
+      rpmLimit: 60,
+      dailyRequestLimit: 100,
+      dailyTokenLimit: 50000,
+      maxTokensPerRequest: 2048,
+    }
+    await createExternalCaller(callerInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('create_external_caller', { input: callerInput })
+    await updateExternalCaller('caller-1', callerInput)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_external_caller', {
+      callerId: 'caller-1',
+      input: callerInput,
+    })
+    await deleteExternalCaller('caller-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_external_caller', { callerId: 'caller-1' })
+    await setExternalCallerEnabled('caller-1', false)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_external_caller_enabled', {
+      callerId: 'caller-1',
+      enabled: false,
+    })
+    await rotateExternalCallerToken('caller-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('rotate_external_caller_token', {
+      callerId: 'caller-1',
+    })
+    await revokeExternalCallerToken('caller-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('revoke_external_caller_token', {
+      callerId: 'caller-1',
+    })
+
+    await listCallerScriptPermissions('external_caller', 'caller-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('list_caller_script_permissions', {
+      principalType: 'external_caller',
+      principalId: 'caller-1',
+    })
+    const permission = {
+      principalType: 'external_caller' as const,
+      principalId: 'caller-1',
+      registrationId: 'reg-1',
+      read: true,
+      trigger: true,
+      stop: false,
+    }
+    await setCallerScriptPermission(permission)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_caller_script_permission', {
+      input: permission,
+    })
+    await deleteCallerScriptPermission('external_caller', 'caller-1', 'reg-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_caller_script_permission', {
+      principalType: 'external_caller',
+      principalId: 'caller-1',
+      registrationId: 'reg-1',
+    })
+
+    await getGatewayAudit()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_gateway_audit', { query: {} })
+    await getGatewayAudit({ entryType: 'ai_proxy', onlyErrors: true, limit: 20 })
+    expect(invokeMock).toHaveBeenLastCalledWith('get_gateway_audit', {
+      query: { entryType: 'ai_proxy', onlyErrors: true, limit: 20 },
     })
   })
 

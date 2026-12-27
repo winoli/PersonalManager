@@ -8,6 +8,7 @@
 //! a transaction or under a target lock.
 #![allow(dead_code)]
 
+use crate::application::ai_gateway::AiGateway;
 use crate::application::request_repository::{
     self as repo, Principal, RequestReason, RequestReceipt, RequestView, TaskRequestRecord,
     TriggerType,
@@ -28,6 +29,7 @@ use crate::protocol::context_builder::{
     build_environment, build_task_context, resolve_task_inputs, ContextBase, ContextPaths,
     ExecutionInput, ExternalCaller, TriggerInput,
 };
+use crate::protocol::event_parser::ProtocolVersion;
 use crate::protocol::manifest_loader::{
     parse_manifest_bytes, HostSupport, Manifest, Negotiated,
 };
@@ -663,6 +665,9 @@ pub struct TaskComponents {
     pub authorizer: Arc<dyn TaskAuthorizer>,
     pub executor: Arc<dyn ScriptExecutor>,
     pub host: HostSupport,
+    /// Optional local AI gateway used to inject run-scoped `PM_AI_TOKEN`
+    /// environment variables and revoke them when the attempt finishes.
+    pub ai_gateway: Option<AiGateway>,
 }
 
 impl TaskComponents {
@@ -672,6 +677,7 @@ impl TaskComponents {
             authorizer: Arc::new(AllowAllAuthorizer),
             executor: Arc::new(ProcessExecutor),
             host: HostSupport::v1_3_default(),
+            ai_gateway: None,
         }
     }
 
@@ -687,6 +693,11 @@ impl TaskComponents {
 
     pub fn with_executor(mut self, executor: Arc<dyn ScriptExecutor>) -> Self {
         self.executor = executor;
+        self
+    }
+
+    pub fn with_ai_gateway(mut self, gateway: AiGateway) -> Self {
+        self.ai_gateway = Some(gateway);
         self
     }
 }
@@ -762,6 +773,7 @@ struct TaskServiceInner {
     authorizer: Arc<dyn TaskAuthorizer>,
     executor: Arc<dyn ScriptExecutor>,
     host: HostSupport,
+    ai_gateway: Option<AiGateway>,
     target_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     exec_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     frozen: Mutex<HashMap<String, FrozenInput>>,
@@ -815,6 +827,7 @@ impl TaskService {
                 authorizer: components.authorizer,
                 executor: components.executor,
                 host: components.host,
+                ai_gateway: components.ai_gateway,
                 target_locks: Mutex::new(HashMap::new()),
                 exec_locks: Mutex::new(HashMap::new()),
                 frozen: Mutex::new(HashMap::new()),
@@ -3205,7 +3218,7 @@ impl TaskServiceInner {
             Uuid::parse_str(&run_id).map_err(|error| format!("invalid run id: {error}"))?;
         let execution_uuid = Uuid::parse_str(&pending.execution_id)
             .map_err(|error| format!("invalid execution id: {error}"))?;
-        let base = ContextBase::new(
+        let mut base = ContextBase::new(
             env!("CARGO_PKG_VERSION"),
             registration_uuid,
             run_uuid,
@@ -3220,6 +3233,16 @@ impl TaskServiceInner {
             ),
             u32::try_from(target.stop_grace_seconds).unwrap_or(10),
         );
+        if let Some(gateway) = &self.ai_gateway {
+            let manifest_allows = manifest.kind != ScriptKind::Plugin
+                || (manifest.has_permission("ai.gateway")
+                    && negotiated.core.at_least(ProtocolVersion::new(1, 2)));
+            if let Some(prepared) =
+                gateway.prepare_run_gateway(&pending.registration_id, &run_id, manifest_allows)
+            {
+                base = base.with_ai_gateway(prepared.context);
+            }
+        }
         let trigger = trigger_input(&request)?;
         let context = build_task_context(
             &manifest,
@@ -3287,6 +3310,9 @@ impl TaskServiceInner {
         outcome: ExecutorOutcome,
     ) {
         control.clear_event_sink();
+        if let Some(gateway) = &self.ai_gateway {
+            gateway.revoke_run(&pending.run_id);
+        }
         let lock = self.exec_lock(&pending.execution_id);
         let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = self.clock.now();

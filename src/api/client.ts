@@ -564,6 +564,181 @@ export interface QuietHours {
   allowError?: boolean
 }
 
+// -- AI gateway configuration / governance (doc/01 §6.11, §6.12) -----------
+
+export interface GatewaySettings {
+  enabled?: boolean
+  autoStart?: boolean
+  port?: number
+  /** Always locked to `127.0.0.1`. */
+  listenHost?: string
+}
+
+export interface GatewayStatus {
+  settings: GatewaySettings
+  listenAddress: string
+  activeRunTokens: number
+  circuitBroken: boolean
+  circuitPrincipals: string[]
+}
+
+export interface AiProviderInput {
+  name: string
+  baseUrl: string
+  apiKey?: string | null
+  clearApiKey?: boolean
+  timeoutSeconds?: number
+  enabled?: boolean
+  models?: string[]
+}
+
+export interface AiProviderView {
+  id: string
+  name: string
+  baseUrl: string
+  timeoutSeconds: number
+  enabled: boolean
+  models: string[]
+  hasApiKey: boolean
+  credentialsRedacted: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ProviderTestResult {
+  ok: boolean
+  statusCode: number | null
+  latencyMs: number
+  errorSummary: string | null
+}
+
+export interface ModelTarget {
+  providerId: string
+  model: string
+}
+
+export interface ModelRouteInput {
+  alias: string
+  enabled?: boolean
+  targets: ModelTarget[]
+}
+
+export interface ModelRouteView {
+  id: string
+  alias: string
+  enabled: boolean
+  targets: ModelTarget[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ScriptAiPolicy {
+  registrationId: string
+  enabled?: boolean
+  defaultModel?: string | null
+  allowedModels?: string[]
+  maxConcurrentStreams?: number
+  rpmLimit?: number
+  dailyRequestLimit?: number
+  dailyTokenLimit?: number
+  maxTokensPerRequest?: number
+  updatedAt?: string
+}
+
+export type PrincipalType = 'external_caller' | 'plugin'
+
+export interface ExternalCallerInput {
+  name: string
+  enabled?: boolean
+  controlRpmLimit?: number
+  defaultModel?: string | null
+  allowedModels?: string[]
+  maxConcurrentStreams?: number
+  rpmLimit?: number
+  dailyRequestLimit?: number
+  dailyTokenLimit?: number
+  maxTokensPerRequest?: number
+}
+
+export interface ExternalCallerView {
+  id: string
+  name: string
+  enabled: boolean
+  controlRpmLimit: number
+  tokenPrefix: string
+  hasToken: boolean
+  defaultModel: string | null
+  allowedModels: string[]
+  maxConcurrentStreams: number
+  rpmLimit: number
+  dailyRequestLimit: number
+  dailyTokenLimit: number
+  maxTokensPerRequest: number
+  lastActiveAt: string | null
+  credentialsRedacted: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreatedExternalCaller {
+  caller: ExternalCallerView
+  /** Plaintext Bearer Token shown once; never persisted or logged. */
+  token: string
+}
+
+export interface CallerScriptPermissionInput {
+  principalType: PrincipalType
+  principalId: string
+  registrationId: string
+  read?: boolean
+  trigger?: boolean
+  stop?: boolean
+}
+
+export interface CallerScriptPermission {
+  principalType: PrincipalType
+  principalId: string
+  registrationId: string
+  read: boolean
+  trigger: boolean
+  stop: boolean
+  updatedAt: string
+}
+
+export type GatewayEntryType = 'ai_proxy' | 'http_api' | 'mcp' | 'plugin_bridge'
+
+export type AuditPrincipalType =
+  | 'run_scoped_script'
+  | 'external_caller'
+  | 'plugin'
+  | 'system'
+
+export interface GatewayAuditQuery {
+  principalId?: string | null
+  entryType?: GatewayEntryType | null
+  onlyErrors?: boolean | null
+  beforeId?: number | null
+  limit?: number | null
+}
+
+export interface GatewayAuditRecord {
+  id: number
+  createdAt: string
+  principalType: AuditPrincipalType
+  principalId: string
+  entryType: GatewayEntryType
+  action: string
+  targetModel: string | null
+  targetRegistrationId: string | null
+  upstreamProvider: string | null
+  upstreamModel: string | null
+  durationMs: number | null
+  inputTokens: number | null
+  outputTokens: number | null
+  statusCode: number
+  errorCode: string | null
+}
+
 export type ShellSearchCategory =
   | 'registration'
   | 'pluginPage'
@@ -1284,6 +1459,35 @@ export const IPC_COMMANDS = {
   getNotificationDeliveries: 'get_notification_deliveries',
   getQuietHours: 'get_quiet_hours',
   updateQuietHours: 'update_quiet_hours',
+  getGatewaySettings: 'get_gateway_settings',
+  updateGatewaySettings: 'update_gateway_settings',
+  getGatewayStatus: 'get_gateway_status',
+  listAiProviders: 'list_ai_providers',
+  getAiProvider: 'get_ai_provider',
+  createAiProvider: 'create_ai_provider',
+  updateAiProvider: 'update_ai_provider',
+  deleteAiProvider: 'delete_ai_provider',
+  testAiProvider: 'test_ai_provider',
+  listAiModelRoutes: 'list_ai_model_routes',
+  getAiModelRoute: 'get_ai_model_route',
+  createAiModelRoute: 'create_ai_model_route',
+  updateAiModelRoute: 'update_ai_model_route',
+  deleteAiModelRoute: 'delete_ai_model_route',
+  getScriptAiPolicy: 'get_script_ai_policy',
+  saveScriptAiPolicy: 'save_script_ai_policy',
+  deleteScriptAiPolicy: 'delete_script_ai_policy',
+  listExternalCallers: 'list_external_callers',
+  getExternalCaller: 'get_external_caller',
+  createExternalCaller: 'create_external_caller',
+  updateExternalCaller: 'update_external_caller',
+  deleteExternalCaller: 'delete_external_caller',
+  setExternalCallerEnabled: 'set_external_caller_enabled',
+  rotateExternalCallerToken: 'rotate_external_caller_token',
+  revokeExternalCallerToken: 'revoke_external_caller_token',
+  listCallerScriptPermissions: 'list_caller_script_permissions',
+  setCallerScriptPermission: 'set_caller_script_permission',
+  deleteCallerScriptPermission: 'delete_caller_script_permission',
+  getGatewayAudit: 'get_gateway_audit',
   exportConfig: 'export_config',
   previewConfigImport: 'preview_config_import',
   applyConfigImport: 'apply_config_import',
@@ -1426,6 +1630,159 @@ export function getQuietHours(): Promise<QuietHours> {
 
 export function updateQuietHours(quietHours: QuietHours): Promise<QuietHours> {
   return call<QuietHours>(IPC_COMMANDS.updateQuietHours, { quietHours })
+}
+
+// -- AI gateway configuration / governance ---------------------------------
+
+export function getGatewaySettings(): Promise<GatewaySettings> {
+  return call<GatewaySettings>(IPC_COMMANDS.getGatewaySettings)
+}
+
+export function updateGatewaySettings(settings: GatewaySettings): Promise<GatewaySettings> {
+  return call<GatewaySettings>(IPC_COMMANDS.updateGatewaySettings, { settings })
+}
+
+export function getGatewayStatus(): Promise<GatewayStatus> {
+  return call<GatewayStatus>(IPC_COMMANDS.getGatewayStatus)
+}
+
+export function listAiProviders(): Promise<AiProviderView[]> {
+  return call<AiProviderView[]>(IPC_COMMANDS.listAiProviders)
+}
+
+export function getAiProvider(providerId: string): Promise<AiProviderView> {
+  return call<AiProviderView>(IPC_COMMANDS.getAiProvider, { providerId })
+}
+
+export function createAiProvider(input: AiProviderInput): Promise<AiProviderView> {
+  return call<AiProviderView>(IPC_COMMANDS.createAiProvider, { input })
+}
+
+export function updateAiProvider(
+  providerId: string,
+  input: AiProviderInput,
+): Promise<AiProviderView> {
+  return call<AiProviderView>(IPC_COMMANDS.updateAiProvider, { providerId, input })
+}
+
+export function deleteAiProvider(providerId: string): Promise<void> {
+  return call<void>(IPC_COMMANDS.deleteAiProvider, { providerId })
+}
+
+export function testAiProvider(providerId: string): Promise<ProviderTestResult> {
+  return call<ProviderTestResult>(IPC_COMMANDS.testAiProvider, { providerId })
+}
+
+export function listAiModelRoutes(): Promise<ModelRouteView[]> {
+  return call<ModelRouteView[]>(IPC_COMMANDS.listAiModelRoutes)
+}
+
+export function getAiModelRoute(routeId: string): Promise<ModelRouteView> {
+  return call<ModelRouteView>(IPC_COMMANDS.getAiModelRoute, { routeId })
+}
+
+export function createAiModelRoute(input: ModelRouteInput): Promise<ModelRouteView> {
+  return call<ModelRouteView>(IPC_COMMANDS.createAiModelRoute, { input })
+}
+
+export function updateAiModelRoute(
+  routeId: string,
+  input: ModelRouteInput,
+): Promise<ModelRouteView> {
+  return call<ModelRouteView>(IPC_COMMANDS.updateAiModelRoute, { routeId, input })
+}
+
+export function deleteAiModelRoute(routeId: string): Promise<void> {
+  return call<void>(IPC_COMMANDS.deleteAiModelRoute, { routeId })
+}
+
+export function getScriptAiPolicy(registrationId: string): Promise<ScriptAiPolicy | null> {
+  return call<ScriptAiPolicy | null>(IPC_COMMANDS.getScriptAiPolicy, { registrationId })
+}
+
+export function saveScriptAiPolicy(policy: ScriptAiPolicy): Promise<ScriptAiPolicy> {
+  return call<ScriptAiPolicy>(IPC_COMMANDS.saveScriptAiPolicy, { policy })
+}
+
+export function deleteScriptAiPolicy(registrationId: string): Promise<void> {
+  return call<void>(IPC_COMMANDS.deleteScriptAiPolicy, { registrationId })
+}
+
+export function listExternalCallers(): Promise<ExternalCallerView[]> {
+  return call<ExternalCallerView[]>(IPC_COMMANDS.listExternalCallers)
+}
+
+export function getExternalCaller(callerId: string): Promise<ExternalCallerView> {
+  return call<ExternalCallerView>(IPC_COMMANDS.getExternalCaller, { callerId })
+}
+
+export function createExternalCaller(
+  input: ExternalCallerInput,
+): Promise<CreatedExternalCaller> {
+  return call<CreatedExternalCaller>(IPC_COMMANDS.createExternalCaller, { input })
+}
+
+export function updateExternalCaller(
+  callerId: string,
+  input: ExternalCallerInput,
+): Promise<ExternalCallerView> {
+  return call<ExternalCallerView>(IPC_COMMANDS.updateExternalCaller, { callerId, input })
+}
+
+export function deleteExternalCaller(callerId: string): Promise<void> {
+  return call<void>(IPC_COMMANDS.deleteExternalCaller, { callerId })
+}
+
+export function setExternalCallerEnabled(
+  callerId: string,
+  enabled: boolean,
+): Promise<ExternalCallerView> {
+  return call<ExternalCallerView>(IPC_COMMANDS.setExternalCallerEnabled, {
+    callerId,
+    enabled,
+  })
+}
+
+export function rotateExternalCallerToken(
+  callerId: string,
+): Promise<CreatedExternalCaller> {
+  return call<CreatedExternalCaller>(IPC_COMMANDS.rotateExternalCallerToken, { callerId })
+}
+
+export function revokeExternalCallerToken(callerId: string): Promise<ExternalCallerView> {
+  return call<ExternalCallerView>(IPC_COMMANDS.revokeExternalCallerToken, { callerId })
+}
+
+export function listCallerScriptPermissions(
+  principalType: PrincipalType,
+  principalId: string,
+): Promise<CallerScriptPermission[]> {
+  return call<CallerScriptPermission[]>(IPC_COMMANDS.listCallerScriptPermissions, {
+    principalType,
+    principalId,
+  })
+}
+
+export function setCallerScriptPermission(
+  input: CallerScriptPermissionInput,
+): Promise<CallerScriptPermission> {
+  return call<CallerScriptPermission>(IPC_COMMANDS.setCallerScriptPermission, { input })
+}
+
+export function deleteCallerScriptPermission(
+  principalType: PrincipalType,
+  principalId: string,
+  registrationId: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.deleteCallerScriptPermission, {
+    principalType,
+    principalId,
+    registrationId,
+  })
+}
+
+export function getGatewayAudit(query: GatewayAuditQuery = {}): Promise<GatewayAuditRecord[]> {
+  return call<GatewayAuditRecord[]>(IPC_COMMANDS.getGatewayAudit, { query })
 }
 
 // -- Config export / import -----------------------------------------------

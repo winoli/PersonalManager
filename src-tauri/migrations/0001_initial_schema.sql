@@ -695,6 +695,154 @@ VALUES
      '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z');
 
 -- ---------------------------------------------------------------------------
+-- AI gateway domain tables (doc/01 §6.11/§6.12, doc/02 §6.8/§6.9, §13.1 v1.1,
+-- §19.3). Credentials are never stored in plaintext: provider API keys live
+-- only as DPAPI-protected BLOB ciphertext; external caller Bearer Tokens are
+-- stored only as SHA-256 hashes plus a short display prefix.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ai_providers (
+    id                 TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    base_url           TEXT NOT NULL,
+    api_key_ciphertext BLOB
+        CHECK (api_key_ciphertext IS NULL OR length(api_key_ciphertext) > 0),
+    timeout_seconds    INTEGER NOT NULL DEFAULT 60
+        CHECK (typeof(timeout_seconds) = 'integer'
+               AND timeout_seconds BETWEEN 1 AND 300),
+    enabled            INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    models_json        TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(models_json) AND json_type(models_json) = 'array'),
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ai_providers_name ON ai_providers (name);
+
+CREATE TABLE IF NOT EXISTS ai_model_routes (
+    id           TEXT PRIMARY KEY,
+    alias        TEXT NOT NULL,
+    targets_json TEXT NOT NULL
+        CHECK (json_valid(targets_json) AND json_type(targets_json) = 'array'),
+    enabled      INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ai_model_routes_alias
+    ON ai_model_routes (alias);
+
+CREATE TABLE IF NOT EXISTS script_ai_policies (
+    registration_id         TEXT PRIMARY KEY
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    enabled                 INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    default_model           TEXT,
+    allowed_models_json     TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(allowed_models_json)
+               AND json_type(allowed_models_json) = 'array'),
+    max_concurrent_streams  INTEGER NOT NULL DEFAULT 4
+        CHECK (typeof(max_concurrent_streams) = 'integer'
+               AND max_concurrent_streams BETWEEN 1 AND 64),
+    rpm_limit               INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(rpm_limit) = 'integer' AND rpm_limit BETWEEN 0 AND 1000000),
+    daily_request_limit     INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(daily_request_limit) = 'integer'
+               AND daily_request_limit >= 0),
+    daily_token_limit       INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(daily_token_limit) = 'integer' AND daily_token_limit >= 0),
+    max_tokens_per_request  INTEGER NOT NULL DEFAULT 4096
+        CHECK (typeof(max_tokens_per_request) = 'integer'
+               AND max_tokens_per_request BETWEEN 1 AND 1000000),
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS external_callers (
+    id                      TEXT PRIMARY KEY,
+    name                    TEXT NOT NULL,
+    enabled                 INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    token_hash              TEXT,
+    token_prefix            TEXT NOT NULL DEFAULT '',
+    control_rpm_limit       INTEGER NOT NULL DEFAULT 60
+        CHECK (typeof(control_rpm_limit) = 'integer'
+               AND control_rpm_limit BETWEEN 1 AND 1000000),
+    default_model           TEXT,
+    allowed_models_json     TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(allowed_models_json)
+               AND json_type(allowed_models_json) = 'array'),
+    max_concurrent_streams  INTEGER NOT NULL DEFAULT 4
+        CHECK (typeof(max_concurrent_streams) = 'integer'
+               AND max_concurrent_streams BETWEEN 1 AND 64),
+    rpm_limit               INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(rpm_limit) = 'integer' AND rpm_limit BETWEEN 0 AND 1000000),
+    daily_request_limit     INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(daily_request_limit) = 'integer'
+               AND daily_request_limit >= 0),
+    daily_token_limit       INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(daily_token_limit) = 'integer' AND daily_token_limit >= 0),
+    max_tokens_per_request  INTEGER NOT NULL DEFAULT 4096
+        CHECK (typeof(max_tokens_per_request) = 'integer'
+               AND max_tokens_per_request BETWEEN 1 AND 1000000),
+    last_active_at          TEXT,
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_external_callers_token_hash
+    ON external_callers (token_hash) WHERE token_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_external_callers_name ON external_callers (name);
+
+CREATE TABLE IF NOT EXISTS caller_script_permissions (
+    principal_type  TEXT NOT NULL
+        CHECK (principal_type IN ('external_caller', 'plugin')),
+    principal_id    TEXT NOT NULL,
+    registration_id TEXT NOT NULL
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    can_read        INTEGER NOT NULL DEFAULT 0 CHECK (can_read IN (0, 1)),
+    can_trigger     INTEGER NOT NULL DEFAULT 0 CHECK (can_trigger IN (0, 1)),
+    can_stop        INTEGER NOT NULL DEFAULT 0 CHECK (can_stop IN (0, 1)),
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (principal_type, principal_id, registration_id)
+);
+CREATE INDEX IF NOT EXISTS ix_caller_script_permissions_registration
+    ON caller_script_permissions (registration_id);
+
+-- Unified gateway audit ledger (doc/01 §6.11/§6.12, doc/02 §13.1/§19.3).
+-- Summaries only: never conversation prompts/completions, request bodies,
+-- masked/plain credentials or tokens. `error_code` is a bounded machine code,
+-- not free-form upstream text.
+CREATE TABLE IF NOT EXISTS gateway_audit_ledger (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at             TEXT NOT NULL,
+    principal_type         TEXT NOT NULL
+        CHECK (principal_type IN ('run_scoped_script', 'external_caller',
+                                  'plugin', 'system')),
+    principal_id           TEXT NOT NULL,
+    entry_type             TEXT NOT NULL
+        CHECK (entry_type IN ('ai_proxy', 'http_api', 'mcp', 'plugin_bridge')),
+    action                 TEXT NOT NULL CHECK (length(action) BETWEEN 1 AND 100),
+    target_model           TEXT,
+    target_registration_id TEXT,
+    upstream_provider      TEXT,
+    upstream_model         TEXT,
+    duration_ms            INTEGER
+        CHECK (duration_ms IS NULL
+               OR (typeof(duration_ms) = 'integer' AND duration_ms >= 0)),
+    input_tokens           INTEGER
+        CHECK (input_tokens IS NULL
+               OR (typeof(input_tokens) = 'integer' AND input_tokens >= 0)),
+    output_tokens          INTEGER
+        CHECK (output_tokens IS NULL
+               OR (typeof(output_tokens) = 'integer' AND output_tokens >= 0)),
+    status_code            INTEGER NOT NULL
+        CHECK (typeof(status_code) = 'integer' AND status_code BETWEEN 100 AND 599),
+    error_code             TEXT CHECK (error_code IS NULL OR length(error_code) <= 100)
+);
+CREATE INDEX IF NOT EXISTS ix_gateway_audit_created_at
+    ON gateway_audit_ledger (created_at);
+CREATE INDEX IF NOT EXISTS ix_gateway_audit_principal
+    ON gateway_audit_ledger (principal_type, principal_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_gateway_audit_entry
+    ON gateway_audit_ledger (entry_type, created_at);
+
+-- ---------------------------------------------------------------------------
 -- Application settings (doc/01 §6.10, doc/02 §13.1): key → JSON value;
 -- export treats this table separately from registrations (doc/01 §6.9).
 --

@@ -4,6 +4,9 @@
 //! [`LifecycleComponents`] so tests use temporary databases and fixtures.
 #![allow(dead_code)]
 
+use crate::application::ai_gateway::{
+    AiGateway, AiGatewayOptions, GatewayNotificationSink,
+};
 use crate::application::notification_router::{NotificationRouter, NotificationRouterOptions};
 use crate::application::registration_service::RegistrationService;
 use crate::application::request_repository::insert_activity_tx;
@@ -14,7 +17,9 @@ use crate::application::task_service::{
 };
 use crate::infrastructure::channels::{HttpTransport, WinHttpTransport};
 use crate::infrastructure::db::{Database, DbError};
-use crate::platform::windows::credentials::{DpapiProtector, RequestKeyStore, SecretProtector};
+use crate::platform::windows::credentials::{
+    DpapiProtector, DpapiSecretProtector, RequestKeyStore, SecretProtector,
+};
 use crate::platform::windows::notifications::{
     DesktopNotification, DesktopNotificationSink, NavigationTarget, NotificationActivation,
     NotificationEvent, NotificationLevel, NotificationSource, WindowsNotificationAdapter,
@@ -122,6 +127,8 @@ pub struct LifecycleComponents {
     pub key_store: Option<Arc<RequestKeyStore>>,
     pub notification_transport: Option<Arc<dyn HttpTransport>>,
     pub notification_protector: Option<Arc<dyn SecretProtector>>,
+    pub ai_transport: Option<Arc<dyn HttpTransport>>,
+    pub ai_protector: Option<Arc<dyn SecretProtector>>,
 }
 
 impl LifecycleComponents {
@@ -136,6 +143,8 @@ impl LifecycleComponents {
             key_store: None,
             notification_transport: None,
             notification_protector: None,
+            ai_transport: None,
+            ai_protector: None,
         }
     }
 
@@ -181,6 +190,16 @@ impl LifecycleComponents {
 
     pub fn with_secret_protector(mut self, protector: Arc<dyn SecretProtector>) -> Self {
         self.notification_protector = Some(protector);
+        self
+    }
+
+    pub fn with_ai_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.ai_transport = Some(transport);
+        self
+    }
+
+    pub fn with_ai_secret_protector(mut self, protector: Arc<dyn SecretProtector>) -> Self {
+        self.ai_protector = Some(protector);
         self
     }
 }
@@ -833,6 +852,7 @@ struct LifecycleInner {
     scheduler: Scheduler,
     notifications: NotificationRuntime,
     notification_router: NotificationRouter,
+    ai_gateway: AiGateway,
     single_instance: Arc<dyn SingleInstance>,
     clock: Arc<dyn crate::application::task_service::Clock>,
     data_dir: PathBuf,
@@ -894,6 +914,27 @@ impl Lifecycle {
         // 3. Re-read and revalidate every live registration.
         let revalidation = revalidate_registrations(&db)?;
 
+        // 3b. Local AI gateway application layer (shares the injected offline
+        //     transport/protector in tests; production defaults to WinHTTP and
+        //     the secret-store DPAPI purpose).
+        let ai_transport = components
+            .ai_transport
+            .clone()
+            .or_else(|| components.notification_transport.clone())
+            .unwrap_or_else(|| Arc::new(WinHttpTransport::new()));
+        let ai_protector = components
+            .ai_protector
+            .clone()
+            .or_else(|| components.notification_protector.clone())
+            .unwrap_or_else(|| Arc::new(DpapiSecretProtector));
+        let ai_gateway = AiGateway::with_options(
+            db.clone(),
+            components.clock.clone(),
+            ai_transport,
+            ai_protector,
+            AiGatewayOptions::default(),
+        );
+
         // 4. Construct services.
         let key_store = components.key_store.unwrap_or_else(|| {
             Arc::new(RequestKeyStore::dpapi(data_dir.join("request_dedup.key")))
@@ -905,14 +946,16 @@ impl Lifecycle {
             TaskComponents::new()
                 .with_clock(components.clock.clone())
                 .with_authorizer(components.task_authorizer)
-                .with_executor(components.task_executor),
+                .with_executor(components.task_executor)
+                .with_ai_gateway(ai_gateway.clone()),
         );
         let services = ServiceService::new(
             db.clone(),
             &data_dir,
             ServiceComponents::new()
                 .with_clock(Arc::new(TaskClockServiceAdapter(components.clock.clone())))
-                .with_factory(components.service_factory),
+                .with_factory(components.service_factory)
+                .with_ai_gateway(ai_gateway.clone()),
         );
 
         // 5. Scheduler computes only future occurrences.
@@ -951,6 +994,15 @@ impl Lifecycle {
             notification_router.clone(),
             config.notification_queue_capacity,
         );
+        {
+            let runtime = notifications.clone();
+            let sink: Arc<dyn GatewayNotificationSink> = Arc::new(move |event| {
+                if let Err(error) = runtime.publish(event) {
+                    tracing::error!(%error, "failed to publish AI gateway notification");
+                }
+            });
+            ai_gateway.set_notification_sink(sink);
+        }
         {
             let runtime = notifications.clone();
             services.add_notification_listener(Arc::new(move |request| {
@@ -1000,6 +1052,7 @@ impl Lifecycle {
                 scheduler,
                 notifications,
                 notification_router,
+                ai_gateway,
                 single_instance: components.single_instance,
                 clock: components.clock,
                 data_dir,
@@ -1090,6 +1143,10 @@ impl Lifecycle {
 
     pub fn notification_router(&self) -> NotificationRouter {
         self.inner.notification_router.clone()
+    }
+
+    pub fn ai_gateway(&self) -> AiGateway {
+        self.inner.ai_gateway.clone()
     }
 
     pub fn startup_report(&self) -> StartupReport {
@@ -1312,7 +1369,10 @@ impl Lifecycle {
         }
         let scrubbed_runs = scrub_all_run_directories(&self.inner.data_dir);
 
-        // 8. Stop notification delivery queue (bounded) and flush state.
+        // 8. Stop notification delivery queue (bounded), revoke every live
+        //    run-scoped AI token and flush state.
+        let revoked_tokens = self.inner.ai_gateway.revoke_all_run_tokens();
+        let _ = revoked_tokens;
         let notifications_stopped = self
             .inner
             .notifications

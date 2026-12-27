@@ -24,6 +24,10 @@ pub const REQUEST_KEY_BYTES: usize = 32;
 const KEY_FILE_MAGIC: &[u8; 8] = b"PMPROT1\0";
 /// Application-specific DPAPI entropy (binds ciphertext to this purpose).
 const DPAPI_ENTROPY: &[u8] = b"PersonalManager.request-dedup.hmac.v1";
+/// Separate DPAPI purpose for provider API keys / gateway secrets so a
+/// request-dedup blob can never be unprotectable as a stored secret and vice
+/// versa.
+const SECRET_DPAPI_ENTROPY: &[u8] = b"PersonalManager.secret-store.v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialError {
@@ -66,6 +70,10 @@ pub trait SecretProtector: Send + Sync {
 /// DPAPI protection scoped to the current Windows user (no `LOCAL_MACHINE`).
 pub struct DpapiProtector;
 
+/// DPAPI protection for stored application secrets (AI provider API keys),
+/// bound to a distinct purpose entropy from the request-dedup HMAC key.
+pub struct DpapiSecretProtector;
+
 fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
     CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -84,50 +92,71 @@ fn take_blob(output: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
     bytes
 }
 
+fn protect_with_entropy(plaintext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, CredentialError> {
+    let input = blob(plaintext);
+    let entropy = blob(entropy_bytes);
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    let result = unsafe {
+        CryptProtectData(
+            &input,
+            None,
+            Some(&entropy),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    result
+        .map(|()| take_blob(&output))
+        .map_err(|error| CredentialError::Protect(error.to_string()))
+}
+
+fn unprotect_with_entropy(
+    ciphertext: &[u8],
+    entropy_bytes: &[u8],
+) -> Result<Vec<u8>, CredentialError> {
+    if ciphertext.is_empty() {
+        return Err(CredentialError::Unprotect(
+            "empty protected blob".to_string(),
+        ));
+    }
+    let input = blob(ciphertext);
+    let entropy = blob(entropy_bytes);
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    let result = unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            Some(&entropy),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    result
+        .map(|()| take_blob(&output))
+        .map_err(|error| CredentialError::Unprotect(error.to_string()))
+}
+
 impl SecretProtector for DpapiProtector {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CredentialError> {
-        let input = blob(plaintext);
-        let entropy = blob(DPAPI_ENTROPY);
-        let mut output = CRYPT_INTEGER_BLOB::default();
-        let result = unsafe {
-            CryptProtectData(
-                &input,
-                None,
-                Some(&entropy),
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        result
-            .map(|()| take_blob(&output))
-            .map_err(|error| CredentialError::Protect(error.to_string()))
+        protect_with_entropy(plaintext, DPAPI_ENTROPY)
     }
 
     fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CredentialError> {
-        if ciphertext.is_empty() {
-            return Err(CredentialError::Unprotect(
-                "empty protected blob".to_string(),
-            ));
-        }
-        let input = blob(ciphertext);
-        let entropy = blob(DPAPI_ENTROPY);
-        let mut output = CRYPT_INTEGER_BLOB::default();
-        let result = unsafe {
-            CryptUnprotectData(
-                &input,
-                None,
-                Some(&entropy),
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        result
-            .map(|()| take_blob(&output))
-            .map_err(|error| CredentialError::Unprotect(error.to_string()))
+        unprotect_with_entropy(ciphertext, DPAPI_ENTROPY)
+    }
+}
+
+impl SecretProtector for DpapiSecretProtector {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+        protect_with_entropy(plaintext, SECRET_DPAPI_ENTROPY)
+    }
+
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+        unprotect_with_entropy(ciphertext, SECRET_DPAPI_ENTROPY)
     }
 }
 
@@ -137,6 +166,18 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, CredentialError> {
 
 pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, CredentialError> {
     DpapiProtector.unprotect(ciphertext)
+}
+
+/// Protect an application secret (e.g. AI provider API key) with the
+/// secret-store purpose entropy. Fails closed when DPAPI is unavailable.
+pub fn dpapi_protect_secret(plaintext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+    DpapiSecretProtector.protect(plaintext)
+}
+
+/// Unprotect an application secret previously protected by
+/// [`dpapi_protect_secret`].
+pub fn dpapi_unprotect_secret(ciphertext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+    DpapiSecretProtector.unprotect(ciphertext)
 }
 
 /// Cryptographically random bytes from the Windows system-preferred RNG.
@@ -328,6 +369,25 @@ mod tests {
         tampered[last] ^= 0x55;
         assert!(dpapi_unprotect(&tampered).is_err());
         assert!(dpapi_unprotect(b"").is_err());
+    }
+
+    #[test]
+    fn secret_purpose_roundtrips_and_does_not_cross_unprotect_with_request_entropy() {
+        let secret = b"sk-test-provider-api-key-value";
+        let protected = dpapi_protect_secret(secret).expect("protect secret");
+        assert_ne!(protected, secret);
+        assert!(!protected.windows(secret.len()).any(|window| window == secret));
+        assert_eq!(dpapi_unprotect_secret(&protected).expect("unprotect secret"), secret);
+        assert!(
+            DpapiProtector.unprotect(&protected).is_err(),
+            "request-dedup purpose must not unprotect a stored gateway secret"
+        );
+        let request_blob = dpapi_protect(secret).unwrap();
+        assert!(
+            DpapiSecretProtector.unprotect(&request_blob).is_err(),
+            "secret-store purpose must not unprotect request-dedup material"
+        );
+        assert!(dpapi_unprotect_secret(b"").is_err());
     }
 
     #[test]

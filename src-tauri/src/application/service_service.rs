@@ -3,6 +3,7 @@
 //! notification requests (doc/01 §6.3/§8.4, doc/02 §11/§15, doc/03 §17/§19).
 #![allow(dead_code)]
 
+use crate::application::ai_gateway::AiGateway;
 use crate::application::registration_service::ServicePolicy;
 use crate::application::request_repository::insert_activity_tx;
 use crate::application::task_service::scrub_and_remove_run_directory;
@@ -12,7 +13,7 @@ use crate::protocol::context_builder::{
     build_environment, build_service_context, ContextBase, ContextPaths, ExternalCaller,
     ServiceInput, TriggerInput,
 };
-use crate::protocol::event_parser::{EventContext, ScriptKind};
+use crate::protocol::event_parser::{EventContext, ProtocolVersion, ScriptKind};
 use crate::protocol::manifest_loader::{prepare_manifest, HostSupport};
 use crate::protocol::path_resolver::{
     resolve_executable, resolve_working_directory, WindowsPathEnv,
@@ -323,6 +324,9 @@ pub struct ServiceComponents {
     pub host: HostSupport,
     pub clock: Arc<dyn ServiceClock>,
     pub factory: Arc<dyn ServiceProcessFactory>,
+    /// Optional local AI gateway used to inject run-scoped `PM_AI_TOKEN`
+    /// environment variables and revoke them when the service process exits.
+    pub ai_gateway: Option<AiGateway>,
     #[cfg(test)]
     pub wait_budget: Option<StdDuration>,
 }
@@ -333,6 +337,7 @@ impl ServiceComponents {
             host: HostSupport::v1_3_default(),
             clock: Arc::new(SystemServiceClock),
             factory: Arc::new(ProcessServiceFactory),
+            ai_gateway: None,
             #[cfg(test)]
             wait_budget: None,
         }
@@ -350,6 +355,11 @@ impl ServiceComponents {
 
     pub fn with_factory(mut self, factory: Arc<dyn ServiceProcessFactory>) -> Self {
         self.factory = factory;
+        self
+    }
+
+    pub fn with_ai_gateway(mut self, gateway: AiGateway) -> Self {
+        self.ai_gateway = Some(gateway);
         self
     }
 
@@ -372,6 +382,7 @@ struct ServiceHostContext {
     host: HostSupport,
     clock: Arc<dyn ServiceClock>,
     factory: Arc<dyn ServiceProcessFactory>,
+    ai_gateway: Option<AiGateway>,
     wait_budget: Option<StdDuration>,
     event_hook: Mutex<Option<ServiceEventHook>>,
     persist_hook: Mutex<Option<ServicePersistHook>>,
@@ -811,7 +822,7 @@ impl ServiceSupervisorHost for ServiceHost {
         let context_file = run_dir.join("context.json");
         let cancel_file = run_dir.join("cancel.requested");
         let grace = u32::try_from(target.policy.stop_grace_seconds).unwrap_or(10);
-        let base = ContextBase::new(
+        let mut base = ContextBase::new(
             env!("CARGO_PKG_VERSION"),
             registration_uuid,
             session_uuid,
@@ -826,19 +837,48 @@ impl ServiceSupervisorHost for ServiceHost {
             ),
             grace,
         );
+        if let Some(gateway) = &self.ctx.ai_gateway {
+            let manifest_allows = prepared.manifest.kind != ScriptKind::Plugin
+                || (prepared.manifest.has_permission("ai.gateway")
+                    && prepared.negotiated.core.at_least(ProtocolVersion::new(1, 2)));
+            if let Some(prepared_gateway) = gateway.prepare_run_gateway(
+                &self.registration_id,
+                &request.session_id,
+                manifest_allows,
+            ) {
+                base = base.with_ai_gateway(prepared_gateway.context);
+            }
+        }
         let trigger = service_trigger_input(&request.trigger);
-        let context = build_service_context(
+        let context = match build_service_context(
             &prepared.manifest,
             &prepared.negotiated,
             &base,
             &ServiceInput::new(chain_uuid, request.restart_attempt),
             &trigger,
-        )
-        .map_err(|error| error.message)?;
-        let context_json =
-            serde_json::to_string_pretty(&context).map_err(|error| error.to_string())?;
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                if let Some(gateway) = &self.ctx.ai_gateway {
+                    gateway.revoke_run(&request.session_id);
+                }
+                return Err(error.message);
+            }
+        };
+        let context_json = match serde_json::to_string_pretty(&context) {
+            Ok(json) => json,
+            Err(error) => {
+                if let Some(gateway) = &self.ctx.ai_gateway {
+                    gateway.revoke_run(&request.session_id);
+                }
+                return Err(error.to_string());
+            }
+        };
         if let Err(error) = fs::write(&context_file, context_json.as_bytes()) {
             let _ = scrub_and_remove_run_directory(&run_dir);
+            if let Some(gateway) = &self.ctx.ai_gateway {
+                gateway.revoke_run(&request.session_id);
+            }
             return Err(format!("cannot write service context: {error}"));
         }
         let environment = build_environment(
@@ -974,6 +1014,9 @@ impl ServiceSupervisorHost for ServiceHost {
                 at,
                 recovery_cancelled,
             } => {
+                if let Some(gateway) = &self.ctx.ai_gateway {
+                    gateway.revoke_run(&session_id);
+                }
                 let ts = format_ts(at);
                 let stop_mode_raw = stop_mode.map(stop_mode_str);
                 let result = self.ctx.db.with_write_txn(|tx| {
@@ -1047,17 +1090,22 @@ impl ServiceSupervisorHost for ServiceHost {
                 exit_code,
                 detail,
                 at,
-            } => self.handle_failed(FailedPersist {
-                session_id: &session_id,
-                recovery_chain_id: &recovery_chain_id,
-                restart_attempt,
-                failure_state,
-                final_state,
-                disposition: &disposition,
-                exit_code,
-                detail: detail.as_deref(),
-                at,
-            }),
+            } => {
+                if let Some(gateway) = &self.ctx.ai_gateway {
+                    gateway.revoke_run(&session_id);
+                }
+                self.handle_failed(FailedPersist {
+                    session_id: &session_id,
+                    recovery_chain_id: &recovery_chain_id,
+                    restart_attempt,
+                    failure_state,
+                    final_state,
+                    disposition: &disposition,
+                    exit_code,
+                    detail: detail.as_deref(),
+                    at,
+                })
+            }
             ServiceSupervisorEvent::StableReset {
                 session_id,
                 recovery_chain_id,
@@ -1125,6 +1173,7 @@ impl ServiceService {
             host: components.host,
             clock: components.clock,
             factory: components.factory,
+            ai_gateway: components.ai_gateway,
             wait_budget,
             event_hook: Mutex::new(None),
             persist_hook: Mutex::new(None),

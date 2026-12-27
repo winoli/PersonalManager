@@ -11,6 +11,12 @@
 //! one stable JSON shape ([`IpcError`]) with a machine-readable snake_case
 //! `code`, a human message, a source `detail`, and `retryable`.
 
+use crate::application::ai_gateway::{
+    AiGatewayError, AiGatewayErrorCode, AiProviderInput, AiProviderView, CallerScriptPermission,
+    CallerScriptPermissionInput, CreatedExternalCaller, ExternalCallerInput, ExternalCallerView,
+    GatewayAuditQuery, GatewayAuditRecord, GatewaySettings, GatewayStatus, ModelRouteInput,
+    ModelRouteView, PrincipalType, ProviderTestResult, ScriptAiPolicy,
+};
 use crate::application::config_service::{
     ConfigError, ConfigErrorCode, ConfigImportApplyRequest, ConfigImportPreview, ConfigImportResult,
     ConfigService,
@@ -192,6 +198,33 @@ impl From<ConfigError> for IpcError {
         Self::new(code, error.message)
             .with_detail(detail)
             .retryable(retryable)
+    }
+}
+
+impl From<AiGatewayError> for IpcError {
+    fn from(error: AiGatewayError) -> Self {
+        let (code, default_detail) = match error.code {
+            AiGatewayErrorCode::Validation => (IpcErrorCode::Validation, "validation"),
+            AiGatewayErrorCode::NotFound => (IpcErrorCode::NotFound, "not_found"),
+            AiGatewayErrorCode::Conflict => (IpcErrorCode::Conflict, "conflict"),
+            AiGatewayErrorCode::Forbidden => (IpcErrorCode::Forbidden, "forbidden"),
+            AiGatewayErrorCode::Unauthorized => (IpcErrorCode::Forbidden, "unauthorized"),
+            AiGatewayErrorCode::RateLimited => (IpcErrorCode::Conflict, "rate_limited"),
+            AiGatewayErrorCode::Storage => (IpcErrorCode::Storage, "storage"),
+            AiGatewayErrorCode::CredentialUnavailable => {
+                (IpcErrorCode::Unavailable, "credential_unavailable")
+            }
+            AiGatewayErrorCode::Unavailable => (IpcErrorCode::Unavailable, "unavailable"),
+        };
+        Self::new(code, error.message)
+            .with_detail(error.detail.unwrap_or_else(|| default_detail.to_string()))
+            .retryable(
+                error.retryable
+                    || matches!(
+                        code,
+                        IpcErrorCode::Conflict | IpcErrorCode::Unavailable
+                    ),
+            )
     }
 }
 
@@ -765,6 +798,226 @@ impl AppState {
         self.lifecycle
             .notification_router()
             .set_quiet_hours(quiet_hours)
+            .map_err(Into::into)
+    }
+
+    // -- AI gateway configuration / governance ----------------------------
+
+    pub fn ai_gateway(&self) -> crate::application::ai_gateway::AiGateway {
+        self.lifecycle.ai_gateway()
+    }
+
+    pub fn get_gateway_settings(&self) -> Result<GatewaySettings, IpcError> {
+        self.ai_gateway().get_gateway_settings().map_err(Into::into)
+    }
+
+    pub fn update_gateway_settings(
+        &self,
+        settings: GatewaySettings,
+    ) -> Result<GatewaySettings, IpcError> {
+        self.ai_gateway()
+            .update_gateway_settings(settings)
+            .map_err(Into::into)
+    }
+
+    pub fn get_gateway_status(&self) -> Result<GatewayStatus, IpcError> {
+        self.ai_gateway().get_gateway_status().map_err(Into::into)
+    }
+
+    pub fn list_ai_providers(&self) -> Result<Vec<AiProviderView>, IpcError> {
+        self.ai_gateway().list_ai_providers().map_err(Into::into)
+    }
+
+    pub fn get_ai_provider(&self, provider_id: &str) -> Result<AiProviderView, IpcError> {
+        self.ai_gateway()
+            .get_ai_provider(provider_id)
+            .map_err(Into::into)
+    }
+
+    pub fn create_ai_provider(&self, input: AiProviderInput) -> Result<AiProviderView, IpcError> {
+        self.ai_gateway().create_ai_provider(input).map_err(Into::into)
+    }
+
+    pub fn update_ai_provider(
+        &self,
+        provider_id: &str,
+        input: AiProviderInput,
+    ) -> Result<AiProviderView, IpcError> {
+        self.ai_gateway()
+            .update_ai_provider(provider_id, input)
+            .map_err(Into::into)
+    }
+
+    pub fn delete_ai_provider(&self, provider_id: &str) -> Result<(), IpcError> {
+        self.ai_gateway()
+            .delete_ai_provider(provider_id)
+            .map_err(Into::into)
+    }
+
+    pub fn test_ai_provider(&self, provider_id: &str) -> Result<ProviderTestResult, IpcError> {
+        self.ai_gateway()
+            .test_ai_provider(provider_id)
+            .map_err(Into::into)
+    }
+
+    pub fn list_ai_model_routes(&self) -> Result<Vec<ModelRouteView>, IpcError> {
+        self.ai_gateway().list_ai_model_routes().map_err(Into::into)
+    }
+
+    pub fn get_ai_model_route(&self, route_id: &str) -> Result<ModelRouteView, IpcError> {
+        self.ai_gateway()
+            .get_ai_model_route(route_id)
+            .map_err(Into::into)
+    }
+
+    pub fn create_ai_model_route(
+        &self,
+        input: ModelRouteInput,
+    ) -> Result<ModelRouteView, IpcError> {
+        self.ai_gateway()
+            .create_ai_model_route(input)
+            .map_err(Into::into)
+    }
+
+    pub fn update_ai_model_route(
+        &self,
+        route_id: &str,
+        input: ModelRouteInput,
+    ) -> Result<ModelRouteView, IpcError> {
+        self.ai_gateway()
+            .update_ai_model_route(route_id, input)
+            .map_err(Into::into)
+    }
+
+    pub fn delete_ai_model_route(&self, route_id: &str) -> Result<(), IpcError> {
+        self.ai_gateway()
+            .delete_ai_model_route(route_id)
+            .map_err(Into::into)
+    }
+
+    pub fn get_script_ai_policy(
+        &self,
+        registration_id: &str,
+    ) -> Result<Option<ScriptAiPolicy>, IpcError> {
+        self.ai_gateway()
+            .get_script_ai_policy(registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn save_script_ai_policy(
+        &self,
+        policy: ScriptAiPolicy,
+    ) -> Result<ScriptAiPolicy, IpcError> {
+        self.ai_gateway()
+            .save_script_ai_policy(policy)
+            .map_err(Into::into)
+    }
+
+    pub fn delete_script_ai_policy(&self, registration_id: &str) -> Result<(), IpcError> {
+        self.ai_gateway()
+            .delete_script_ai_policy(registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn list_external_callers(&self) -> Result<Vec<ExternalCallerView>, IpcError> {
+        self.ai_gateway().list_external_callers().map_err(Into::into)
+    }
+
+    pub fn get_external_caller(&self, caller_id: &str) -> Result<ExternalCallerView, IpcError> {
+        self.ai_gateway()
+            .get_external_caller(caller_id)
+            .map_err(Into::into)
+    }
+
+    pub fn create_external_caller(
+        &self,
+        input: ExternalCallerInput,
+    ) -> Result<CreatedExternalCaller, IpcError> {
+        self.ai_gateway()
+            .create_external_caller(input)
+            .map_err(Into::into)
+    }
+
+    pub fn update_external_caller(
+        &self,
+        caller_id: &str,
+        input: ExternalCallerInput,
+    ) -> Result<ExternalCallerView, IpcError> {
+        self.ai_gateway()
+            .update_external_caller(caller_id, input)
+            .map_err(Into::into)
+    }
+
+    pub fn delete_external_caller(&self, caller_id: &str) -> Result<(), IpcError> {
+        self.ai_gateway()
+            .delete_external_caller(caller_id)
+            .map_err(Into::into)
+    }
+
+    pub fn set_external_caller_enabled(
+        &self,
+        caller_id: &str,
+        enabled: bool,
+    ) -> Result<ExternalCallerView, IpcError> {
+        self.ai_gateway()
+            .set_external_caller_enabled(caller_id, enabled)
+            .map_err(Into::into)
+    }
+
+    pub fn rotate_external_caller_token(
+        &self,
+        caller_id: &str,
+    ) -> Result<CreatedExternalCaller, IpcError> {
+        self.ai_gateway()
+            .rotate_external_caller_token(caller_id)
+            .map_err(Into::into)
+    }
+
+    pub fn revoke_external_caller_token(
+        &self,
+        caller_id: &str,
+    ) -> Result<ExternalCallerView, IpcError> {
+        self.ai_gateway()
+            .revoke_external_caller_token(caller_id)
+            .map_err(Into::into)
+    }
+
+    pub fn list_caller_script_permissions(
+        &self,
+        principal_type: PrincipalType,
+        principal_id: &str,
+    ) -> Result<Vec<CallerScriptPermission>, IpcError> {
+        self.ai_gateway()
+            .list_caller_script_permissions(principal_type, principal_id)
+            .map_err(Into::into)
+    }
+
+    pub fn set_caller_script_permission(
+        &self,
+        input: CallerScriptPermissionInput,
+    ) -> Result<CallerScriptPermission, IpcError> {
+        self.ai_gateway()
+            .set_caller_script_permission(input)
+            .map_err(Into::into)
+    }
+
+    pub fn delete_caller_script_permission(
+        &self,
+        principal_type: PrincipalType,
+        principal_id: &str,
+        registration_id: &str,
+    ) -> Result<(), IpcError> {
+        self.ai_gateway()
+            .delete_caller_script_permission(principal_type, principal_id, registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn get_gateway_audit(
+        &self,
+        query: GatewayAuditQuery,
+    ) -> Result<Vec<GatewayAuditRecord>, IpcError> {
+        self.ai_gateway()
+            .list_gateway_audit(query)
             .map_err(Into::into)
     }
 
@@ -1359,6 +1612,252 @@ pub async fn update_quiet_hours(
     run_blocking(state, move |app| app.update_quiet_hours(quiet_hours)).await
 }
 
+// -- AI gateway configuration / governance --------------------------------
+
+#[tauri::command]
+pub async fn get_gateway_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<GatewaySettings, IpcError> {
+    run_blocking(state, |app| app.get_gateway_settings()).await
+}
+
+#[tauri::command]
+pub async fn update_gateway_settings(
+    state: tauri::State<'_, AppState>,
+    settings: GatewaySettings,
+) -> Result<GatewaySettings, IpcError> {
+    run_blocking(state, move |app| app.update_gateway_settings(settings)).await
+}
+
+#[tauri::command]
+pub async fn get_gateway_status(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
+    run_blocking(state, |app| app.get_gateway_status()).await
+}
+
+#[tauri::command]
+pub async fn list_ai_providers(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<AiProviderView>, IpcError> {
+    run_blocking(state, |app| app.list_ai_providers()).await
+}
+
+#[tauri::command]
+pub async fn get_ai_provider(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+) -> Result<AiProviderView, IpcError> {
+    run_blocking(state, move |app| app.get_ai_provider(&provider_id)).await
+}
+
+#[tauri::command]
+pub async fn create_ai_provider(
+    state: tauri::State<'_, AppState>,
+    input: AiProviderInput,
+) -> Result<AiProviderView, IpcError> {
+    run_blocking(state, move |app| app.create_ai_provider(input)).await
+}
+
+#[tauri::command]
+pub async fn update_ai_provider(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+    input: AiProviderInput,
+) -> Result<AiProviderView, IpcError> {
+    run_blocking(state, move |app| app.update_ai_provider(&provider_id, input)).await
+}
+
+#[tauri::command]
+pub async fn delete_ai_provider(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| app.delete_ai_provider(&provider_id)).await
+}
+
+#[tauri::command]
+pub async fn test_ai_provider(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+) -> Result<ProviderTestResult, IpcError> {
+    run_blocking(state, move |app| app.test_ai_provider(&provider_id)).await
+}
+
+#[tauri::command]
+pub async fn list_ai_model_routes(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<ModelRouteView>, IpcError> {
+    run_blocking(state, |app| app.list_ai_model_routes()).await
+}
+
+#[tauri::command]
+pub async fn get_ai_model_route(
+    state: tauri::State<'_, AppState>,
+    route_id: String,
+) -> Result<ModelRouteView, IpcError> {
+    run_blocking(state, move |app| app.get_ai_model_route(&route_id)).await
+}
+
+#[tauri::command]
+pub async fn create_ai_model_route(
+    state: tauri::State<'_, AppState>,
+    input: ModelRouteInput,
+) -> Result<ModelRouteView, IpcError> {
+    run_blocking(state, move |app| app.create_ai_model_route(input)).await
+}
+
+#[tauri::command]
+pub async fn update_ai_model_route(
+    state: tauri::State<'_, AppState>,
+    route_id: String,
+    input: ModelRouteInput,
+) -> Result<ModelRouteView, IpcError> {
+    run_blocking(state, move |app| app.update_ai_model_route(&route_id, input)).await
+}
+
+#[tauri::command]
+pub async fn delete_ai_model_route(
+    state: tauri::State<'_, AppState>,
+    route_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| app.delete_ai_model_route(&route_id)).await
+}
+
+#[tauri::command]
+pub async fn get_script_ai_policy(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<Option<ScriptAiPolicy>, IpcError> {
+    run_blocking(state, move |app| app.get_script_ai_policy(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn save_script_ai_policy(
+    state: tauri::State<'_, AppState>,
+    policy: ScriptAiPolicy,
+) -> Result<ScriptAiPolicy, IpcError> {
+    run_blocking(state, move |app| app.save_script_ai_policy(policy)).await
+}
+
+#[tauri::command]
+pub async fn delete_script_ai_policy(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| app.delete_script_ai_policy(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn list_external_callers(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<ExternalCallerView>, IpcError> {
+    run_blocking(state, |app| app.list_external_callers()).await
+}
+
+#[tauri::command]
+pub async fn get_external_caller(
+    state: tauri::State<'_, AppState>,
+    caller_id: String,
+) -> Result<ExternalCallerView, IpcError> {
+    run_blocking(state, move |app| app.get_external_caller(&caller_id)).await
+}
+
+#[tauri::command]
+pub async fn create_external_caller(
+    state: tauri::State<'_, AppState>,
+    input: ExternalCallerInput,
+) -> Result<CreatedExternalCaller, IpcError> {
+    run_blocking(state, move |app| app.create_external_caller(input)).await
+}
+
+#[tauri::command]
+pub async fn update_external_caller(
+    state: tauri::State<'_, AppState>,
+    caller_id: String,
+    input: ExternalCallerInput,
+) -> Result<ExternalCallerView, IpcError> {
+    run_blocking(state, move |app| app.update_external_caller(&caller_id, input)).await
+}
+
+#[tauri::command]
+pub async fn delete_external_caller(
+    state: tauri::State<'_, AppState>,
+    caller_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| app.delete_external_caller(&caller_id)).await
+}
+
+#[tauri::command]
+pub async fn set_external_caller_enabled(
+    state: tauri::State<'_, AppState>,
+    caller_id: String,
+    enabled: bool,
+) -> Result<ExternalCallerView, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_external_caller_enabled(&caller_id, enabled)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rotate_external_caller_token(
+    state: tauri::State<'_, AppState>,
+    caller_id: String,
+) -> Result<CreatedExternalCaller, IpcError> {
+    run_blocking(state, move |app| app.rotate_external_caller_token(&caller_id)).await
+}
+
+#[tauri::command]
+pub async fn revoke_external_caller_token(
+    state: tauri::State<'_, AppState>,
+    caller_id: String,
+) -> Result<ExternalCallerView, IpcError> {
+    run_blocking(state, move |app| app.revoke_external_caller_token(&caller_id)).await
+}
+
+#[tauri::command]
+pub async fn list_caller_script_permissions(
+    state: tauri::State<'_, AppState>,
+    principal_type: PrincipalType,
+    principal_id: String,
+) -> Result<Vec<CallerScriptPermission>, IpcError> {
+    run_blocking(state, move |app| {
+        app.list_caller_script_permissions(principal_type, &principal_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_caller_script_permission(
+    state: tauri::State<'_, AppState>,
+    input: CallerScriptPermissionInput,
+) -> Result<CallerScriptPermission, IpcError> {
+    run_blocking(state, move |app| app.set_caller_script_permission(input)).await
+}
+
+#[tauri::command]
+pub async fn delete_caller_script_permission(
+    state: tauri::State<'_, AppState>,
+    principal_type: PrincipalType,
+    principal_id: String,
+    registration_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.delete_caller_script_permission(principal_type, &principal_id, &registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_gateway_audit(
+    state: tauri::State<'_, AppState>,
+    query: Option<GatewayAuditQuery>,
+) -> Result<Vec<GatewayAuditRecord>, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_gateway_audit(query.unwrap_or_default())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn export_config(state: tauri::State<'_, AppState>) -> Result<Value, IpcError> {
     run_blocking(state, |app| app.export_config()).await
@@ -1669,6 +2168,11 @@ mod tests {
     use crate::application::task_service::{
         AttemptJob, Clock, ExecutorError, ExecutorOutcome, RunControl, ScriptExecutor,
     };
+    use crate::application::ai_gateway::{
+        AiGatewayError, AiGatewayErrorCode, AiProviderInput, CallerScriptPermissionInput,
+        ExternalCallerInput, GatewayAuditQuery, GatewayEntryType, GatewaySettings, ModelRouteInput,
+        ModelTarget, PrincipalType, ScriptAiPolicy,
+    };
     use crate::application::history_service::{LogPageDirection, LoggingState, LogStream};
     use crate::application::notification_router::{
         DeliveryQuery, DeliveryStatus, NotificationRouteInput, QuietHours, RouteSourceScope,
@@ -1920,13 +2424,19 @@ mod tests {
 
     struct ScriptedExecutor {
         behaviors: Mutex<HashMap<String, TaskBehavior>>,
+        last_environment: Mutex<Option<HashMap<String, String>>>,
     }
 
     impl ScriptedExecutor {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 behaviors: Mutex::new(HashMap::new()),
+                last_environment: Mutex::new(None),
             })
+        }
+
+        fn last_environment(&self) -> Option<HashMap<String, String>> {
+            self.last_environment.lock().unwrap().clone()
         }
 
         fn set_behavior(&self, task_id: &str, behavior: TaskBehavior) {
@@ -1944,6 +2454,12 @@ mod tests {
             control: Arc<RunControl>,
             on_started: &(dyn Fn() + Send + Sync),
         ) -> Result<ExecutorOutcome, ExecutorError> {
+            *self.last_environment.lock().unwrap() = Some(
+                job.environment
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            );
             let behavior = self.behaviors.lock().unwrap().remove(&job.task_id);
             on_started();
             match behavior {
@@ -1965,6 +2481,7 @@ mod tests {
     struct FakeServiceProcessShared {
         observer: ServiceProcessObserver,
         state: Arc<Mutex<FakeProcessState>>,
+        environment: HashMap<String, String>,
     }
 
     struct FakeProcessState {
@@ -2063,17 +2580,26 @@ mod tests {
                 .cloned()
                 .expect("fake service process")
         }
+
+        fn latest_environment(&self) -> Option<HashMap<String, String>> {
+            self.processes
+                .lock()
+                .unwrap()
+                .last()
+                .map(|shared| shared.environment.clone())
+        }
     }
 
     impl ServiceProcessFactory for FakeServiceFactory {
         fn launch(
             &self,
-            _spec: ServiceLaunchSpec,
+            spec: ServiceLaunchSpec,
             observer: ServiceProcessObserver,
         ) -> Result<Box<dyn ServiceProcessHandle>, String> {
             let _ = self.next_pid.fetch_add(1, Ordering::SeqCst);
             let shared = FakeServiceProcessShared {
                 observer,
+                environment: spec.environment.into_iter().collect(),
                 state: Arc::new(Mutex::new(FakeProcessState {
                     exited: false,
                     exit_code: 0,
@@ -3810,5 +4336,583 @@ mod tests {
         let storage: IpcError = NotificationRouterError::storage("disk").into();
         assert_eq!(storage.code, IpcErrorCode::Storage);
         assert_eq!(storage.detail.as_deref(), Some("storage"));
+    }
+
+    // -- AI gateway: config, providers, routes, policies, callers, audit ----
+
+    fn insert_ai_registration(env: &TestEnv, id: &str, kind: &str) {
+        env.app
+            .lifecycle()
+            .database()
+            .with_write_txn(|tx| {
+                tx.execute(
+                    "INSERT INTO registered_scripts
+                         (id, path, manifest_id, name, kind, trusted, available,
+                          created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?1, ?4, 1, 1, ?5, ?5)",
+                    params![
+                        id,
+                        format!("C:\\pm-test\\{id}"),
+                        format!("home.test.{id}"),
+                        kind,
+                        "2026-01-01T00:00:00.000Z"
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn ai_ok_reply(content: &str) -> crate::infrastructure::channels::HttpResponse {
+        crate::infrastructure::channels::HttpResponse {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-cmd",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+            })
+            .to_string(),
+        }
+    }
+
+    #[test]
+    fn ai_gateway_configuration_and_audit_commands_round_trip() {
+        let env = TestEnv::new("ai-gateway");
+        insert_ai_registration(&env, "reg-ai", "task");
+
+        // Gateway settings default off, loopback locked, port validated.
+        let defaults = env.app.get_gateway_settings().unwrap();
+        assert!(!defaults.enabled);
+        assert!(!defaults.auto_start);
+        assert_eq!(defaults.port, 17890);
+        assert_eq!(defaults.listen_host, "127.0.0.1");
+        let settings = env
+            .app
+            .update_gateway_settings(GatewaySettings {
+                enabled: true,
+                auto_start: true,
+                port: 18080,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap();
+        assert!(settings.enabled && settings.auto_start);
+        assert_eq!(env.app.get_gateway_settings().unwrap(), settings);
+        let status = env.app.get_gateway_status().unwrap();
+        assert_eq!(status.listen_address, "127.0.0.1:18080");
+        assert!(!status.circuit_broken);
+        let bad_settings = env
+            .app
+            .update_gateway_settings(GatewaySettings {
+                port: 80,
+                ..GatewaySettings::default()
+            })
+            .unwrap_err();
+        assert_eq!(bad_settings.code, IpcErrorCode::Validation);
+        let bad_host = env
+            .app
+            .update_gateway_settings(GatewaySettings {
+                listen_host: "0.0.0.0".into(),
+                ..GatewaySettings::default()
+            })
+            .unwrap_err();
+        assert_eq!(bad_host.code, IpcErrorCode::Validation);
+
+        // Provider CRUD with DPAPI-protected key and connectivity test.
+        let secret_key = "sk-cmd-provider-secret";
+        let mut provider_input =
+            AiProviderInput::new("Primary", "https://primary.example.test/v1");
+        provider_input.api_key = Some(secret_key.into());
+        provider_input.timeout_seconds = 45;
+        provider_input.models = vec!["gpt-4o-mini".into()];
+        let provider = env.app.create_ai_provider(provider_input.clone()).unwrap();
+        assert!(provider.has_api_key);
+        assert!(provider.credentials_redacted);
+        assert_eq!(provider.timeout_seconds, 45);
+        assert!(!serde_json::to_string(&provider).unwrap().contains(secret_key));
+        assert!(!env
+            .app
+            .export_config()
+            .unwrap()
+            .to_string()
+            .contains(secret_key));
+        assert_eq!(env.app.get_ai_provider(&provider.id).unwrap(), provider);
+        assert_eq!(env.app.list_ai_providers().unwrap().len(), 1);
+
+        env.transport.push(Ok(crate::infrastructure::channels::HttpResponse {
+            status: 200,
+            body: json!({"object": "list", "data": [{"id": "gpt-4o-mini"}]}).to_string(),
+        }));
+        let tested = env.app.test_ai_provider(&provider.id).unwrap();
+        assert!(tested.ok);
+        assert_eq!(tested.status_code, Some(200));
+        let request = env.transport.calls().pop().unwrap();
+        assert_eq!(request.url, "https://primary.example.test/v1/models");
+        assert!(request
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Authorization" && value == &format!("Bearer {secret_key}")));
+        env.transport.push(Err(TransportError::Timeout));
+        let failed_test = env.app.test_ai_provider(&provider.id).unwrap();
+        assert!(!failed_test.ok);
+        assert!(failed_test
+            .error_summary
+            .as_deref()
+            .unwrap()
+            .contains("timed out"));
+        assert!(!failed_test.error_summary.unwrap().contains(secret_key));
+
+        let provider_update =
+            AiProviderInput::new("Primary renamed", "https://primary.example.test/v1");
+        let renamed = env.app.update_ai_provider(&provider.id, provider_update).unwrap();
+        assert_eq!(renamed.name, "Primary renamed");
+        assert!(renamed.has_api_key);
+        let mut invalid_provider =
+            AiProviderInput::new("Bad", "https://primary.example.test/v1");
+        invalid_provider.api_key = Some("sk-x".into());
+        invalid_provider.clear_api_key = true;
+        let invalid = env.app.create_ai_provider(invalid_provider).unwrap_err();
+        assert_eq!(invalid.code, IpcErrorCode::Validation);
+
+        // Model route CRUD and alias conflict mapping.
+        let route_input = ModelRouteInput {
+            alias: "fast".into(),
+            enabled: true,
+            targets: vec![ModelTarget {
+                provider_id: provider.id.clone(),
+                model: "gpt-4o-mini".into(),
+            }],
+        };
+        let route = env.app.create_ai_model_route(route_input.clone()).unwrap();
+        assert_eq!(route.alias, "fast");
+        assert_eq!(route.targets, route_input.targets);
+        let duplicate = env.app.create_ai_model_route(route_input.clone()).unwrap_err();
+        assert_eq!(duplicate.code, IpcErrorCode::Conflict);
+        assert_eq!(duplicate.detail.as_deref(), Some("alias_exists"));
+        assert_eq!(env.app.get_ai_model_route(&route.id).unwrap(), route);
+        assert_eq!(env.app.list_ai_model_routes().unwrap().len(), 1);
+        let route_updated = env
+            .app
+            .update_ai_model_route(
+                &route.id,
+                ModelRouteInput {
+                    alias: "fast".into(),
+                    enabled: false,
+                    targets: route_input.targets.clone(),
+                },
+            )
+            .unwrap();
+        assert!(!route_updated.enabled);
+        env.app
+            .update_ai_model_route(
+                &route.id,
+                ModelRouteInput {
+                    alias: "fast".into(),
+                    enabled: true,
+                    targets: route_input.targets.clone(),
+                },
+            )
+            .unwrap();
+
+        // Script AI policy round trip and validation.
+        let mut policy = ScriptAiPolicy::disabled("reg-ai");
+        policy.enabled = true;
+        policy.default_model = Some("fast".into());
+        policy.allowed_models = vec!["fast".into()];
+        policy.max_concurrent_streams = 2;
+        policy.rpm_limit = 60;
+        policy.daily_request_limit = 2;
+        policy.daily_token_limit = 10_000;
+        policy.max_tokens_per_request = 256;
+        let saved_policy = env.app.save_script_ai_policy(policy).unwrap();
+        assert_eq!(env.app.get_script_ai_policy("reg-ai").unwrap(), Some(saved_policy.clone()));
+        let invalid_policy = env
+            .app
+            .save_script_ai_policy(ScriptAiPolicy {
+                enabled: true,
+                allowed_models: Vec::new(),
+                ..ScriptAiPolicy::disabled("reg-ai")
+            })
+            .unwrap_err();
+        assert_eq!(invalid_policy.code, IpcErrorCode::Validation);
+
+        // External caller lifecycle: token shown once, rotate/revoke/disable.
+        let mut caller_input = ExternalCallerInput::new("Bot");
+        caller_input.allowed_models = vec!["fast".into()];
+        caller_input.default_model = Some("fast".into());
+        caller_input.control_rpm_limit = 30;
+        let created_caller = env.app.create_external_caller(caller_input.clone()).unwrap();
+        assert!(created_caller.token.starts_with("pmx_"));
+        assert!(created_caller.caller.has_token);
+        assert!(!serde_json::to_string(&created_caller.caller)
+            .unwrap()
+            .contains(&created_caller.token));
+        assert!(!serde_json::to_string(&created_caller.caller)
+            .unwrap()
+            .contains("tokenHash"));
+        let caller_id = created_caller.caller.id.clone();
+        assert_eq!(env.app.get_external_caller(&caller_id).unwrap(), created_caller.caller);
+        assert_eq!(env.app.list_external_callers().unwrap().len(), 1);
+        let rotated = env.app.rotate_external_caller_token(&caller_id).unwrap();
+        assert_ne!(rotated.token, created_caller.token);
+        assert!(env
+            .app
+            .ai_gateway()
+            .authenticate_bearer(&created_caller.token, GatewayEntryType::AiProxy)
+            .is_err());
+        env.app
+            .ai_gateway()
+            .authenticate_bearer(&rotated.token, GatewayEntryType::AiProxy)
+            .unwrap();
+        let disabled = env.app.set_external_caller_enabled(&caller_id, false).unwrap();
+        assert!(!disabled.enabled);
+        assert!(env
+            .app
+            .ai_gateway()
+            .authenticate_bearer(&rotated.token, GatewayEntryType::AiProxy)
+            .is_err());
+        env.app.set_external_caller_enabled(&caller_id, true).unwrap();
+        let revoked = env.app.revoke_external_caller_token(&caller_id).unwrap();
+        assert!(!revoked.has_token);
+        assert_eq!(revoked.token_prefix, "");
+        let rotated_again = env.app.rotate_external_caller_token(&caller_id).unwrap();
+        env.app
+            .ai_gateway()
+            .authenticate_bearer(&rotated_again.token, GatewayEntryType::AiProxy)
+            .unwrap();
+        let updated_caller = env
+            .app
+            .update_external_caller(
+                &caller_id,
+                ExternalCallerInput {
+                    name: "Bot renamed".into(),
+                    ..caller_input.clone()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated_caller.name, "Bot renamed");
+        assert!(updated_caller.has_token);
+
+        // Capability grants.
+        assert!(env
+            .app
+            .list_caller_script_permissions(PrincipalType::ExternalCaller, &caller_id)
+            .unwrap()
+            .is_empty());
+        let permission = env
+            .app
+            .set_caller_script_permission(CallerScriptPermissionInput {
+                principal_type: PrincipalType::ExternalCaller,
+                principal_id: caller_id.clone(),
+                registration_id: "reg-ai".into(),
+                read: true,
+                trigger: true,
+                stop: false,
+            })
+            .unwrap();
+        assert!(permission.read && permission.trigger && !permission.stop);
+        assert_eq!(
+            env.app
+                .list_caller_script_permissions(PrincipalType::ExternalCaller, &caller_id)
+                .unwrap(),
+            vec![permission]
+        );
+        env.app
+            .delete_caller_script_permission(
+                PrincipalType::ExternalCaller,
+                &caller_id,
+                "reg-ai",
+            )
+            .unwrap();
+        assert!(env
+            .app
+            .list_caller_script_permissions(PrincipalType::ExternalCaller, &caller_id)
+            .unwrap()
+            .is_empty());
+
+        // Proxy audit is queryable through the command and never stores prompts.
+        let prompt_marker = "CMD-SECRET-PROMPT-MARKER";
+        env.transport.push(Ok(ai_ok_reply("cmd-reply")));
+        let run_token = env
+            .app
+            .ai_gateway()
+            .issue_run_token("reg-ai", "run-cmd")
+            .unwrap()
+            .token;
+        let response = env.app.ai_gateway().proxy_chat_completion(
+            &run_token,
+            json!({
+                "model": "fast",
+                "messages": [{"role": "user", "content": prompt_marker}]
+            }),
+        );
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.upstream_provider.as_deref(), Some("Primary renamed"));
+        let audit = env
+            .app
+            .get_gateway_audit(GatewayAuditQuery {
+                entry_type: Some(GatewayEntryType::AiProxy),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].status_code, 200);
+        assert_eq!(audit[0].principal_id, "reg-ai");
+        assert_eq!(audit[0].input_tokens, Some(3));
+        assert_eq!(audit[0].output_tokens, Some(4));
+        assert!(!serde_json::to_string(&audit).unwrap().contains(prompt_marker));
+        let errors = env
+            .app
+            .get_gateway_audit(GatewayAuditQuery {
+                only_errors: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(errors.is_empty());
+
+        // Missing/bad ids map to stable IPC errors.
+        assert_eq!(
+            env.app.get_ai_provider("missing").unwrap_err().code,
+            IpcErrorCode::NotFound
+        );
+        assert_eq!(
+            env.app.get_external_caller("missing").unwrap_err().code,
+            IpcErrorCode::NotFound
+        );
+        env.app.delete_script_ai_policy("reg-ai").unwrap();
+        assert_eq!(env.app.get_script_ai_policy("reg-ai").unwrap(), None);
+        assert_eq!(
+            env.app.delete_ai_provider(&provider.id).unwrap_err().code,
+            IpcErrorCode::Conflict
+        );
+        env.app.delete_ai_model_route(&route.id).unwrap();
+        env.app.delete_ai_provider(&provider.id).unwrap();
+        env.app.delete_external_caller(&caller_id).unwrap();
+        assert!(env.app.list_external_callers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ai_gateway_error_mapping_is_stable() {
+        let validation: IpcError = AiGatewayError::validation("bad").into();
+        assert_eq!(validation.code, IpcErrorCode::Validation);
+        assert_eq!(validation.detail.as_deref(), Some("validation"));
+        let missing: IpcError = AiGatewayError::not_found("gone").into();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+        assert_eq!(missing.detail.as_deref(), Some("not_found"));
+        let conflict: IpcError = AiGatewayError::conflict("dup").into();
+        assert_eq!(conflict.code, IpcErrorCode::Conflict);
+        assert!(conflict.retryable);
+        let forbidden: IpcError = AiGatewayError::forbidden("no").into();
+        assert_eq!(forbidden.code, IpcErrorCode::Forbidden);
+        let unauthorized: IpcError = AiGatewayError::unauthorized("who").into();
+        assert_eq!(unauthorized.code, IpcErrorCode::Forbidden);
+        assert_eq!(unauthorized.detail.as_deref(), Some("unauthorized"));
+        let credential: IpcError =
+            AiGatewayError::credential_unavailable("dpapi unavailable").into();
+        assert_eq!(credential.code, IpcErrorCode::Unavailable);
+        assert_eq!(credential.detail.as_deref(), Some("credential_unavailable"));
+        let limited: IpcError = AiGatewayError::rate_limited("slow down").into();
+        assert_eq!(limited.code, IpcErrorCode::Conflict);
+        assert_eq!(limited.detail.as_deref(), Some("rate_limited"));
+        assert!(limited.retryable);
+        let storage: IpcError = AiGatewayError::storage("disk").into();
+        assert_eq!(storage.code, IpcErrorCode::Storage);
+        let _ = AiGatewayErrorCode::Unavailable;
+    }
+
+    #[test]
+    fn ai_gateway_daily_circuit_warning_uses_activity_and_notification_pipeline() {
+        let env = TestEnv::new("ai-circuit");
+        insert_ai_registration(&env, "reg-ai", "task");
+        let provider = env
+            .app
+            .create_ai_provider(AiProviderInput::new(
+                "Primary",
+                "https://primary.example.test/v1",
+            ))
+            .unwrap();
+        env.app
+            .create_ai_model_route(ModelRouteInput {
+                alias: "fast".into(),
+                enabled: true,
+                targets: vec![ModelTarget {
+                    provider_id: provider.id.clone(),
+                    model: "gpt-4o-mini".into(),
+                }],
+            })
+            .unwrap();
+        let mut policy = ScriptAiPolicy::disabled("reg-ai");
+        policy.enabled = true;
+        policy.default_model = Some("fast".into());
+        policy.allowed_models = vec!["fast".into()];
+        policy.daily_request_limit = 1;
+        env.app.save_script_ai_policy(policy).unwrap();
+        let token = env
+            .app
+            .ai_gateway()
+            .issue_run_token("reg-ai", "run-circuit")
+            .unwrap()
+            .token;
+        let request = json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "circuit test"}]
+        });
+
+        env.transport.push(Ok(ai_ok_reply("first")));
+        assert_eq!(
+            env.app
+                .ai_gateway()
+                .proxy_chat_completion(&token, request.clone())
+                .status_code,
+            200
+        );
+        let limited = env
+            .app
+            .ai_gateway()
+            .proxy_chat_completion(&token, request.clone());
+        assert_eq!(limited.status_code, 429);
+        assert_eq!(limited.error_code.as_deref(), Some("daily_request_limit"));
+        assert!(env.app.get_gateway_status().unwrap().circuit_broken);
+
+        // Activity + notification centre receive the single daily warning.
+        let activities = env
+            .app
+            .lifecycle()
+            .database()
+            .read_json(
+                "SELECT entity_type, entity_id, kind, message, payload_json
+                 FROM activities WHERE entity_type = 'notify' ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(activities.len(), 1);
+        let payload = activities[0]["payload_json"].as_str().unwrap();
+        assert!(payload.contains("AI gateway daily quota circuit broken"));
+        assert!(payload.contains("\"level\":\"warning\""));
+        let page = env
+            .app
+            .get_notifications(NotificationQuery {
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0].title.contains("AI gateway daily quota"));
+        assert_eq!(page.items[0].level, crate::application::read_models::ActivitySeverity::Warning);
+
+        // Further breaches in the same day do not spam Activity/notifications.
+        let again = env
+            .app
+            .ai_gateway()
+            .proxy_chat_completion(&token, request);
+        assert_eq!(again.status_code, 429);
+        let activities_after = env
+            .app
+            .lifecycle()
+            .database()
+            .read_json(
+                "SELECT COUNT(*) AS n FROM activities WHERE entity_type = 'notify'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(activities_after[0]["n"], 1);
+    }
+
+    #[test]
+    fn task_and_service_runs_inject_ai_token_and_revoke_on_exit() {
+        let env = TestEnv::new("ai-run-inject");
+        env.app
+            .update_gateway_settings(GatewaySettings {
+                enabled: true,
+                auto_start: false,
+                port: 18081,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap();
+        let provider = env
+            .app
+            .create_ai_provider(AiProviderInput::new(
+                "Primary",
+                "https://primary.example.test/v1",
+            ))
+            .unwrap();
+        env.app
+            .create_ai_model_route(ModelRouteInput {
+                alias: "fast".into(),
+                enabled: true,
+                targets: vec![ModelTarget {
+                    provider_id: provider.id.clone(),
+                    model: "gpt-4o-mini".into(),
+                }],
+            })
+            .unwrap();
+        let gateway = env.app.ai_gateway();
+
+        // Task run: token injected into PM_AI_* env only, revoked on exit.
+        let task_package = TempPackage::task("ai-task");
+        let (task_registration, _task_id) =
+            env.register_task(&task_package, OverlapPolicy::Skip);
+        let mut task_policy = ScriptAiPolicy::disabled(&task_registration);
+        task_policy.enabled = true;
+        task_policy.default_model = Some("fast".into());
+        task_policy.allowed_models = vec!["fast".into()];
+        env.app.save_script_ai_policy(task_policy).unwrap();
+        env.app.run_task(&task_registration, None, None).unwrap();
+        let task_env = wait_until("task executor environment", || {
+            env.executor
+                .last_environment()
+                .filter(|values| values.contains_key("PM_AI_TOKEN"))
+        });
+        assert_eq!(task_env["PM_AI_BASE_URL"], "http://127.0.0.1:18081/v1");
+        assert_eq!(task_env["PM_AI_DEFAULT_MODEL"], "fast");
+        let task_token = task_env["PM_AI_TOKEN"].clone();
+        assert!(task_token.starts_with("pmai_"));
+        wait_until("task run token revoked", || {
+            (gateway.active_run_token_count() == 0).then_some(())
+        });
+        assert_eq!(
+            gateway
+                .authenticate_bearer(&task_token, GatewayEntryType::AiProxy)
+                .unwrap_err()
+                .detail
+                .as_deref(),
+            Some("token_revoked")
+        );
+
+        // Service run: token injected at launch and revoked on stop.
+        let service_package = TempPackage::service("ai-service");
+        let service_registration =
+            env.register_service(&service_package, ServicePolicy::default());
+        let mut service_policy = ScriptAiPolicy::disabled(&service_registration);
+        service_policy.enabled = true;
+        service_policy.default_model = Some("fast".into());
+        service_policy.allowed_models = vec!["fast".into()];
+        env.app.save_script_ai_policy(service_policy).unwrap();
+        env.app.start_service(&service_registration).unwrap();
+        let service_env = wait_until("service launch environment", || {
+            env.factory
+                .latest_environment()
+                .filter(|values| values.contains_key("PM_AI_TOKEN"))
+        });
+        assert_eq!(service_env["PM_AI_BASE_URL"], "http://127.0.0.1:18081/v1");
+        assert_eq!(service_env["PM_AI_DEFAULT_MODEL"], "fast");
+        let service_token = service_env["PM_AI_TOKEN"].clone();
+        assert!(service_token.starts_with("pmai_"));
+        gateway
+            .authenticate_bearer(&service_token, GatewayEntryType::AiProxy)
+            .unwrap();
+        env.app.stop_service(&service_registration).unwrap();
+        wait_until("service run token revoked", || {
+            (gateway.active_run_token_count() == 0).then_some(())
+        });
+        assert_eq!(
+            gateway
+                .authenticate_bearer(&service_token, GatewayEntryType::AiProxy)
+                .unwrap_err()
+                .detail
+                .as_deref(),
+            Some("token_revoked")
+        );
     }
 }
