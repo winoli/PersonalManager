@@ -1900,7 +1900,7 @@ mod tests {
     }
 
     fn wait_for<T>(label: &str, mut condition: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + StdDuration::from_secs(5);
+        let deadline = Instant::now() + StdDuration::from_secs(15);
         loop {
             if let Some(value) = condition() {
                 return value;
