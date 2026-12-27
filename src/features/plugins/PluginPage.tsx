@@ -24,6 +24,7 @@ import { formatDateTime, isoTitle, t, type MessageKey } from '@/i18n'
 
 import { validateDevUiUrl } from './bridge'
 import { usePluginHost } from './PluginHostContext'
+import { pluginRunWarnings } from '@/components/pages/protocolModel'
 import { PluginSlotHost } from './PluginSlotHost'
 
 const SLOT_GROUPS: readonly { slot: PluginSlotKind; label: MessageKey }[] = [
@@ -449,9 +450,54 @@ export function PluginManagePage({ registrationId }: { registrationId: string })
         )}
       </Section>
 
+      <Section title={t('protocol.title')}>
+        {!port?.listPluginActionRuns ? (
+          <p className="pm-page__text">{t('protocol.pluginNotWired')}</p>
+        ) : resource.runs.length === 0 ? (
+          <p className="pm-page__text">{t('protocol.pluginNoRuns')}</p>
+        ) : (
+          <PluginProtocolDiagnostics runs={resource.runs} />
+        )}
+      </Section>
+
       <div className="pm-page__actions">
         <ActionButton onClick={() => navigate(`/dashboard`)}>{t('page.goDashboard')}</ActionButton>
       </div>
+    </div>
+  )
+}
+
+/** 按动作运行展示真实协议警告；没有任何警告时给诚实空态。 */
+function PluginProtocolDiagnostics({ runs }: { runs: readonly PluginActionRunView[] }) {
+  const groups = pluginRunWarnings(runs)
+  if (groups.length === 0) {
+    return <p className="pm-page__text">{t('protocol.pluginEmpty')}</p>
+  }
+  return (
+    <div className="pm-stack pm-stack--tight">
+      <p className="pm-page__stateText">{t('protocol.rawNote')}</p>
+      <ul className="pm-list">
+        {groups.map((group) => (
+          <li
+            key={group.runId}
+            className="pm-list__row pm-stack pm-stack--tight"
+            aria-label={t('plugin.manage.runRowLabel', { runId: group.runId })}
+          >
+            <div className="pm-row pm-row--wrap">
+              <Mono>{group.runId}</Mono>
+              <span className="pm-meta">{group.actionId}</span>
+            </div>
+            {group.warnings.map((warning, index) => (
+              <div className="pm-stack pm-stack--tight" key={`${warning.key}-${index}`}>
+                <div className="pm-row pm-row--wrap">
+                  {warning.code ? <StatusBadge label={warning.code} tone="warning" /> : null}
+                </div>
+                <p className="pm-page__text">{warning.message}</p>
+              </div>
+            ))}
+          </li>
+        ))}
+      </ul>
     </div>
   )
 }

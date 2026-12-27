@@ -7,6 +7,7 @@ import type { AttemptDto, ExecutionDetail } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
 import { attemptLabel, attemptTone, failureLabel } from './labels'
+import { ProtocolDiagnostics } from './ProtocolDiagnostics'
 import { StructuredEvents } from './StructuredEvents'
 import { formatSpan } from './time'
 import { ActionButton, KeyValueList, Mono, StatusBadge, type KeyValueItem } from './ui'
@@ -135,6 +136,7 @@ export function ExecutionDetailView({
       </div>
 
       <StructuredEvents events={detail.structuredEvents} />
+      <ProtocolDiagnostics warnings={detail.protocolWarnings} />
     </div>
   )
 }
