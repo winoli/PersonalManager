@@ -5,12 +5,18 @@ const listenMock = vi.hoisted(() => vi.fn())
 const clientMocks = vi.hoisted(() => ({
   applyConfigImport: vi.fn(),
   cancelQueuedRequest: vi.fn(),
+  createNotificationChannel: vi.fn(),
+  createNotificationRoute: vi.fn(),
+  deleteNotificationChannel: vi.fn(),
+  deleteNotificationRoute: vi.fn(),
   deleteTaskSchedule: vi.fn(),
   exportConfig: vi.fn(),
   getActivityPage: vi.fn(),
   getDashboard: vi.fn(),
   getExecutionDetail: vi.fn(),
   getExecutionHistory: vi.fn(),
+  getNotificationDeliveries: vi.fn(),
+  getQuietHours: vi.fn(),
   getRequestDetail: vi.fn(),
   getRunLogPage: vi.fn(),
   getServiceDetail: vi.fn(),
@@ -20,6 +26,8 @@ const clientMocks = vi.hoisted(() => ({
   getTaskDetail: vi.fn(),
   getTaskRequestHistory: vi.fn(),
   getTaskSchedule: vi.fn(),
+  listNotificationChannels: vi.fn(),
+  listNotificationRoutes: vi.fn(),
   precheckRegistration: vi.fn(),
   previewConfigImport: vi.fn(),
   previewTaskSchedule: vi.fn(),
@@ -34,6 +42,10 @@ const clientMocks = vi.hoisted(() => ({
   stopTaskExecutions: vi.fn(),
   tailRunLog: vi.fn(),
   tailServiceLog: vi.fn(),
+  testNotificationChannel: vi.fn(),
+  updateNotificationChannel: vi.fn(),
+  updateNotificationRoute: vi.fn(),
+  updateQuietHours: vi.fn(),
   updateServicePolicy: vi.fn(),
   updateTaskPolicy: vi.fn(),
 }))
@@ -292,6 +304,120 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
     })
     clientMocks.saveTaskSchedule.mockRejectedValueOnce(failure)
     await expect(port.saveTaskSchedule('t1', spec, true)).rejects.toBe(failure)
+  })
+
+  it('通知渠道、路由、投递与免打扰方法调用对应 client 函数并透传参数', async () => {
+    const port = createPagesClientPort()
+    const channelInput = {
+      name: '运维 Webhook',
+      type: 'webhook' as const,
+      params: { url: 'https://hooks.example.test/ops' },
+      credentials: { token: 'secret-token' },
+      timeoutSeconds: 10,
+      rateLimitPerMinute: 20,
+      followQuietHours: true,
+    }
+    const channelView = {
+      id: 'ch-1',
+      name: '运维 Webhook',
+      type: 'webhook' as const,
+      enabled: true,
+      params: { url: 'https://hooks.example.test/ops' },
+      timeoutSeconds: 10,
+      rateLimitPerMinute: 20,
+      followQuietHours: true,
+      builtIn: false,
+      hasCredentials: true,
+      credentialsRedacted: true as const,
+      createdAt: '2026-12-26T01:02:03.000Z',
+      updatedAt: '2026-12-26T01:02:03.000Z',
+    }
+    const routeInput = {
+      name: '告警转发',
+      enabled: true,
+      sortOrder: 10,
+      sourceScope: 'tasks' as const,
+      sourceRegistrationIds: [],
+      minLevel: 'warning' as const,
+      targetChannelIds: ['ch-1'],
+    }
+    const routeView = {
+      id: 'route-1',
+      ...routeInput,
+      builtIn: false,
+      createdAt: '2026-12-26T01:02:03.000Z',
+      updatedAt: '2026-12-26T01:02:03.000Z',
+    }
+    const deliveries = [
+      {
+        id: 1,
+        channelId: 'ch-1',
+        channelType: 'webhook' as const,
+        sourceKey: 'task:t1',
+        level: 'error' as const,
+        title: '任务失败',
+        status: 'failed' as const,
+        attempts: 2,
+        httpStatus: 503,
+        errorSummary: 'HTTP 503',
+        startedAt: '2026-12-26T01:02:03.000Z',
+        finishedAt: '2026-12-26T01:02:04.000Z',
+        durationMs: 1000,
+      },
+    ]
+    const testResult = {
+      ok: false,
+      status: 'failed' as const,
+      attempts: 2,
+      httpStatus: 503,
+      errorSummary: 'HTTP 503',
+      deliveryId: 1,
+      channelId: 'ch-1',
+    }
+    const quiet = { enabled: true, start: '22:00', end: '07:00', allowError: true }
+    clientMocks.listNotificationChannels.mockResolvedValue([channelView])
+    clientMocks.createNotificationChannel.mockResolvedValue(channelView)
+    clientMocks.updateNotificationChannel.mockResolvedValue(channelView)
+    clientMocks.deleteNotificationChannel.mockResolvedValue(undefined)
+    clientMocks.testNotificationChannel.mockResolvedValue(testResult)
+    clientMocks.listNotificationRoutes.mockResolvedValue([routeView])
+    clientMocks.createNotificationRoute.mockResolvedValue(routeView)
+    clientMocks.updateNotificationRoute.mockResolvedValue(routeView)
+    clientMocks.deleteNotificationRoute.mockResolvedValue(undefined)
+    clientMocks.getNotificationDeliveries.mockResolvedValue(deliveries)
+    clientMocks.getQuietHours.mockResolvedValue(quiet)
+    clientMocks.updateQuietHours.mockResolvedValue(quiet)
+
+    await expect(port.listNotificationChannels()).resolves.toEqual([channelView])
+    expect(clientMocks.listNotificationChannels).toHaveBeenCalledWith()
+    await expect(port.createNotificationChannel(channelInput)).resolves.toEqual(channelView)
+    expect(clientMocks.createNotificationChannel).toHaveBeenCalledWith(channelInput)
+    await expect(port.updateNotificationChannel('ch-1', channelInput)).resolves.toEqual(channelView)
+    expect(clientMocks.updateNotificationChannel).toHaveBeenCalledWith('ch-1', channelInput)
+    await expect(port.deleteNotificationChannel('ch-1')).resolves.toBeUndefined()
+    expect(clientMocks.deleteNotificationChannel).toHaveBeenCalledWith('ch-1')
+    await expect(port.testNotificationChannel('ch-1')).resolves.toEqual(testResult)
+    expect(clientMocks.testNotificationChannel).toHaveBeenCalledWith('ch-1')
+
+    await expect(port.listNotificationRoutes()).resolves.toEqual([routeView])
+    expect(clientMocks.listNotificationRoutes).toHaveBeenCalledWith()
+    await expect(port.createNotificationRoute(routeInput)).resolves.toEqual(routeView)
+    expect(clientMocks.createNotificationRoute).toHaveBeenCalledWith(routeInput)
+    await expect(port.updateNotificationRoute('route-1', routeInput)).resolves.toEqual(routeView)
+    expect(clientMocks.updateNotificationRoute).toHaveBeenCalledWith('route-1', routeInput)
+    await expect(port.deleteNotificationRoute('route-1')).resolves.toBeUndefined()
+    expect(clientMocks.deleteNotificationRoute).toHaveBeenCalledWith('route-1')
+
+    await expect(port.getNotificationDeliveries()).resolves.toEqual(deliveries)
+    expect(clientMocks.getNotificationDeliveries).toHaveBeenLastCalledWith({})
+    const query = { channelId: 'ch-1', status: 'failed' as const, limit: 20 }
+    await expect(port.getNotificationDeliveries(query)).resolves.toEqual(deliveries)
+    expect(clientMocks.getNotificationDeliveries).toHaveBeenLastCalledWith(query)
+
+    await expect(port.getQuietHours()).resolves.toEqual(quiet)
+    expect(clientMocks.getQuietHours).toHaveBeenCalledWith()
+    await expect(port.updateQuietHours(quiet)).resolves.toEqual(quiet)
+    expect(clientMocks.updateQuietHours).toHaveBeenCalledWith(quiet)
   })
 
   it('错误原样抛出（不重试、不包装）', async () => {

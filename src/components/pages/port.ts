@@ -20,7 +20,15 @@ import type {
   LogPage,
   LogPageQuery,
   LogTailQuery,
+  NotificationChannelInput,
+  NotificationChannelView,
+  NotificationDeliveryQuery,
+  NotificationDeliveryRecord,
+  NotificationRoute,
+  NotificationRouteInput,
+  NotificationTestResult,
   PrecheckResult,
+  QuietHours,
   RegisterPackageRequest,
   RegisterPackageResult,
   RequestHistoryItem,
@@ -67,6 +75,24 @@ export interface PagesPort {
   exportConfig(): Promise<ConfigExportDocument>
   previewConfigImport(content: string): Promise<ConfigImportPreview>
   applyConfigImport(request: ConfigImportApplyRequest): Promise<ConfigImportResult>
+  // 设置页 · 通知渠道、路由规则、投递记录与免打扰（均经真实 IPC；凭据只写不回显）
+  listNotificationChannels(): Promise<NotificationChannelView[]>
+  createNotificationChannel(input: NotificationChannelInput): Promise<NotificationChannelView>
+  updateNotificationChannel(
+    channelId: string,
+    input: NotificationChannelInput,
+  ): Promise<NotificationChannelView>
+  deleteNotificationChannel(channelId: string): Promise<void>
+  testNotificationChannel(channelId: string): Promise<NotificationTestResult>
+  listNotificationRoutes(): Promise<NotificationRoute[]>
+  createNotificationRoute(input: NotificationRouteInput): Promise<NotificationRoute>
+  updateNotificationRoute(routeId: string, input: NotificationRouteInput): Promise<NotificationRoute>
+  deleteNotificationRoute(routeId: string): Promise<void>
+  getNotificationDeliveries(
+    query?: NotificationDeliveryQuery,
+  ): Promise<NotificationDeliveryRecord[]>
+  getQuietHours(): Promise<QuietHours>
+  updateQuietHours(quietHours: QuietHours): Promise<QuietHours>
   // 任务计划与任务 / 服务策略（管理写入；不会启动或停止任何脚本、服务）
   previewTaskSchedule(spec: ScheduleSpec, count?: number | null): Promise<TaskSchedulePreview>
   getTaskSchedule(registrationId: string): Promise<TaskScheduleSnapshot | null>

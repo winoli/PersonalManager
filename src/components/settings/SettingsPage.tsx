@@ -1,6 +1,6 @@
 /**
- * 设置页（doc/04 §4.7）：外观（主题与密度）+ 配置导入导出 + 其余待接入分组说明。
- * 配置导入导出通过注入的 `PagesPort` 调用真实 IPC；未注入端口时明确说明不可用。
+ * 设置页（doc/04 §4.7）：外观（主题与密度）+ 通知与多渠道路由 + 配置导入导出 + 其余待接入分组说明。
+ * 所有读写通过注入的 `PagesPort` 调用真实 IPC；未注入端口时明确说明不可用。
  */
 import { AppearanceControls } from '@/components/AppearanceControls'
 import type { PagesPort } from '@/components/pages/port'
@@ -10,6 +10,7 @@ import { t } from '@/i18n'
 
 import { ConfigExportPanel } from './ConfigExportPanel'
 import { ConfigImportWizard } from './ConfigImportWizard'
+import { NotificationSettings } from './NotificationSettings'
 
 export interface SettingsPageProps {
   appearance: AppearanceController
@@ -24,6 +25,21 @@ export function SettingsPage({ appearance, port, onConfigApplied }: SettingsPage
       <p className="pm-page__lead">{t('settings.pageDescription')}</p>
 
       <AppearanceControls appearance={appearance} variant="page" />
+
+      <section
+        className="pm-settings__section pm-settings__notifications"
+        aria-labelledby="pm-settings-notifications-title"
+      >
+        <h2 id="pm-settings-notifications-title" className="pm-page__sectionTitle">
+          {t('settings.notificationsTitle')}
+        </h2>
+        <p className="pm-page__text">{t('settings.notificationsLead')}</p>
+        {port ? (
+          <NotificationSettings port={port} />
+        ) : (
+          <InlineNotice tone="info">{t('notify.notConnected')}</InlineNotice>
+        )}
+      </section>
 
       <section
         className="pm-settings__section pm-settings__config"
