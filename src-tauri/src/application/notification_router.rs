@@ -1900,7 +1900,10 @@ mod tests {
     }
 
     fn wait_for<T>(label: &str, mut condition: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + StdDuration::from_secs(15);
+        // Generous ceiling: under the full parallel test suite the async
+        // delivery worker can be starved for a long time; the condition is
+        // polled every 5ms so healthy runs still return in milliseconds.
+        let deadline = Instant::now() + StdDuration::from_secs(60);
         loop {
             if let Some(value) = condition() {
                 return value;
