@@ -1,0 +1,560 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 ui.blocks event (PMSP 1.2)",
+  "description": "Declarative ui.blocks event (doc/03 §26, doc/external plugin protocol §5). Only valid when negotiated protocolVersion >= 1.2. Semantic checks that JSON Schema cannot express: total blocks per view <= 100, single event <= 64 KiB, unique form field keys, select option value uniqueness, min <= max, chart values length equals labels length and finite numbers, pie single non-negative series, media path authorization and artifact ordering, and the Rust-layer action permission matrix (self actionId, capabilities + target ACL, host.open, allowedInputRoots).",
+  "type": "object",
+  "required": ["type", "blocks"],
+  "properties": {
+    "type": { "const": "ui.blocks" },
+    "sectionId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "default": "default"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["append", "replace"],
+      "default": "append"
+    },
+    "blocks": {
+      "type": "array",
+      "maxItems": 50,
+      "items": { "$ref": "#/$defs/block" }
+    },
+    "eventId": {
+      "type": "string"
+    }
+  },
+  "allOf": [
+    {
+      "description": "mode replace allows [] to clear a section; append (or omitted mode) requires 1..50 blocks.",
+      "if": {
+        "properties": { "mode": { "const": "replace" } },
+        "required": ["mode"]
+      },
+      "then": {
+        "properties": { "blocks": { "minItems": 0 } }
+      },
+      "else": {
+        "properties": { "blocks": { "minItems": 1 } }
+      }
+    }
+  ],
+  "$defs": {
+    "block": {
+      "oneOf": [
+        { "$ref": "#/$defs/headingBlock" },
+        { "$ref": "#/$defs/textBlock" },
+        { "$ref": "#/$defs/markdownBlock" },
+        { "$ref": "#/$defs/alertBlock" },
+        { "$ref": "#/$defs/kvBlock" },
+        { "$ref": "#/$defs/statsBlock" },
+        { "$ref": "#/$defs/tableBlock" },
+        { "$ref": "#/$defs/chartBlock" },
+        { "$ref": "#/$defs/mediaGalleryBlock" },
+        { "$ref": "#/$defs/formBlock" },
+        { "$ref": "#/$defs/actionsBlock" }
+      ]
+    },
+    "headingBlock": {
+      "type": "object",
+      "required": ["kind", "level", "text"],
+      "properties": {
+        "kind": { "const": "heading" },
+        "level": { "type": "integer", "enum": [1, 2, 3] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "textBlock": {
+      "type": "object",
+      "required": ["kind", "text"],
+      "properties": {
+        "kind": { "const": "text" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "tone": { "enum": ["default", "muted", "success", "warning", "error"] }
+      }
+    },
+    "markdownBlock": {
+      "type": "object",
+      "required": ["kind", "content"],
+      "properties": {
+        "kind": { "const": "markdown" },
+        "content": { "type": "string", "minLength": 1, "maxLength": 8000 }
+      }
+    },
+    "alertBlock": {
+      "type": "object",
+      "required": ["kind", "level", "message"],
+      "properties": {
+        "kind": { "const": "alert" },
+        "level": { "enum": ["info", "warning", "error", "success"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1000 }
+      }
+    },
+    "kvBlock": {
+      "type": "object",
+      "required": ["kind", "items"],
+      "properties": {
+        "kind": { "const": "kv" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["label", "value"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "value": { "type": ["string", "number", "boolean", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "statsBlock": {
+      "type": "object",
+      "required": ["kind", "items"],
+      "properties": {
+        "kind": { "const": "stats" },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["label", "value"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "value": { "type": ["string", "number"] },
+              "unit": { "type": "string", "minLength": 1, "maxLength": 16 },
+              "tone": { "enum": ["default", "success", "warning", "error", "info"] }
+            }
+          }
+        }
+      }
+    },
+    "tableBlock": {
+      "type": "object",
+      "required": ["kind", "columns", "rows"],
+      "properties": {
+        "kind": { "const": "table" },
+        "searchable": { "type": "boolean" },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": ["key", "label"],
+            "properties": {
+              "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "align": { "enum": ["left", "center", "right"] }
+            }
+          }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 500,
+          "items": {
+            "type": "object",
+            "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+          }
+        }
+      },
+      "description": "Column key uniqueness and row cell keys corresponding to declared columns are semantic checks; cells are rendered as plain text."
+    },
+    "chartBlock": {
+      "type": "object",
+      "required": ["kind", "chartType", "labels", "series"],
+      "properties": {
+        "kind": { "const": "chart" },
+        "chartType": { "enum": ["line", "bar", "pie"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "labels": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+        },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["name", "values"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "values": {
+                "type": "array",
+                "items": { "type": "number" }
+              }
+            }
+          }
+        }
+      },
+      "description": "values.length === labels.length, finite numbers, and pie single non-negative series are semantic checks."
+    },
+    "mediaGalleryBlock": {
+      "type": "object",
+      "required": ["kind", "items"],
+      "properties": {
+        "kind": { "const": "media-gallery" },
+        "columns": { "type": "integer", "enum": [2, 3, 4] },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 60,
+          "items": {
+            "type": "object",
+            "required": ["mediaType", "path"],
+            "properties": {
+              "mediaType": { "enum": ["image", "video"] },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32767,
+                "pattern": "^[A-Za-z]:[\\\\/]",
+                "description": "Local drive absolute path; UNC/device paths are rejected. Requires media.read and allowed roots/artifact checks at runtime."
+              },
+              "label": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "caption": { "type": "string", "minLength": 1, "maxLength": 300 }
+            }
+          }
+        }
+      }
+    },
+    "formBlock": {
+      "type": "object",
+      "required": ["kind", "formId", "fields", "onSubmit"],
+      "properties": {
+        "kind": { "const": "form" },
+        "formId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "submitLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/inputField" }
+        },
+        "onSubmit": { "$ref": "#/$defs/formOnSubmit" }
+      }
+    },
+    "formOnSubmit": {
+      "type": "object",
+      "required": ["kind", "targetId"],
+      "properties": {
+        "kind": { "enum": ["invoke_action", "run_task"] },
+        "targetId": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "invoke_action" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "targetId": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "run_task" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "targetId": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 128,
+                "pattern": "^[a-z0-9][a-z0-9._-]*$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "actionsBlock": {
+      "type": "object",
+      "required": ["kind", "items"],
+      "properties": {
+        "kind": { "const": "actions" },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "required": ["label", "action"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1, "maxLength": 40 },
+              "variant": { "enum": ["primary", "secondary", "ghost", "danger"] },
+              "action": { "$ref": "#/$defs/action" }
+            }
+          }
+        }
+      }
+    },
+    "action": {
+      "oneOf": [
+        { "$ref": "#/$defs/invokeAction" },
+        { "$ref": "#/$defs/runTaskAction" },
+        { "$ref": "#/$defs/openViewAction" },
+        { "$ref": "#/$defs/copyTextAction" },
+        { "$ref": "#/$defs/openUrlAction" }
+      ]
+    },
+    "invokeAction": {
+      "type": "object",
+      "required": ["kind", "actionId"],
+      "properties": {
+        "kind": { "const": "invoke_action" },
+        "actionId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "payload": { "type": "object" }
+      },
+      "description": "Host enforces plugin-only emitter with actions permission and an actionId declared in that plugin's own manifest.actions."
+    },
+    "runTaskAction": {
+      "type": "object",
+      "required": ["kind", "targetId"],
+      "properties": {
+        "kind": { "const": "run_task" },
+        "targetId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "inputs": { "type": "object" }
+      },
+      "description": "Host enforces capabilities permission + target trigger ACL, InputValidator, allowedInputRoots and no UNC/device paths; trigger source is recorded as plugin."
+    },
+    "openViewAction": {
+      "type": "object",
+      "required": ["kind", "viewId"],
+      "properties": {
+        "kind": { "const": "open_view" },
+        "viewId": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$" }
+      },
+      "description": "Only views contributed by the emitter itself; no cross-plugin navigation."
+    },
+    "copyTextAction": {
+      "type": "object",
+      "required": ["kind", "text"],
+      "properties": {
+        "kind": { "const": "copy_text" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 16384 }
+      },
+      "description": "Plain text copy, max 16 KiB (byte length is a runtime check)."
+    },
+    "openUrlAction": {
+      "type": "object",
+      "required": ["kind", "url"],
+      "properties": {
+        "kind": { "const": "open_url" },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^https?://"
+        }
+      },
+      "description": "http/https only; emitter requires host.open permission and the URL is revalidated on click."
+    },
+    "inputField": {
+      "type": "object",
+      "required": ["key", "label", "type"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+        },
+        "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "type": {
+          "enum": ["string", "text", "number", "boolean", "select", "file", "directory"]
+        },
+        "description": { "type": "string", "maxLength": 300 },
+        "required": { "type": "boolean" },
+        "secret": { "type": "boolean" },
+        "default": {},
+        "minLength": { "type": "integer", "minimum": 0 },
+        "maxLength": { "type": "integer", "minimum": 0 },
+        "pattern": { "type": "string", "maxLength": 256 },
+        "placeholder": { "type": "string", "maxLength": 120 },
+        "integer": { "type": "boolean" },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": "number", "exclusiveMinimum": 0 },
+        "unit": { "type": "string", "maxLength": 16 },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["label", "value"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "value": { "type": "string", "minLength": 1, "maxLength": 128 }
+            }
+          }
+        },
+        "mustExist": { "type": "boolean" },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 16,
+            "pattern": "^\\.[A-Za-z0-9]+$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "enum": ["string", "text"] } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": { "type": "string" },
+              "secret": { "type": "boolean" },
+              "minLength": { "type": "integer", "minimum": 0, "maximum": 32768 },
+              "maxLength": { "type": "integer", "minimum": 0, "maximum": 32768 }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": { "secret": { "const": true } },
+                  "required": ["secret"]
+                },
+                "then": { "not": { "required": ["default"] } }
+              }
+            ]
+          },
+          "else": {
+            "properties": { "secret": { "const": false } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "string" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "maxLength": { "type": "integer", "minimum": 0, "maximum": 4096 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "text" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "maxLength": { "type": "integer", "minimum": 0, "maximum": 32768 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "number" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": { "type": "number" },
+              "integer": { "type": "boolean" },
+              "min": { "type": "number" },
+              "max": { "type": "number" },
+              "step": { "type": "number", "exclusiveMinimum": 0 },
+              "unit": { "type": "string", "maxLength": 16 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "boolean" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": { "default": { "type": "boolean" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "select" } },
+            "required": ["type"]
+          },
+          "then": {
+            "required": ["options"],
+            "properties": {
+              "default": { "type": "string" },
+              "options": { "type": "array", "minItems": 1, "maxItems": 50 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "file" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32767,
+                "pattern": "^[A-Za-z]:[\\\\/]"
+              },
+              "mustExist": { "type": "boolean" },
+              "extensions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 16,
+                  "pattern": "^\\.[A-Za-z0-9]+$"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "directory" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32767,
+                "pattern": "^[A-Za-z]:[\\\\/]"
+              },
+              "mustExist": { "type": "boolean" }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

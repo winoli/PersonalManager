@@ -1,0 +1,109 @@
+/* ==========================================================================
+   Cyberpunk 2077（方案 A，深色基线）— doc/04 §2、§9.2–§9.5
+   只覆盖颜色、阴影、日志字阶与状态/日志扩展令牌；布局与字阶共用 tokens.css。
+   ========================================================================== */
+
+:root[data-theme="cyberpunk-2077"] {
+  color-scheme: dark;
+
+  --font-log-size: 14px;
+  --font-log-line: 22px;
+
+  /* 基础颜色（§9.2） */
+  --bg-canvas: #0d0e17;
+  --bg-sidebar: #090a10;
+  --bg-surface: #141726;
+  --bg-surface-hover: #1d2238;
+  --bg-elevated: #191d30;
+  --bg-input: #0b0d14;
+  --bg-log: #0b0d14;
+
+  --border-subtle: #232a42;
+  --border-default: #2f3959;
+  --border-strong: #465680;
+  --border-control: #63789e;
+
+  --text-primary: #e6f1ff;
+  --text-secondary: #a3b8d4;
+  --text-muted: #7f95b5;
+  --text-disabled: #4b5875;
+
+  --accent-primary: #fcee0a;
+  --accent-hover: #fff44f;
+  --accent-pressed: #d9c700;
+  --accent-foreground: #090a10;
+  --accent-soft: rgba(252, 238, 10, 0.12);
+
+  --focus-ring-inner: #0d0e17;
+  --focus-ring-outer: #00f0ff;
+  --selection: rgba(0, 240, 255, 0.26);
+
+  /* 语义颜色（§9.3） */
+  --status-running: #00f0ff;
+  --status-ready: #19f08a;
+  --status-success: #19f08a;
+  --status-waiting: #c77dff;
+  --status-warning: #ff9e2c;
+  --status-attention: var(--status-warning);
+  --status-stopping: #ff7849;
+  --status-error: #ff2a6d;
+  --status-unavailable: #7f95b5;
+  --status-idle: var(--status-unavailable);
+  --status-info: #38b6ff;
+
+  --status-running-text: var(--status-running);
+  --status-ready-text: var(--status-ready);
+  --status-success-text: var(--status-success);
+  --status-waiting-text: var(--status-waiting);
+  --status-warning-text: var(--status-warning);
+  --status-attention-text: var(--status-warning-text);
+  --status-stopping-text: var(--status-stopping);
+  --status-error-text: #ff5c8d;
+  --status-unavailable-text: var(--status-unavailable);
+  --status-idle-text: var(--status-unavailable-text);
+  --status-info-text: var(--status-info);
+
+  --status-running-soft: rgba(0, 240, 255, 0.11);
+  --status-ready-soft: rgba(25, 240, 138, 0.11);
+  --status-success-soft: rgba(25, 240, 138, 0.11);
+  --status-waiting-soft: rgba(199, 125, 255, 0.12);
+  --status-warning-soft: rgba(255, 158, 44, 0.12);
+  --status-attention-soft: var(--status-warning-soft);
+  --status-stopping-soft: rgba(255, 120, 73, 0.12);
+  --status-error-soft: rgba(255, 42, 109, 0.13);
+  --status-unavailable-soft: rgba(127, 149, 181, 0.12);
+  --status-idle-soft: var(--status-unavailable-soft);
+  --status-info-soft: rgba(56, 182, 255, 0.12);
+
+  /* 组件表现（§9.4） */
+  --button-secondary-bg: transparent;
+  --shadow-popover: 0 6px 20px rgba(0, 0, 0, 0.62);
+  --shadow-dialog: 0 12px 36px rgba(0, 0, 0, 0.72);
+  --shadow-button-secondary: none;
+
+  /* 日志配色（§9.5） */
+  --log-stdout: #c8d8ec;
+  --log-stderr: #ff5c8d;
+  --log-timestamp: #849aba;
+  --log-protocol: #00f0ff;
+  --log-warning: #ff9e2c;
+  --log-row-hover: rgba(0, 240, 255, 0.07);
+  --log-row-current: rgba(252, 238, 10, 0.14);
+  --log-search-hit: rgba(252, 238, 10, 0.22);
+}
+
+/* 外观设置中的主题预览色块（组件令牌，只用于预览，不参与实际界面配色）。 */
+[data-theme-preview="cyberpunk-2077"] {
+  --preview-canvas: #0d0e17;
+  --preview-surface: #141726;
+  --preview-border: #2f3959;
+  --preview-accent: #fcee0a;
+  --preview-text: #e6f1ff;
+}
+
+[data-theme-preview="system"] {
+  --preview-canvas-dark: #0d0e17;
+  --preview-surface-dark: #141726;
+  --preview-border-dark: #2f3959;
+  --preview-accent-dark: #fcee0a;
+}

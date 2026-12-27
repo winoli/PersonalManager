@@ -1,0 +1,421 @@
+/* ==========================================================================
+   共享设计令牌与基础样式（doc/04 §8、§12）
+   - 只定义与主题无关的字阶、间距、尺寸、圆角、图标与动效；
+   - 颜色、阴影、日志字阶与日志/状态扩展令牌由两套主题文件赋值；
+   - Sarasa Mono SC 以本地 woff2 随包分发，禁止远程字体源。
+   ========================================================================== */
+
+@font-face {
+  font-family: "Sarasa Mono SC";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../assets/fonts/SarasaMonoSC-Regular.woff2") format("woff2");
+}
+
+:root {
+  /* 字体栈（§8.1、§12） */
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "Sarasa Mono SC", "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+
+  /* 字阶（字号 / 行高 / 字重） */
+  --font-body-size: 14px;
+  --font-body-line: 21px;
+  --font-body-weight: 400;
+  --font-compact-size: 13px;
+  --font-compact-line: 20px;
+  --font-compact-weight: 400;
+  --font-control-size: 13px;
+  --font-control-line: 20px;
+  --font-control-weight: 500;
+  --font-caption-size: 12px;
+  --font-caption-line: 18px;
+  --font-caption-weight: 400;
+  --font-badge-size: 12px;
+  --font-badge-line: 16px;
+  --font-badge-weight: 500;
+  --font-section-size: 16px;
+  --font-section-line: 24px;
+  --font-section-weight: 600;
+  --font-page-title-size: 20px;
+  --font-page-title-line: 28px;
+  --font-page-title-weight: 600;
+  --font-metric-size: 28px;
+  --font-metric-line: 34px;
+  --font-metric-weight: 600;
+  /* --font-log-size / --font-log-line 由各主题赋值（§2）。 */
+
+  /* 间距（4 px 主网格，§8.2） */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* 布局与控件尺寸（§8.2.1、§12） */
+  --control-sm: 32px;
+  --control-md: 34px;
+  --row-sm: 34px;
+  --row-md: 40px;
+  --row-height: var(--row-md);
+  --sidebar-width: 240px;
+  --sidebar-collapsed-width: 64px;
+  --sidebar-item-height: 32px;
+  --toolbar-height: 48px;
+
+  /* 圆角层级（§8.2.2） */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  /* 图标（§8.3） */
+  --icon-status: 14px;
+  --icon-control: 16px;
+  --icon-nav: 18px;
+  --icon-stroke: 1.75px;
+  --icon-gap: 6px;
+
+  /* 动效（§8.4） */
+  --motion-fast: 120ms;
+  --motion-normal: 180ms;
+}
+
+/* 密度仅驱动行高，不改变正文字阶（§4.7）。 */
+:root[data-density="comfortable"] {
+  --row-height: var(--row-md);
+}
+
+:root[data-density="compact"] {
+  --row-height: var(--row-sm);
+}
+
+/* --------------------------------------------------------------------------
+   基础重置
+   -------------------------------------------------------------------------- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+html {
+  background: var(--bg-canvas);
+  color-scheme: light;
+}
+
+:root[data-appearance="dark"] {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--font-body-size);
+  line-height: var(--font-body-line);
+  font-weight: var(--font-body-weight);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+ol,
+ul {
+  margin: 0;
+}
+
+ol,
+ul {
+  padding: 0;
+  list-style: none;
+}
+
+::selection {
+  background: var(--selection);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* --------------------------------------------------------------------------
+   焦点（§8.5、§9.4、§10.4）
+   不依赖浏览器默认蓝色；由 data-focus-style 分派两种焦点表现。
+   -------------------------------------------------------------------------- */
+
+:root[data-focus-style="dual-ring"] :focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 2px var(--focus-ring-inner),
+    0 0 0 4px var(--focus-ring-outer);
+}
+
+:root[data-focus-style="outline-glow"] :focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset, 2px);
+}
+
+/* 输入类控件：Cyberpunk 双环；Notion 实线 outline + 3px 输入辉光环。 */
+:root[data-focus-style="dual-ring"] .pm-input:focus-visible,
+:root[data-focus-style="dual-ring"] .pm-select:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--focus-ring-inner),
+    0 0 0 4px var(--focus-ring-outer);
+}
+
+:root[data-focus-style="outline-glow"] .pm-input:focus-visible,
+:root[data-focus-style="outline-glow"] .pm-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px var(--focus-input-glow);
+}
+
+/* --------------------------------------------------------------------------
+   通用工具
+   -------------------------------------------------------------------------- */
+
+.pm-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.pm-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-skeleton {
+  border-radius: var(--radius-sm);
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface-hover) 0%,
+    var(--border-subtle) 50%,
+    var(--bg-surface-hover) 100%
+  );
+  background-size: 200% 100%;
+  animation: pm-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes pm-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes pm-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.pm-spin {
+  animation: pm-spin 0.9s linear infinite;
+}
+
+/* 状态图标着色：始终配合形状与文案，不能只靠颜色表达（§5.2）。 */
+.pm-status-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--icon-status);
+  height: var(--icon-status);
+  color: var(--text-muted);
+}
+
+.pm-status-glyph[data-status="running"] {
+  color: var(--status-running);
+}
+
+.pm-status-glyph[data-status="stopping"] {
+  color: var(--status-stopping);
+}
+
+.pm-status-glyph[data-status="waiting"] {
+  color: var(--status-waiting);
+}
+
+.pm-status-glyph[data-status="attention"] {
+  color: var(--status-attention);
+}
+
+.pm-status-glyph[data-status="unavailable"] {
+  color: var(--status-unavailable);
+}
+
+.pm-status-glyph[data-status="idle"] {
+  color: var(--status-idle);
+}
+
+.pm-status-glyph[data-status="ready"] {
+  color: var(--status-ready);
+}
+
+.pm-status-glyph[data-status="error"] {
+  color: var(--status-error);
+}
+
+/* 状态徽标（§5.2、§10.4：高 20 px，左右 6 px，圆角 radius-sm，字阶 --font-badge-*）。 */
+.pm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--font-badge-size);
+  line-height: var(--font-badge-line);
+  font-weight: var(--font-badge-weight);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pm-badge[data-tone="info"] {
+  background: var(--status-info-soft);
+  color: var(--status-info-text);
+}
+
+.pm-badge[data-tone="running"] {
+  background: var(--status-running-soft);
+  color: var(--status-running-text);
+}
+
+.pm-badge[data-tone="success"] {
+  background: var(--status-success-soft);
+  color: var(--status-success-text);
+}
+
+.pm-badge[data-tone="warning"] {
+  background: var(--status-warning-soft);
+  color: var(--status-warning-text);
+}
+
+.pm-badge[data-tone="error"] {
+  background: var(--status-error-soft);
+  color: var(--status-error-text);
+}
+
+.pm-badge[data-tone="waiting"] {
+  background: var(--status-waiting-soft);
+  color: var(--status-waiting-text);
+}
+
+.pm-badge[data-tone="neutral"] {
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+}
+
+/* --------------------------------------------------------------------------
+   高对比度：退化到系统色（§8.6）
+   -------------------------------------------------------------------------- */
+
+@media (forced-colors: active) {
+  :root[data-theme] {
+    --bg-canvas: Canvas;
+    --bg-sidebar: Canvas;
+    --bg-surface: Canvas;
+    --bg-surface-hover: Canvas;
+    --bg-elevated: Canvas;
+    --bg-input: Canvas;
+    --bg-log: Canvas;
+    --border-subtle: CanvasText;
+    --border-default: CanvasText;
+    --border-strong: CanvasText;
+    --border-control: ButtonText;
+    --text-primary: CanvasText;
+    --text-secondary: CanvasText;
+    --text-muted: CanvasText;
+    --text-disabled: GrayText;
+    --accent-primary: Highlight;
+    --accent-hover: Highlight;
+    --accent-pressed: Highlight;
+    --accent-foreground: HighlightText;
+    --accent-soft: Canvas;
+    --selection: Highlight;
+    --log-stdout: CanvasText;
+    --log-stderr: CanvasText;
+    --log-timestamp: CanvasText;
+    --log-protocol: CanvasText;
+    --log-warning: CanvasText;
+    --log-row-hover: Canvas;
+    --log-row-current: Highlight;
+    --log-search-hit: Highlight;
+    --shadow-popover: none;
+    --shadow-dialog: none;
+    --shadow-button-secondary: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
+    box-shadow: none !important;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   减少动态效果（§8.4）
+   -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

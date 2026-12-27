@@ -1,0 +1,110 @@
+/* ==========================================================================
+   Notion / Linear（方案 B，浅色基线）— doc/04 §2、§10.2–§10.5
+   只覆盖颜色、阴影、日志字阶与状态/日志扩展令牌；布局与字阶共用 tokens.css。
+   ========================================================================== */
+
+:root[data-theme="notion-linear"] {
+  color-scheme: light;
+
+  --font-log-size: 13px;
+  --font-log-line: 20px;
+
+  /* 基础颜色（§10.2） */
+  --bg-canvas: #f7f7f5;
+  --bg-sidebar: #f3f3f1;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #efefec;
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --bg-log: #fafaf9;
+
+  --border-subtle: #e8e8e5;
+  --border-default: #d7d7d2;
+  --border-strong: #b7b7b0;
+  --border-control: #898983;
+
+  --text-primary: #202020;
+  --text-secondary: #52525b;
+  --text-muted: #686863;
+  --text-disabled: #a8a8a2;
+
+  --accent-primary: #5965c7;
+  --accent-hover: #505bb8;
+  --accent-pressed: #454fa3;
+  --accent-foreground: #ffffff;
+  --accent-soft: #eceefa;
+
+  --focus-ring: #5965c7;
+  --focus-ring-offset: 2px;
+  --focus-input-glow: rgba(89, 101, 199, 0.22);
+  --selection: #dde1f7;
+
+  /* 语义颜色（§10.3） */
+  --status-running: #3972d6;
+  --status-ready: #2e8b57;
+  --status-success: #2e8b57;
+  --status-waiting: #7c5cbe;
+  --status-warning: #b7791f;
+  --status-attention: var(--status-warning);
+  --status-stopping: #c76624;
+  --status-error: #d14343;
+  --status-unavailable: #8a8a85;
+  --status-idle: var(--status-unavailable);
+  --status-info: #2563a6;
+
+  --status-running-text: #2b5caa;
+  --status-ready-text: #246b45;
+  --status-success-text: #246b45;
+  --status-waiting-text: #62419a;
+  --status-warning-text: #855a0b;
+  --status-attention-text: var(--status-warning-text);
+  --status-stopping-text: #9a4a16;
+  --status-error-text: #a92f2f;
+  --status-unavailable-text: #676762;
+  --status-idle-text: var(--status-unavailable-text);
+  --status-info-text: #1f5486;
+
+  --status-running-soft: #eaf1fc;
+  --status-ready-soft: #eaf6ef;
+  --status-success-soft: #eaf6ef;
+  --status-waiting-soft: #f1ecfa;
+  --status-warning-soft: #fbf3e3;
+  --status-attention-soft: var(--status-warning-soft);
+  --status-stopping-soft: #faeee6;
+  --status-error-soft: #fbeaea;
+  --status-unavailable-soft: #efefed;
+  --status-idle-soft: var(--status-unavailable-soft);
+  --status-info-soft: #eaf2f8;
+
+  /* 组件表现（§10.4） */
+  --button-secondary-bg: #ffffff;
+  --shadow-popover: 0 8px 24px rgba(32, 32, 32, 0.1), 0 2px 6px rgba(32, 32, 32, 0.05);
+  --shadow-dialog: 0 24px 64px rgba(32, 32, 32, 0.16), 0 6px 20px rgba(32, 32, 32, 0.08);
+  --shadow-button-secondary: 0 1px 1px rgba(32, 32, 32, 0.05);
+
+  /* 日志配色（§10.5） */
+  --log-stdout: #3f3f46;
+  --log-stderr: #a92f2f;
+  --log-timestamp: #6c6c66;
+  --log-protocol: #1f5486;
+  --log-warning: #855a0b;
+  --log-row-hover: #f1f1ef;
+  --log-row-current: #eceefa;
+  --log-search-hit: #f7e9a8;
+}
+
+/* 外观设置中的主题预览色块（组件令牌，只用于预览，不参与实际界面配色）。 */
+[data-theme-preview="notion-linear"] {
+  --preview-canvas: #f7f7f5;
+  --preview-surface: #ffffff;
+  --preview-border: #d7d7d2;
+  --preview-accent: #5965c7;
+  --preview-text: #202020;
+}
+
+[data-theme-preview="system"] {
+  --preview-canvas-light: #f7f7f5;
+  --preview-surface-light: #ffffff;
+  --preview-border-light: #d7d7d2;
+  --preview-accent-light: #5965c7;
+}

@@ -1,0 +1,579 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 runtime context",
+  "description": "context.json written by the client before starting a process (doc/03 §7, §23, §28-30). protocolVersion is the negotiated Core result, not a copy of the manifest target. The oneOf branches keep task, service and plugin-action contexts mutually exclusive; trigger kinds, caller shape and negotiated/inputs/aiGateway/requestId availability are gated by the negotiated protocol version. Semantic checks (sessionId == runId, format 1.3 request identity mapping, action payload <= 64 KiB, caller never carries authentication secrets) are enforced by the host.",
+  "type": "object",
+  "required": [
+    "protocolVersion",
+    "clientVersion",
+    "registrationId",
+    "packageId",
+    "kind",
+    "runId",
+    "trigger",
+    "startedAt",
+    "locale",
+    "timeZone",
+    "paths",
+    "cancellation"
+  ],
+  "properties": {
+    "protocolVersion": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+$",
+      "description": "Negotiated Core version for this run, e.g. \"1.0\" / \"1.1\" / \"1.2\" / \"1.3\"."
+    },
+    "clientVersion": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "registrationId": {
+      "$ref": "#/$defs/uuid"
+    },
+    "packageId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["task", "service", "plugin"]
+    },
+    "runId": {
+      "$ref": "#/$defs/uuid"
+    },
+    "execution": {
+      "$ref": "#/$defs/execution"
+    },
+    "service": {
+      "$ref": "#/$defs/service"
+    },
+    "action": {
+      "$ref": "#/$defs/action"
+    },
+    "trigger": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "scheduledAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Only present for schedule-triggered tasks; UTC RFC 3339."
+        },
+        "caller": {
+          "$ref": "#/$defs/caller"
+        }
+      }
+    },
+    "inputs": {
+      "$ref": "#/$defs/inputs"
+    },
+    "aiGateway": {
+      "$ref": "#/$defs/aiGateway"
+    },
+    "negotiated": {
+      "$ref": "#/$defs/negotiated"
+    },
+    "startedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "locale": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "timeZone": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "IANA time zone ID, e.g. Asia/Shanghai."
+    },
+    "paths": {
+      "type": "object",
+      "required": ["packageDir", "runDir", "logDir", "cancelFile"],
+      "properties": {
+        "packageDir": { "type": "string", "minLength": 1 },
+        "runDir": { "type": "string", "minLength": 1 },
+        "logDir": { "type": "string", "minLength": 1 },
+        "cancelFile": { "type": "string", "minLength": 1 }
+      }
+    },
+    "cancellation": {
+      "type": "object",
+      "required": ["gracePeriodSeconds"],
+      "properties": {
+        "gracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "Core >= 1.3 requires negotiated; older Core must not carry it.",
+      "if": {
+        "properties": { "protocolVersion": { "$ref": "#/$defs/protocolGe13" } },
+        "required": ["protocolVersion"]
+      },
+      "then": {
+        "required": ["negotiated"],
+        "properties": {
+          "negotiated": { "$ref": "#/$defs/negotiated" }
+        }
+      },
+      "else": {
+        "properties": { "negotiated": false }
+      }
+    },
+    {
+      "description": "inputs is only allowed once negotiated protocol >= 1.1.",
+      "if": { "required": ["inputs"] },
+      "then": {
+        "properties": {
+          "protocolVersion": { "$ref": "#/$defs/protocolGe11" }
+        }
+      }
+    },
+    {
+      "description": "aiGateway is only allowed once negotiated protocol >= 1.1.",
+      "if": { "required": ["aiGateway"] },
+      "then": {
+        "properties": {
+          "protocolVersion": { "$ref": "#/$defs/protocolGe11" }
+        }
+      }
+    },
+    {
+      "description": "api/mcp/plugin triggers require protocol >= 1.1.",
+      "if": {
+        "properties": { "protocolVersion": { "$ref": "#/$defs/protocolGe11" } },
+        "required": ["protocolVersion"]
+      },
+      "then": {},
+      "else": {
+        "properties": {
+          "trigger": {
+            "properties": {
+              "type": { "not": { "enum": ["api", "mcp", "plugin"] } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Plugin trigger requires protocol >= 1.2.",
+      "if": {
+        "properties": { "protocolVersion": { "$ref": "#/$defs/protocolGe12" } },
+        "required": ["protocolVersion"]
+      },
+      "then": {},
+      "else": {
+        "properties": {
+          "trigger": {
+            "properties": {
+              "type": { "not": { "const": "plugin" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Protocol >= 1.2 callers include type; 1.0/1.1 callers only have id and name.",
+      "if": {
+        "properties": { "protocolVersion": { "$ref": "#/$defs/protocolGe12" } },
+        "required": ["protocolVersion"]
+      },
+      "then": {
+        "properties": {
+          "trigger": {
+            "properties": {
+              "caller": { "required": ["id", "name", "type"] }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "trigger": {
+            "properties": {
+              "caller": {
+                "properties": { "type": false }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "oneOf": [
+    {
+      "description": "Task context: requires execution, forbids service/action, task trigger set, inputs allowed when protocol >= 1.1.",
+      "properties": {
+        "kind": { "const": "task" },
+        "trigger": { "$ref": "#/$defs/taskTrigger" },
+        "service": false,
+        "action": false,
+        "inputs": { "$ref": "#/$defs/inputs" },
+        "execution": { "$ref": "#/$defs/execution" }
+      },
+      "required": ["execution"],
+      "allOf": [
+        {
+          "description": "Core >= 1.3 task executions carry requestId; older contexts do not add it.",
+          "if": {
+            "properties": { "protocolVersion": { "$ref": "#/$defs/protocolGe13" } },
+            "required": ["protocolVersion"]
+          },
+          "then": {
+            "properties": {
+              "execution": {
+                "required": ["requestId"],
+                "properties": {
+                  "requestId": { "$ref": "#/$defs/opaqueId" }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "execution": {
+                "properties": { "requestId": false }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "description": "Service context: requires service, forbids execution/action/inputs, service trigger set.",
+      "properties": {
+        "kind": { "const": "service" },
+        "trigger": { "$ref": "#/$defs/serviceTrigger" },
+        "execution": false,
+        "action": false,
+        "inputs": false,
+        "service": { "$ref": "#/$defs/service" }
+      },
+      "required": ["service"]
+    },
+    {
+      "description": "Plugin action context: protocol >= 1.2, fixed plugin-action trigger, requires action, forbids execution/service/inputs.",
+      "properties": {
+        "kind": { "const": "plugin" },
+        "protocolVersion": { "$ref": "#/$defs/protocolGe12" },
+        "trigger": { "$ref": "#/$defs/pluginActionTrigger" },
+        "execution": false,
+        "service": false,
+        "inputs": false,
+        "action": { "$ref": "#/$defs/action" }
+      },
+      "required": ["action"]
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "opaqueId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "Host-generated opaque request/execution identifier, e.g. req_A."
+    },
+    "protocolGe11": {
+      "type": "string",
+      "pattern": "^(?:1\\.0*(?:[1-9]|[1-9]\\d+)|(?:[2-9]|[1-9]\\d+)\\.\\d+)$"
+    },
+    "protocolGe12": {
+      "type": "string",
+      "pattern": "^(?:1\\.0*(?:[2-9]|[1-9]\\d+)|(?:[2-9]|[1-9]\\d+)\\.\\d+)$"
+    },
+    "protocolGe13": {
+      "type": "string",
+      "pattern": "^(?:1\\.0*(?:[3-9]|[1-9]\\d+)|(?:[2-9]|[1-9]\\d+)\\.\\d+)$"
+    },
+    "caller": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._:-]+$",
+          "description": "Stable callerId for external callers, or manifest.id (or plugin:<manifest.id> when downgraded to 1.1) for plugins."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "type": {
+          "type": "string",
+          "enum": ["external_caller", "plugin"],
+          "description": "PMSP 1.2+: distinguishes external callers from local plugins. Never carries authentication secrets."
+        }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "required": ["id", "attempt"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "requestId": {
+          "$ref": "#/$defs/opaqueId",
+          "description": "Core >= 1.3 task executions only."
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "required": ["sessionId", "recoveryChainId", "restartAttempt"],
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/uuid",
+          "description": "Equal to top-level runId for the same process session (semantic check)."
+        },
+        "recoveryChainId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "restartAttempt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "required": ["id", "slot", "payload", "targetRegistrationId"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "slot": {
+          "type": "string",
+          "pattern": "^(?:(?:sidebarPage|dashboardWidget|detailTab|detailAction):[A-Za-z0-9_-]{1,64}|iframe:(?:sidebarPage|dashboardWidget|detailTab):[A-Za-z0-9_-]{1,64})$",
+          "description": "sidebarPage:<id>, dashboardWidget:<id>, detailTab:<id>, detailAction:<id> or iframe:<slotType>:<id>."
+        },
+        "payload": {
+          "type": "object",
+          "description": "Call payload object (max 64 KiB, checked by the host)."
+        },
+        "targetRegistrationId": {
+          "type": ["string", "null"],
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "description": "Target registration ID in detail tab/action contexts; null otherwise."
+        }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean"]
+      },
+      "description": "Runtime input values after normalization/default filling. Omitted values are absent (never null); string/text/select/file/directory -> string, number -> number, boolean -> boolean."
+    },
+    "aiGateway": {
+      "type": "object",
+      "required": ["baseUrl", "allowedModels"],
+      "properties": {
+        "baseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "defaultModel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "allowedModels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      },
+      "description": "Optional local AI gateway context; authentication token is only provided via PM_AI_TOKEN env var and never embedded here."
+    },
+    "negotiated": {
+      "type": "object",
+      "required": ["core", "capabilities", "missingOptional"],
+      "properties": {
+        "core": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+$"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 96,
+            "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)+@[0-9]+\\.[0-9]+$"
+          }
+        },
+        "missingOptional": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 96,
+            "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)+@[0-9]+\\.[0-9]+$"
+          }
+        }
+      },
+      "description": "Core >= 1.3 negotiation result: matched capabilities carry actual versions; missingOptional keeps original optional declarations."
+    },
+    "taskTrigger": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["manual", "schedule", "api", "mcp", "plugin"]
+        },
+        "scheduledAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "caller": {
+          "$ref": "#/$defs/caller"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "const": "schedule" } },
+            "required": ["type"]
+          },
+          "then": {
+            "required": ["scheduledAt"],
+            "properties": {
+              "scheduledAt": { "type": "string", "format": "date-time" },
+              "caller": false
+            }
+          },
+          "else": {
+            "properties": { "scheduledAt": false }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "enum": ["api", "mcp", "plugin"] } },
+            "required": ["type"]
+          },
+          "then": { "required": ["caller"] },
+          "else": { "properties": { "caller": false } }
+        },
+        {
+          "if": {
+            "properties": { "type": { "enum": ["api", "mcp"] } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "caller": {
+                "properties": { "type": { "const": "external_caller" } }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "plugin" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "caller": {
+                "required": ["id", "name", "type"],
+                "properties": { "type": { "const": "plugin" } }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "serviceTrigger": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["manual", "auto-start", "restart", "api", "mcp", "plugin"]
+        },
+        "scheduledAt": false,
+        "caller": {
+          "$ref": "#/$defs/caller"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "enum": ["api", "mcp", "plugin"] } },
+            "required": ["type"]
+          },
+          "then": { "required": ["caller"] },
+          "else": { "properties": { "caller": false } }
+        },
+        {
+          "if": {
+            "properties": { "type": { "enum": ["api", "mcp"] } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "caller": {
+                "properties": { "type": { "const": "external_caller" } }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "plugin" } },
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "caller": {
+                "required": ["id", "name", "type"],
+                "properties": { "type": { "const": "plugin" } }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "pluginActionTrigger": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "plugin-action" },
+        "caller": false,
+        "scheduledAt": false
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 notify event",
+  "description": "notify event (doc/03 §16).",
+  "type": "object",
+  "required": ["type", "level", "title", "message"],
+  "properties": {
+    "type": { "const": "notify" },
+    "level": {
+      "type": "string",
+      "enum": ["info", "warning", "error"]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+    },
+    "eventId": {
+      "type": "string"
+    }
+  }
+}

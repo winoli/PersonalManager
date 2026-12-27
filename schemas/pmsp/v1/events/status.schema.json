@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PMSP v1 status event",
+  "description": "status event (doc/03 §11). Unknown optional fields within the same major version are ignored.",
+  "type": "object",
+  "required": ["type", "message"],
+  "properties": {
+    "type": { "const": "status" },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+    },
+    "phase": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Stable machine-readable phase identifier."
+    },
+    "eventId": {
+      "type": "string"
+    }
+  }
+}
