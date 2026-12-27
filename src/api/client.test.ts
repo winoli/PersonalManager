@@ -5,7 +5,12 @@ import { invoke } from '@tauri-apps/api/core'
 import {
   IpcErrorException,
   applyConfigImport,
+  archiveRegistration,
+  bindPluginService,
+  cancelPluginAction,
   cancelQueuedRequest,
+  clearPluginKv,
+  controlPluginService,
   createAiModelRoute,
   createAiProvider,
   createExternalCaller,
@@ -33,6 +38,10 @@ import {
   getGatewayStatus,
   getNotificationDeliveries,
   getNotificationPage,
+  getPluginContributions,
+  getPluginKvUsage,
+  getPluginPackageDetail,
+  getPluginThemeCatalog,
   getQuietHours,
   getRequestDetail,
   getRunLogPage,
@@ -51,6 +60,8 @@ import {
   listExternalCallers,
   listNotificationChannels,
   listNotificationRoutes,
+  listPluginActionRuns,
+  listPluginServiceDependencies,
   markNotificationIdsRead,
   markNotificationsRead,
   parseIpcError,
@@ -58,6 +69,7 @@ import {
   previewConfigImport,
   previewTaskSchedule,
   registerPackage,
+  reloadPlugin,
   restartService,
   revokeExternalCallerToken,
   rotateExternalCallerToken,
@@ -67,8 +79,16 @@ import {
   searchShell,
   setCallerScriptPermission,
   setExternalCallerEnabled,
+  setPluginActionConcurrency,
+  setPluginAuthorizedTargets,
+  setPluginDevUiUrl,
+  setPluginMediaRoots,
+  setPluginPermissions,
+  setPluginSlotEnabled,
+  setPluginWidgetOrder,
   setTaskScheduleEnabled,
   startGateway,
+  startPluginAction,
   startService,
   stopExecution,
   stopGateway,
@@ -88,7 +108,9 @@ import {
   updateQuietHours,
   updateServicePolicy,
   updateTaskPolicy,
+  unbindPluginService,
 } from './client'
+import type { PluginReloadRequest, StartPluginActionRequest } from './client'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 
@@ -663,6 +685,162 @@ describe('typed Tauri client', () => {
       code: 'internal',
       message: 'ipc transport closed',
       retryable: false,
+    })
+  })
+
+  it('binds plugin hosting commands with camelCase payloads and typed results', async () => {
+    invokeMock.mockResolvedValue({ registrationId: 'plugin-1' })
+
+    await getPluginPackageDetail('plugin-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_package_detail', {
+      registrationId: 'plugin-1',
+    })
+
+    await setPluginSlotEnabled('plugin-1', 'sidebarPages', 'main', false)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_slot_enabled', {
+      registrationId: 'plugin-1',
+      slot: 'sidebarPages',
+      slotId: 'main',
+      enabled: false,
+    })
+
+    await setPluginWidgetOrder('plugin-1', ['recent', 'stats'])
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_widget_order', {
+      registrationId: 'plugin-1',
+      order: ['recent', 'stats'],
+    })
+
+    await setPluginPermissions('plugin-1', ['actions', 'notify'], true)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_permissions', {
+      registrationId: 'plugin-1',
+      permissions: ['actions', 'notify'],
+      confirmed: true,
+    })
+
+    await setPluginAuthorizedTargets('plugin-1', [
+      { slotId: 'tab', manifestIds: ['task-a'], kinds: [] },
+    ])
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_authorized_targets', {
+      registrationId: 'plugin-1',
+      targets: [{ slotId: 'tab', manifestIds: ['task-a'], kinds: [] }],
+    })
+
+    await setPluginMediaRoots('plugin-1', ['D:\\Media'])
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_media_roots', {
+      registrationId: 'plugin-1',
+      roots: ['D:\\Media'],
+    })
+
+    await setPluginDevUiUrl('plugin-1', 'http://127.0.0.1:5173')
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_dev_ui_url', {
+      registrationId: 'plugin-1',
+      devUiUrl: 'http://127.0.0.1:5173',
+    })
+
+    await setPluginActionConcurrency('plugin-1', 2)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_action_concurrency', {
+      registrationId: 'plugin-1',
+      limit: 2,
+    })
+
+    const reloadRequest: PluginReloadRequest = {
+      registrationId: 'plugin-1',
+      trustConfirmed: true,
+      approveAuthorizationChanges: true,
+      clearKvOnDowngrade: false,
+    }
+    await reloadPlugin(reloadRequest)
+    expect(invokeMock).toHaveBeenLastCalledWith('reload_plugin', { request: reloadRequest })
+
+    await listPluginActionRuns('plugin-1', 20)
+    expect(invokeMock).toHaveBeenLastCalledWith('list_plugin_action_runs', {
+      registrationId: 'plugin-1',
+      limit: 20,
+    })
+
+    const actionRequest: StartPluginActionRequest = {
+      registrationId: 'plugin-1',
+      actionId: 'act',
+      slot: 'sidebarPage:main',
+      payload: { query: 'x' },
+    }
+    await startPluginAction(actionRequest)
+    expect(invokeMock).toHaveBeenLastCalledWith('start_plugin_action', {
+      request: actionRequest,
+    })
+
+    await cancelPluginAction('run-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('cancel_plugin_action', { runId: 'run-1' })
+
+    await getPluginKvUsage('plugin-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_kv_usage', {
+      registrationId: 'plugin-1',
+    })
+
+    await clearPluginKv('plugin-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('clear_plugin_kv', {
+      registrationId: 'plugin-1',
+    })
+
+    await getPluginThemeCatalog()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_theme_catalog', undefined)
+
+    await getPluginContributions('task-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_contributions', {
+      registrationId: 'task-1',
+    })
+
+    await listPluginServiceDependencies('plugin-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('list_plugin_service_dependencies', {
+      registrationId: 'plugin-1',
+    })
+
+    await bindPluginService('plugin-1', 'service-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('bind_plugin_service', {
+      registrationId: 'plugin-1',
+      serviceRegistrationId: 'service-1',
+    })
+
+    await unbindPluginService('plugin-1', 'service-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('unbind_plugin_service', {
+      registrationId: 'plugin-1',
+      serviceRegistrationId: 'service-1',
+    })
+
+    await controlPluginService('plugin-1', 'service-1', 'restart', true)
+    expect(invokeMock).toHaveBeenLastCalledWith('control_plugin_service', {
+      registrationId: 'plugin-1',
+      serviceRegistrationId: 'service-1',
+      action: 'restart',
+      confirmed: true,
+    })
+
+    await archiveRegistration('plugin-1', true)
+    expect(invokeMock).toHaveBeenLastCalledWith('archive_registration', {
+      registrationId: 'plugin-1',
+      clearKv: true,
+    })
+  })
+
+  it('preserves structured plugin error data through IpcErrorException', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'conflict',
+      message: 'reload expands authorization',
+      detail: 'authorization_confirmation_required',
+      retryable: false,
+      data: { addedPermissions: ['notify'], removedPermissions: [] },
+    })
+    const error = await reloadPlugin({ registrationId: 'plugin-1' }).catch(
+      (caught: unknown) => caught,
+    )
+    expect(error).toBeInstanceOf(IpcErrorException)
+    const typed = error as IpcErrorException
+    expect(typed.code).toBe('conflict')
+    expect(typed.detail).toBe('authorization_confirmation_required')
+    expect(typed.data).toEqual({ addedPermissions: ['notify'], removedPermissions: [] })
+    expect(typed.toJSON().data).toEqual({
+      addedPermissions: ['notify'],
+      removedPermissions: [],
     })
   })
 

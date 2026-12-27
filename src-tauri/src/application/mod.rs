@@ -5,6 +5,8 @@ pub mod history_service;
 pub mod inputs;
 pub mod management_service;
 pub mod notification_router;
+pub mod plugin_kv;
+pub mod plugins;
 pub mod read_models;
 pub mod registration_service;
 pub mod request_repository;

@@ -41,6 +41,7 @@ pub enum RegistrationErrorCode {
     RegistrationArchived,
     IdentityChanged,
     ActiveRuns,
+    AuthorizationConfirmationRequired,
     InvalidPolicy,
     Storage,
 }
@@ -54,7 +55,7 @@ pub struct RegistrationError {
 }
 
 impl RegistrationError {
-    fn new(code: RegistrationErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: RegistrationErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -63,7 +64,7 @@ impl RegistrationError {
         }
     }
 
-    fn storage(error: DbError) -> Self {
+    pub(crate) fn storage(error: DbError) -> Self {
         Self::new(RegistrationErrorCode::Storage, error.to_string())
     }
 
@@ -276,6 +277,8 @@ impl RegisterRequest {
     }
 }
 
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictInfo {
     pub registration_id: String,
@@ -324,15 +327,15 @@ pub struct RegistrationRecord {
     pub service_definition_id: Option<String>,
 }
 
-struct PreparedPackage {
-    canonical_path: String,
-    manifest: Manifest,
-    negotiated_core: String,
-    capabilities: Vec<String>,
-    missing_optional: Vec<String>,
-    snapshot: String,
-    fingerprint: String,
-    negotiation_summary: String,
+pub(crate) struct PreparedPackage {
+    pub(crate) canonical_path: String,
+    pub(crate) manifest: Manifest,
+    pub(crate) negotiated_core: String,
+    pub(crate) capabilities: Vec<String>,
+    pub(crate) missing_optional: Vec<String>,
+    pub(crate) snapshot: String,
+    pub(crate) fingerprint: String,
+    pub(crate) negotiation_summary: String,
 }
 
 const RECORD_COLUMNS: &str = "r.id, r.path, r.manifest_id, r.name, r.version, r.kind,
@@ -359,6 +362,21 @@ impl<'a> RegistrationService<'a> {
 
     pub fn with_host(db: &'a Database, host: HostSupport) -> Self {
         Self { db, host }
+    }
+
+    pub(crate) fn db(&self) -> &'a Database {
+        self.db
+    }
+
+    pub(crate) fn prepare_candidate(
+        &self,
+        directory: &Path,
+    ) -> Result<PreparedPackage, RegistrationError> {
+        prepare_package(directory, &self.host)
+    }
+
+    pub(crate) fn host(&self) -> &HostSupport {
+        &self.host
     }
 
     /// Validate a candidate directory without writing anything: manifest
@@ -457,6 +475,7 @@ impl<'a> RegistrationService<'a> {
             .display_name
             .clone()
             .unwrap_or_else(|| manifest.name.clone());
+        let plugin_columns = crate::application::plugins::initial_plugin_columns(manifest);
 
         self.write_txn(|tx| {
             if let Some(conflict) =
@@ -494,9 +513,11 @@ impl<'a> RegistrationService<'a> {
                      (id, path, manifest_id, name, version, kind, protocol_version,
                       manifest_json, trusted, auto_start, available, package_generation,
                       package_fingerprint, negotiation_summary, authorization_revision,
-                      kv_version, removed_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, 1, 1, ?10, ?11, 0, 1,
-                         NULL, ?12, ?12)",
+                      kv_version, contributions_json, permissions_json, enabled_slots_json,
+                      widget_order_json, authorized_targets_json, allowed_media_roots_json,
+                      dev_ui_url, action_concurrency_limit, removed_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, 1, 1, ?10, ?11, 0, ?12,
+                         ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, NULL, ?20, ?20)",
                 params![
                     id,
                     prepared.canonical_path,
@@ -509,6 +530,14 @@ impl<'a> RegistrationService<'a> {
                     bool_to_i64(auto_start),
                     prepared.fingerprint,
                     prepared.negotiation_summary,
+                    plugin_columns.kv_version,
+                    plugin_columns.contributions_json,
+                    plugin_columns.permissions_json,
+                    plugin_columns.enabled_slots_json,
+                    plugin_columns.widget_order_json,
+                    plugin_columns.authorized_targets_json,
+                    plugin_columns.allowed_media_roots_json,
+                    plugin_columns.dev_ui_url,
                     ts,
                 ],
             )
@@ -600,6 +629,24 @@ impl<'a> RegistrationService<'a> {
             .ok_or_else(|| RegistrationError::not_found(registration_id))?;
         if record.removed_at.is_some() {
             return Err(RegistrationError::archived(registration_id));
+        }
+        let has_contributions = record
+            .manifest_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .is_some_and(|value| value.get("contributions").is_some());
+        if record.kind == ScriptKind::Plugin || has_contributions {
+            let host = crate::application::plugins::PluginHostService::new(self.db);
+            host.reload_plugin(&crate::application::plugins::PluginReloadRequest {
+                registration_id: registration_id.to_string(),
+                trust_confirmed,
+                approve_authorization_changes: false,
+                clear_kv_on_downgrade: false,
+            })
+            .map_err(crate::application::plugins::registration_error_from_plugin)?;
+            return self
+                .get(registration_id)?
+                .ok_or_else(|| RegistrationError::not_found(registration_id));
         }
 
         let prepared = match prepare_package(Path::new(&record.path), &self.host) {
@@ -904,6 +951,20 @@ impl<'a> RegistrationService<'a> {
     /// running services block removal; history/definitions stay in place and
     /// the same path/manifest ID can be registered again with a fresh UUID.
     pub fn archive(&self, registration_id: &str) -> Result<(), RegistrationError> {
+        self.archive_with_options(registration_id, false)
+    }
+
+    /// Soft-delete a registration. Active task executions, running services
+    /// and active `PluginActionRun` rows block removal. Archiving unbinds
+    /// service_bindings in both directions and deletes associated
+    /// caller_script_permissions (plugin as principal and as target).
+    /// `clear_kv` optionally removes the registration's `plugin_kv_storage`
+    /// rows in the same transaction; without it KV rows are retained.
+    pub fn archive_with_options(
+        &self,
+        registration_id: &str,
+        clear_kv: bool,
+    ) -> Result<(), RegistrationError> {
         self.write_txn(|tx| {
             let current = load_record_conn(tx, registration_id)
                 .map_err(RegistrationError::storage)?
@@ -916,9 +977,8 @@ impl<'a> RegistrationService<'a> {
                     .map_err(RegistrationError::storage)?,
                 ScriptKind::Service => active_service_sessions(tx, registration_id)
                     .map_err(RegistrationError::storage)?,
-                // PluginActionRun table and plugin hosting arrive in phase 8;
-                // it will append its active-run guard to this same check.
-                ScriptKind::Plugin => 0,
+                ScriptKind::Plugin => active_plugin_action_runs(tx, registration_id)
+                    .map_err(RegistrationError::storage)?,
             };
             if active > 0 {
                 return Err(RegistrationError::new(
@@ -936,10 +996,53 @@ impl<'a> RegistrationService<'a> {
                 params![ts, registration_id],
             )
             .map_err(|e| RegistrationError::storage(DbError::from(e)))?;
+            // Remove slot mount state so an archived plugin contributes nothing.
+            tx.execute(
+                "UPDATE registered_scripts
+                 SET enabled_slots_json = '{}',
+                     widget_order_json = '[]',
+                     authorized_targets_json = '[]'
+                 WHERE id = ?1",
+                params![registration_id],
+            )
+            .map_err(|e| RegistrationError::storage(DbError::from(e)))?;
+            // Bidirectional unbind: the archived row may be plugin or service.
+            tx.execute(
+                "DELETE FROM service_bindings
+                 WHERE plugin_registration_id = ?1 OR service_registration_id = ?1",
+                params![registration_id],
+            )
+            .map_err(|e| RegistrationError::storage(DbError::from(e)))?;
+            // Entity id is a plugin principal UUID for plugin registrations and
+            // a target registration UUID otherwise; clear both directions for
+            // plugins and the target side for every registration.
+            if current.kind == ScriptKind::Plugin {
+                tx.execute(
+                    "DELETE FROM caller_script_permissions
+                     WHERE (principal_type = 'plugin' AND principal_id = ?1)
+                        OR registration_id = ?1",
+                    params![registration_id],
+                )
+                .map_err(|e| RegistrationError::storage(DbError::from(e)))?;
+            } else {
+                tx.execute(
+                    "DELETE FROM caller_script_permissions WHERE registration_id = ?1",
+                    params![registration_id],
+                )
+                .map_err(|e| RegistrationError::storage(DbError::from(e)))?;
+            }
+            if clear_kv {
+                tx.execute(
+                    "DELETE FROM plugin_kv_storage WHERE registration_id = ?1",
+                    params![registration_id],
+                )
+                .map_err(|e| RegistrationError::storage(DbError::from(e)))?;
+            }
             let payload = json!({
                 "manifestId": current.manifest_id,
                 "kind": kind_str(current.kind),
                 "name": current.name,
+                "clearKv": clear_kv,
             });
             insert_activity(
                 tx,
@@ -1054,7 +1157,7 @@ impl<'a> RegistrationService<'a> {
         Ok(rows.first().map(conflict_from_read_row))
     }
 
-    fn write_txn<T>(
+    pub(crate) fn write_txn<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, RegistrationError>,
     ) -> Result<T, RegistrationError> {
@@ -1106,6 +1209,11 @@ fn prepare_package(
     }
     let canonical = normalize_canonical_path(canonical);
     let prepared = prepare_manifest(&canonical, host).map_err(RegistrationError::manifest)?;
+    crate::application::plugins::validate_manifest_extensions(
+        &prepared.manifest,
+        Path::new(&canonical),
+    )
+    .map_err(|message| RegistrationError::new(RegistrationErrorCode::InvalidManifest, message))?;
     let snapshot = serde_json::to_string(&prepared.manifest.raw).map_err(|error| {
         RegistrationError::new(
             RegistrationErrorCode::InvalidManifest,
@@ -1186,7 +1294,7 @@ fn command_signature_from_snapshot(snapshot: &str) -> Option<String> {
         .map(|manifest| command_signature(&manifest))
 }
 
-fn kind_str(kind: ScriptKind) -> &'static str {
+pub(crate) fn kind_str(kind: ScriptKind) -> &'static str {
     match kind {
         ScriptKind::Task => "task",
         ScriptKind::Service => "service",
@@ -1219,11 +1327,11 @@ fn bool_to_i64(value: bool) -> i64 {
     }
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn insert_activity(
+pub(crate) fn insert_activity(
     conn: &Connection,
     entity_type: &str,
     entity_id: &str,
@@ -1323,6 +1431,19 @@ fn active_task_executions(
     .map_err(DbError::from)
 }
 
+fn active_plugin_action_runs(
+    tx: &Transaction<'_>,
+    registration_id: &str,
+) -> Result<i64, DbError> {
+    tx.query_row(
+        "SELECT COUNT(*) FROM plugin_action_runs
+         WHERE registration_id = ?1 AND state = 'running'",
+        params![registration_id],
+        |row| row.get(0),
+    )
+    .map_err(DbError::from)
+}
+
 fn active_service_sessions(
     tx: &Transaction<'_>,
     registration_id: &str,
@@ -1338,7 +1459,7 @@ fn active_service_sessions(
     .map_err(DbError::from)
 }
 
-fn load_record_conn(
+pub(crate) fn load_record_conn(
     conn: &Connection,
     registration_id: &str,
 ) -> Result<Option<RegistrationRecord>, DbError> {
@@ -1578,7 +1699,10 @@ mod tests {
     fn theme_plugin_package(id: &str, version: &str) -> TempPackage {
         let pkg = TempPackage::new("plugin");
         pkg.write_manifest(&theme_plugin_manifest(id, version));
-        pkg.write_file("themes/neon.json", "{}");
+        pkg.write_file(
+            "themes/neon.json",
+            r##"{"schemaVersion":1,"name":"Neon","appearance":"dark","extends":"cyberpunk-2077","colors":{"bg.canvas":"#0d0e17","text.primary":"#e6f1ff"}}"##,
+        );
         pkg
     }
 
@@ -2141,7 +2265,10 @@ mod tests {
         });
         bad_plugin.write_manifest(&manifest);
         bad_plugin.write_file("run.exe", "");
-        bad_plugin.write_file("themes/neon.json", "{}");
+        bad_plugin.write_file(
+            "themes/neon.json",
+            r##"{"schemaVersion":1,"name":"Neon","appearance":"dark","extends":"cyberpunk-2077","colors":{}}"##,
+        );
         assert_eq!(
             svc.precheck(&bad_plugin.root).unwrap_err().code,
             RegistrationErrorCode::InvalidManifest

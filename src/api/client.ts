@@ -149,6 +149,7 @@ export interface IpcError {
   retryable: boolean
   entityId?: string
   runId?: string
+  data?: unknown
 }
 
 const IPC_ERROR_CODES: readonly IpcErrorCode[] = [
@@ -190,6 +191,9 @@ function normalizeIpcErrorPayload(payload: Record<string, unknown>): IpcError {
   if (typeof payload.runId === 'string' && payload.runId.length > 0) {
     error.runId = payload.runId
   }
+  if (payload.data !== undefined) {
+    error.data = payload.data
+  }
   return error
 }
 
@@ -228,6 +232,7 @@ export class IpcErrorException extends Error implements IpcError {
   readonly detail?: string
   readonly entityId?: string
   readonly runId?: string
+  readonly data?: unknown
 
   constructor(payload: IpcError) {
     super(payload.message)
@@ -237,6 +242,7 @@ export class IpcErrorException extends Error implements IpcError {
     this.detail = payload.detail
     this.entityId = payload.entityId
     this.runId = payload.runId
+    this.data = payload.data
     Object.setPrototypeOf(this, new.target.prototype)
   }
 
@@ -249,6 +255,7 @@ export class IpcErrorException extends Error implements IpcError {
     if (this.detail !== undefined) payload.detail = this.detail
     if (this.entityId !== undefined) payload.entityId = this.entityId
     if (this.runId !== undefined) payload.runId = this.runId
+    if (this.data !== undefined) payload.data = this.data
     return payload
   }
 }
@@ -1437,6 +1444,319 @@ export interface LogPage {
 }
 
 // ---------------------------------------------------------------------------
+// Plugin hosting DTOs (doc/02 §6.10, §14.5; doc/03 §26–30)
+// ---------------------------------------------------------------------------
+
+export type PluginSlotKind =
+  | 'sidebarPages'
+  | 'dashboardWidgets'
+  | 'detailTabs'
+  | 'detailActions'
+  | 'themes'
+
+export interface PluginSlotTarget {
+  manifestIds: string[]
+  kinds: string[]
+}
+
+export interface PluginContributionSlot {
+  id: string
+  title?: string
+  label?: string
+  icon?: string
+  order?: number
+  size?: string
+  renderer?: string
+  source?: string
+  entry?: string
+  actionId?: string
+  refreshSeconds?: number
+  path?: string
+  kind?: string
+  viewId?: string
+  target?: PluginSlotTarget
+}
+
+export interface PluginThemeSpec {
+  id: string
+  name: string
+  appearance: string
+  extends: string
+  file: string
+}
+
+export interface PluginContributions {
+  uiRoot?: string
+  sidebarPages: PluginContributionSlot[]
+  dashboardWidgets: PluginContributionSlot[]
+  detailTabs: PluginContributionSlot[]
+  detailActions: PluginContributionSlot[]
+  themes: PluginThemeSpec[]
+}
+
+export interface PluginThemeContrastCheck {
+  foreground: string
+  background: string
+  ratio: string
+  passesAa: boolean
+}
+
+export interface PluginThemeDiagnostics {
+  warnings: string[]
+  contrast: PluginThemeContrastCheck[]
+}
+
+export interface PluginThemeSummary {
+  id: string
+  globalId: string
+  name: string
+  appearance: string
+  extends: string
+  file: string
+  enabled: boolean
+  diagnostics: PluginThemeDiagnostics
+}
+
+export interface PluginEnabledSlots {
+  sidebarPages: Record<string, boolean>
+  dashboardWidgets: Record<string, boolean>
+  detailTabs: Record<string, boolean>
+  detailActions: Record<string, boolean>
+  themes: Record<string, boolean>
+}
+
+export interface PluginAuthorizedTarget {
+  slotId: string
+  manifestIds: string[]
+  kinds: string[]
+}
+
+export interface PluginKvUsage {
+  usedBytes: number
+  maxBytes: number
+  entries: number
+}
+
+export interface PluginServiceDependency {
+  manifestId: string
+  minVersion?: string | null
+  maxVersionExclusive?: string | null
+}
+
+export interface PluginPackageDetail {
+  registrationId: string
+  manifestId: string
+  name: string
+  version: string | null
+  kind: string
+  path: string
+  trusted: boolean
+  available: boolean
+  packageGeneration: number
+  authorizationRevision: number
+  kvVersion: number
+  kvUsage: PluginKvUsage
+  contributions: PluginContributions
+  declaredPermissions: string[]
+  permissions: string[]
+  enabledSlots: PluginEnabledSlots
+  widgetOrder: string[]
+  authorizedTargets: PluginAuthorizedTarget[]
+  allowedMediaRoots: string[]
+  devUiUrl: string | null
+  actionConcurrencyLimit: number | null
+  effectiveActionConcurrencyLimit: number
+  actionIds: string[]
+  serviceDependencies: PluginServiceDependency[]
+  themes: PluginThemeSummary[]
+  updatedAt: string
+}
+
+export interface PluginReloadRequest {
+  registrationId: string
+  trustConfirmed?: boolean
+  approveAuthorizationChanges?: boolean
+  clearKvOnDowngrade?: boolean
+}
+
+export interface PluginSlotRef {
+  slot: PluginSlotKind
+  id: string
+}
+
+export interface PluginAuthorizationDiff {
+  addedPermissions: string[]
+  removedPermissions: string[]
+  addedSlots: PluginSlotRef[]
+  removedSlots: PluginSlotRef[]
+  addedActions: string[]
+  removedActions: string[]
+  addedTargets: PluginAuthorizedTarget[]
+  removedTargets: PluginAuthorizedTarget[]
+  addedServiceDependencies: string[]
+  removedServiceDependencies: string[]
+}
+
+export interface PluginKvMigrationPlan {
+  fromVersion: number
+  toVersion: number
+  downgrade: boolean
+  requiresClear: boolean
+}
+
+export interface PluginReloadOutcome {
+  registrationId: string
+  manifestId: string
+  version: string | null
+  packageGeneration: number
+  kvVersion: number
+  authorizationRevision: number
+  authorizationDiff: PluginAuthorizationDiff
+  permissions: string[]
+  enabledSlots: PluginEnabledSlots
+  authorizedTargets: PluginAuthorizedTarget[]
+  kvMigration: PluginKvMigrationPlan | null
+  removedServiceBindings: number
+  warnings: string[]
+  reloaded: boolean
+}
+
+export type PluginActionState =
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface PluginActionResultSummary {
+  runId: string
+  exitCode: number | null
+  timedOut: boolean
+  cancelled: boolean
+  results: unknown[]
+  uiBlocks: unknown[]
+  artifacts: unknown[]
+  links: unknown[]
+  warnings: string[]
+}
+
+export interface PluginActionRunView {
+  id: string
+  registrationId: string
+  actionId: string
+  slot: string
+  targetRegistrationId: string | null
+  payloadKeys: string[]
+  packageGeneration: number
+  state: PluginActionState
+  exitCode: number | null
+  timedOut: boolean
+  cancelled: boolean
+  result: PluginActionResultSummary | null
+  logPath: string | null
+  startedAt: string
+  finishedAt: string | null
+  durationMs: number | null
+}
+
+export interface StartPluginActionRequest {
+  registrationId: string
+  actionId: string
+  slot: string
+  payload: Record<string, unknown>
+  targetRegistrationId?: string | null
+}
+
+export interface PluginThemeCatalogEntry {
+  id: string
+  name: string
+  appearance: string
+  extends: string | null
+  source: string
+  pluginRegistrationId: string | null
+  pluginManifestId: string | null
+  tokens: Record<string, string>
+  warnings: string[]
+  contrast: PluginThemeContrastCheck[]
+}
+
+export interface PluginThemeCatalog {
+  themes: PluginThemeCatalogEntry[]
+  warnings: string[]
+}
+
+export interface PluginContributionTab {
+  pluginRegistrationId: string
+  pluginManifestId: string
+  pluginName: string
+  slotId: string
+  title: string
+  renderer: string | null
+  source: string | null
+  entry: string | null
+  actionId: string | null
+  targetManifestId: string
+  targetKind: string
+}
+
+export interface PluginContributionAction {
+  pluginRegistrationId: string
+  pluginManifestId: string
+  pluginName: string
+  slotId: string
+  label: string
+  kind: string | null
+  actionId: string | null
+  viewId: string | null
+}
+
+export interface PluginContributionsForTarget {
+  tabs: PluginContributionTab[]
+  actions: PluginContributionAction[]
+}
+
+export type ServiceDependencyState =
+  | 'unbound'
+  | 'incompatible'
+  | 'unavailable'
+  | 'stopped'
+  | 'starting'
+  | 'running_not_ready'
+  | 'ready'
+  | 'waiting_restart'
+  | 'stopping'
+  | 'start_failed'
+  | 'crashed'
+  | 'restart_failed'
+
+export interface ServiceBindingView {
+  id: string | null
+  pluginRegistrationId: string
+  serviceRegistrationId: string | null
+  serviceManifestId: string
+  declaredFingerprint: string | null
+  minVersion: string | null
+  maxVersionExclusive: string | null
+  state: ServiceDependencyState
+  serviceVersion: string | null
+  sessionId: string | null
+  url: string | null
+  shared: boolean
+  otherPluginRegistrationIds: string[]
+  createdAt: string | null
+  updatedAt: string | null
+}
+
+export type BoundServiceAction = 'start' | 'stop' | 'restart'
+
+export interface ArchiveRegistrationResult {
+  registrationId: string
+  clearKv: boolean
+  revision: number
+}
+
+// ---------------------------------------------------------------------------
 // Typed command bindings
 // ---------------------------------------------------------------------------
 
@@ -1508,6 +1828,27 @@ export const IPC_COMMANDS = {
   markNotificationIdsRead: 'mark_notification_ids_read',
   precheckRegistration: 'precheck_registration',
   registerPackage: 'register_package',
+  archiveRegistration: 'archive_registration',
+  getPluginPackageDetail: 'get_plugin_package_detail',
+  setPluginSlotEnabled: 'set_plugin_slot_enabled',
+  setPluginWidgetOrder: 'set_plugin_widget_order',
+  setPluginPermissions: 'set_plugin_permissions',
+  setPluginAuthorizedTargets: 'set_plugin_authorized_targets',
+  setPluginMediaRoots: 'set_plugin_media_roots',
+  setPluginDevUiUrl: 'set_plugin_dev_ui_url',
+  setPluginActionConcurrency: 'set_plugin_action_concurrency',
+  reloadPlugin: 'reload_plugin',
+  listPluginActionRuns: 'list_plugin_action_runs',
+  startPluginAction: 'start_plugin_action',
+  cancelPluginAction: 'cancel_plugin_action',
+  getPluginKvUsage: 'get_plugin_kv_usage',
+  clearPluginKv: 'clear_plugin_kv',
+  getPluginThemeCatalog: 'get_plugin_theme_catalog',
+  getPluginContributions: 'get_plugin_contributions',
+  listPluginServiceDependencies: 'list_plugin_service_dependencies',
+  bindPluginService: 'bind_plugin_service',
+  unbindPluginService: 'unbind_plugin_service',
+  controlPluginService: 'control_plugin_service',
   runTask: 'run_task',
   stopExecution: 'stop_execution',
   stopTaskExecutions: 'stop_task_executions',
@@ -1903,6 +2244,188 @@ export function registerPackage(
   request: RegisterPackageRequest,
 ): Promise<RegisterPackageResult> {
   return call<RegisterPackageResult>(IPC_COMMANDS.registerPackage, { request })
+}
+
+export function archiveRegistration(
+  registrationId: string,
+  clearKv = false,
+): Promise<ArchiveRegistrationResult> {
+  return call<ArchiveRegistrationResult>(IPC_COMMANDS.archiveRegistration, {
+    registrationId,
+    clearKv,
+  })
+}
+
+// -- Plugin hosting --------------------------------------------------------
+
+export function getPluginPackageDetail(
+  registrationId: string,
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.getPluginPackageDetail, {
+    registrationId,
+  })
+}
+
+export function setPluginSlotEnabled(
+  registrationId: string,
+  slot: PluginSlotKind,
+  slotId: string,
+  enabled: boolean,
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginSlotEnabled, {
+    registrationId,
+    slot,
+    slotId,
+    enabled,
+  })
+}
+
+export function setPluginWidgetOrder(
+  registrationId: string,
+  order: readonly string[],
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginWidgetOrder, {
+    registrationId,
+    order: [...order],
+  })
+}
+
+export function setPluginPermissions(
+  registrationId: string,
+  permissions: readonly string[],
+  confirmed = false,
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginPermissions, {
+    registrationId,
+    permissions: [...permissions],
+    confirmed,
+  })
+}
+
+export function setPluginAuthorizedTargets(
+  registrationId: string,
+  targets: readonly PluginAuthorizedTarget[],
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginAuthorizedTargets, {
+    registrationId,
+    targets: [...targets],
+  })
+}
+
+export function setPluginMediaRoots(
+  registrationId: string,
+  roots: readonly string[],
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginMediaRoots, {
+    registrationId,
+    roots: [...roots],
+  })
+}
+
+export function setPluginDevUiUrl(
+  registrationId: string,
+  devUiUrl: string | null,
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginDevUiUrl, {
+    registrationId,
+    devUiUrl,
+  })
+}
+
+export function setPluginActionConcurrency(
+  registrationId: string,
+  limit: number | null,
+): Promise<PluginPackageDetail> {
+  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginActionConcurrency, {
+    registrationId,
+    limit,
+  })
+}
+
+export function reloadPlugin(request: PluginReloadRequest): Promise<PluginReloadOutcome> {
+  return call<PluginReloadOutcome>(IPC_COMMANDS.reloadPlugin, { request })
+}
+
+export function listPluginActionRuns(
+  registrationId: string,
+  limit?: number | null,
+): Promise<PluginActionRunView[]> {
+  return call<PluginActionRunView[]>(IPC_COMMANDS.listPluginActionRuns, {
+    registrationId,
+    limit: limit ?? null,
+  })
+}
+
+export function startPluginAction(
+  request: StartPluginActionRequest,
+): Promise<PluginActionRunView> {
+  return call<PluginActionRunView>(IPC_COMMANDS.startPluginAction, { request })
+}
+
+export function cancelPluginAction(runId: string): Promise<PluginActionRunView> {
+  return call<PluginActionRunView>(IPC_COMMANDS.cancelPluginAction, { runId })
+}
+
+export function getPluginKvUsage(registrationId: string): Promise<PluginKvUsage> {
+  return call<PluginKvUsage>(IPC_COMMANDS.getPluginKvUsage, { registrationId })
+}
+
+export function clearPluginKv(registrationId: string): Promise<number> {
+  return call<number>(IPC_COMMANDS.clearPluginKv, { registrationId })
+}
+
+export function getPluginThemeCatalog(): Promise<PluginThemeCatalog> {
+  return call<PluginThemeCatalog>(IPC_COMMANDS.getPluginThemeCatalog)
+}
+
+export function getPluginContributions(
+  registrationId: string,
+): Promise<PluginContributionsForTarget> {
+  return call<PluginContributionsForTarget>(IPC_COMMANDS.getPluginContributions, {
+    registrationId,
+  })
+}
+
+export function listPluginServiceDependencies(
+  registrationId: string,
+): Promise<ServiceBindingView[]> {
+  return call<ServiceBindingView[]>(IPC_COMMANDS.listPluginServiceDependencies, {
+    registrationId,
+  })
+}
+
+export function bindPluginService(
+  registrationId: string,
+  serviceRegistrationId: string,
+): Promise<ServiceBindingView> {
+  return call<ServiceBindingView>(IPC_COMMANDS.bindPluginService, {
+    registrationId,
+    serviceRegistrationId,
+  })
+}
+
+export function unbindPluginService(
+  registrationId: string,
+  serviceRegistrationId: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.unbindPluginService, {
+    registrationId,
+    serviceRegistrationId,
+  })
+}
+
+export function controlPluginService(
+  registrationId: string,
+  serviceRegistrationId: string,
+  action: BoundServiceAction,
+  confirmed = false,
+): Promise<ServiceActionSnapshot> {
+  return call<ServiceActionSnapshot>(IPC_COMMANDS.controlPluginService, {
+    registrationId,
+    serviceRegistrationId,
+    action,
+    confirmed,
+  })
 }
 
 // -- Task control ----------------------------------------------------------

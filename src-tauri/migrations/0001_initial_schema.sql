@@ -69,6 +69,22 @@ CREATE TABLE IF NOT EXISTS registered_scripts (
         CHECK (authorization_revision >= 0),
     kv_version            INTEGER NOT NULL DEFAULT 1
         CHECK (kv_version BETWEEN 1 AND 65535),
+    contributions_json    TEXT
+        CHECK (contributions_json IS NULL OR json_valid(contributions_json)),
+    permissions_json      TEXT
+        CHECK (permissions_json IS NULL OR json_valid(permissions_json)),
+    enabled_slots_json    TEXT
+        CHECK (enabled_slots_json IS NULL OR json_valid(enabled_slots_json)),
+    widget_order_json     TEXT
+        CHECK (widget_order_json IS NULL OR json_valid(widget_order_json)),
+    authorized_targets_json TEXT
+        CHECK (authorized_targets_json IS NULL OR json_valid(authorized_targets_json)),
+    allowed_media_roots_json TEXT
+        CHECK (allowed_media_roots_json IS NULL OR json_valid(allowed_media_roots_json)),
+    dev_ui_url            TEXT,
+    action_concurrency_limit INTEGER
+        CHECK (action_concurrency_limit IS NULL
+               OR action_concurrency_limit BETWEEN 1 AND 8),
     removed_at            TEXT,
     created_at            TEXT NOT NULL,
     updated_at            TEXT NOT NULL
@@ -841,6 +857,67 @@ CREATE INDEX IF NOT EXISTS ix_gateway_audit_principal
     ON gateway_audit_ledger (principal_type, principal_id, created_at);
 CREATE INDEX IF NOT EXISTS ix_gateway_audit_entry
     ON gateway_audit_ledger (entry_type, created_at);
+
+-- ---------------------------------------------------------------------------
+-- Plugin KV storage (doc/02 §6.10/§13.1, protocol §6.6): per-registration
+-- isolated persistent keyspace, 10 MiB total cap enforced by the application
+-- (byte_size = UTF-8 bytes of key + JSON value text). Rows are deleted on
+-- explicit clear/archive-with-clear, never by mere permission revocation or
+-- package removal; a re-registered manifest ID gets a fresh UUID and fresh
+-- keyspace.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS plugin_kv_storage (
+    registration_id TEXT NOT NULL
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    key             TEXT NOT NULL
+        CHECK (length(key) BETWEEN 1 AND 128),
+    value_json      TEXT NOT NULL
+        CHECK (json_valid(value_json)),
+    byte_size       INTEGER NOT NULL
+        CHECK (typeof(byte_size) = 'integer' AND byte_size >= 0),
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (registration_id, key)
+);
+CREATE INDEX IF NOT EXISTS ix_plugin_kv_storage_registration
+    ON plugin_kv_storage (registration_id);
+
+-- ---------------------------------------------------------------------------
+-- Plugin on-demand action runs (doc/02 §6.10/§13.1, protocol §4): execution
+-- summary, slot, timing, exit code and log path. Secret form values and raw
+-- action payloads are never persisted in clear text; payload_summary_json
+-- carries at most the payload object's key names.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS plugin_action_runs (
+    id                      TEXT PRIMARY KEY,
+    registration_id         TEXT NOT NULL
+        REFERENCES registered_scripts (id) ON DELETE CASCADE,
+    action_id               TEXT NOT NULL,
+    slot                    TEXT NOT NULL,
+    target_registration_id  TEXT,
+    payload_summary_json    TEXT
+        CHECK (payload_summary_json IS NULL OR json_valid(payload_summary_json)),
+    package_generation      INTEGER NOT NULL DEFAULT 0
+        CHECK (package_generation >= 0),
+    state                   TEXT NOT NULL
+        CHECK (state IN ('running', 'succeeded', 'failed', 'timed_out',
+                         'cancelled', 'interrupted')),
+    exit_code               INTEGER,
+    timed_out               INTEGER NOT NULL DEFAULT 0
+        CHECK (timed_out IN (0, 1)),
+    cancelled               INTEGER NOT NULL DEFAULT 0
+        CHECK (cancelled IN (0, 1)),
+    result_json             TEXT
+        CHECK (result_json IS NULL OR json_valid(result_json)),
+    log_path                TEXT,
+    started_at              TEXT NOT NULL,
+    finished_at             TEXT,
+    duration_ms             INTEGER
+        CHECK (duration_ms IS NULL OR duration_ms >= 0)
+);
+CREATE INDEX IF NOT EXISTS ix_plugin_action_runs_registration
+    ON plugin_action_runs (registration_id, started_at);
+CREATE INDEX IF NOT EXISTS ix_plugin_action_runs_active
+    ON plugin_action_runs (registration_id) WHERE state = 'running';
 
 -- ---------------------------------------------------------------------------
 -- Application settings (doc/01 §6.10, doc/02 §13.1): key → JSON value;

@@ -1179,7 +1179,7 @@ pub struct RunContextFile {
 }
 
 impl RunContextFile {
-    fn create(path: &Path, contents: &[u8]) -> Result<Arc<Self>, ContextCleanupError> {
+    pub(crate) fn create(path: &Path, contents: &[u8]) -> Result<Arc<Self>, ContextCleanupError> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)

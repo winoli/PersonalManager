@@ -42,6 +42,13 @@ use crate::application::read_models::{
     ReadModelError, ReadModelErrorCode, ReadModels, ReadyLinkDto, ServiceDetail,
     ShellNavigationSnapshot, ShellSearchResponse, TaskDetail, UpdateAppearanceSettingsRequest,
 };
+use crate::application::plugin_kv::{KvUsage, PluginKvStore};
+use crate::application::plugins::{
+    AuthorizedTarget, BoundServiceAction, PluginActionManager, PluginActionRunView,
+    PluginContributionsForTarget, PluginError, PluginErrorCode, PluginHostService,
+    PluginPackageDetail, PluginReloadOutcome, PluginReloadRequest, PluginSlotKind,
+    PluginThemeCatalog, ServiceBindingView, StartPluginActionRequest,
+};
 use crate::application::registration_service::{
     RegisterRequest, RegistrationError, RegistrationErrorCode, RegistrationPreview,
     RegistrationRecord, RegistrationService, ServicePolicy, TaskPolicy,
@@ -108,6 +115,10 @@ pub struct IpcError {
     pub entity_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Optional structured detail (for example an authorization diff that a
+    /// confirmation dialog must display); never contains secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Box<Value>>,
 }
 
 impl IpcError {
@@ -119,6 +130,7 @@ impl IpcError {
             retryable: false,
             entity_id: None,
             run_id: None,
+            data: None,
         }
     }
 
@@ -345,8 +357,95 @@ fn registration_error_code_str(code: RegistrationErrorCode) -> &'static str {
         RegistrationErrorCode::RegistrationArchived => "registration_archived",
         RegistrationErrorCode::IdentityChanged => "identity_changed",
         RegistrationErrorCode::ActiveRuns => "active_runs",
+        RegistrationErrorCode::AuthorizationConfirmationRequired => {
+            "authorization_confirmation_required"
+        }
         RegistrationErrorCode::InvalidPolicy => "invalid_policy",
         RegistrationErrorCode::Storage => "storage",
+    }
+}
+
+fn plugin_error_code_str(code: PluginErrorCode) -> String {
+    match code {
+        PluginErrorCode::RegistrationNotFound => "registration_not_found".to_string(),
+        PluginErrorCode::RegistrationArchived => "registration_archived".to_string(),
+        PluginErrorCode::NotPlugin => "not_plugin".to_string(),
+        PluginErrorCode::InvalidArgument => "invalid_argument".to_string(),
+        PluginErrorCode::InvalidSlot => "invalid_slot".to_string(),
+        PluginErrorCode::InvalidWidgetOrder => "invalid_widget_order".to_string(),
+        PluginErrorCode::InvalidMediaRoot => "invalid_media_root".to_string(),
+        PluginErrorCode::InvalidDevUiUrl => "invalid_dev_ui_url".to_string(),
+        PluginErrorCode::InvalidManifest => "invalid_manifest".to_string(),
+        PluginErrorCode::InvalidDirectory => "invalid_directory".to_string(),
+        PluginErrorCode::IncompatibleProtocol => "incompatible_protocol".to_string(),
+        PluginErrorCode::MissingCapability => "missing_capability".to_string(),
+        PluginErrorCode::PackagePathInvalid => "package_path_invalid".to_string(),
+        PluginErrorCode::TrustRequired => "trust_required".to_string(),
+        PluginErrorCode::IdentityChanged => "identity_changed".to_string(),
+        PluginErrorCode::ActiveRuns => "active_runs".to_string(),
+        PluginErrorCode::AuthorizationConfirmationRequired => {
+            "authorization_confirmation_required".to_string()
+        }
+        PluginErrorCode::PermissionRequired => "permission_required".to_string(),
+        PluginErrorCode::PermissionDenied => "acl_denied".to_string(),
+        PluginErrorCode::ActionNotFound => "action_not_found".to_string(),
+        PluginErrorCode::ActionRunNotFound => "run_not_found".to_string(),
+        PluginErrorCode::ConcurrencyLimit => "concurrency_limit".to_string(),
+        PluginErrorCode::SharedServiceConfirmationRequired => {
+            "shared_service_confirmation_required".to_string()
+        }
+        PluginErrorCode::ServiceDependencyNotDeclared => {
+            "service_dependency_not_declared".to_string()
+        }
+        PluginErrorCode::ServiceBindingNotFound => "service_binding_not_found".to_string(),
+        PluginErrorCode::ServiceVersionIncompatible => "incompatible".to_string(),
+        PluginErrorCode::ServiceUnavailable => "service_unavailable".to_string(),
+        PluginErrorCode::Conflict => "conflict".to_string(),
+        PluginErrorCode::Unavailable => "unavailable".to_string(),
+        PluginErrorCode::Storage => "storage".to_string(),
+        PluginErrorCode::Kv(code) => format!("{code:?}"),
+    }
+}
+
+impl From<PluginError> for IpcError {
+    fn from(error: PluginError) -> Self {
+        let code = match error.code {
+            PluginErrorCode::RegistrationNotFound
+            | PluginErrorCode::ActionNotFound
+            | PluginErrorCode::ActionRunNotFound
+            | PluginErrorCode::ServiceBindingNotFound => IpcErrorCode::NotFound,
+            PluginErrorCode::PermissionRequired
+            | PluginErrorCode::PermissionDenied => IpcErrorCode::Forbidden,
+            PluginErrorCode::ActiveRuns
+            | PluginErrorCode::AuthorizationConfirmationRequired
+            | PluginErrorCode::ConcurrencyLimit
+            | PluginErrorCode::SharedServiceConfirmationRequired
+            | PluginErrorCode::Conflict
+            | PluginErrorCode::ServiceVersionIncompatible
+            | PluginErrorCode::RegistrationArchived
+            | PluginErrorCode::IdentityChanged => IpcErrorCode::Conflict,
+            PluginErrorCode::Unavailable
+            | PluginErrorCode::ServiceUnavailable
+            | PluginErrorCode::TrustRequired => IpcErrorCode::Unavailable,
+            PluginErrorCode::Storage | PluginErrorCode::Kv(_) => IpcErrorCode::Storage,
+            PluginErrorCode::InvalidArgument
+            | PluginErrorCode::InvalidSlot
+            | PluginErrorCode::InvalidWidgetOrder
+            | PluginErrorCode::InvalidMediaRoot
+            | PluginErrorCode::InvalidDevUiUrl
+            | PluginErrorCode::InvalidManifest
+            | PluginErrorCode::InvalidDirectory
+            | PluginErrorCode::IncompatibleProtocol
+            | PluginErrorCode::MissingCapability
+            | PluginErrorCode::PackagePathInvalid
+            | PluginErrorCode::NotPlugin
+            | PluginErrorCode::ServiceDependencyNotDeclared => IpcErrorCode::Validation,
+        };
+        let mut mapped = Self::new(code, error.message)
+            .with_detail(plugin_error_code_str(error.code))
+            .retryable(matches!(code, IpcErrorCode::Conflict | IpcErrorCode::Unavailable));
+        mapped.data = error.detail.map(Box::new);
+        mapped
     }
 }
 
@@ -363,7 +462,10 @@ impl From<RegistrationError> for IpcError {
             RegistrationErrorCode::PathConflict
             | RegistrationErrorCode::ManifestIdConflict
             | RegistrationErrorCode::RegistrationArchived
-            | RegistrationErrorCode::IdentityChanged => (IpcErrorCode::Conflict, false),
+            | RegistrationErrorCode::IdentityChanged
+            | RegistrationErrorCode::AuthorizationConfirmationRequired => {
+                (IpcErrorCode::Conflict, false)
+            }
             RegistrationErrorCode::ActiveRuns => (IpcErrorCode::Conflict, true),
             RegistrationErrorCode::RegistrationNotFound => (IpcErrorCode::NotFound, false),
             RegistrationErrorCode::Storage => (IpcErrorCode::Storage, false),
@@ -575,6 +677,14 @@ impl ServiceActionSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveRegistrationResult {
+    pub registration_id: String,
+    pub clear_kv: bool,
+    pub revision: i64,
+}
+
 fn script_kind_str(kind: ScriptKind) -> &'static str {
     match kind {
         ScriptKind::Task => "task",
@@ -592,16 +702,23 @@ pub struct AppState {
     lifecycle: Lifecycle,
     read_models: ReadModels,
     history: HistoryService,
+    plugin_actions: std::sync::Arc<PluginActionManager>,
 }
 
 impl AppState {
     pub fn new(lifecycle: Lifecycle, data_dir: PathBuf) -> Self {
         let read_models = ReadModels::new(lifecycle.database());
-        let history = HistoryService::new(lifecycle.database(), data_dir);
+        let history = HistoryService::new(lifecycle.database(), data_dir.clone());
+        let plugin_actions = std::sync::Arc::new(PluginActionManager::new(
+            lifecycle.database(),
+            data_dir,
+        ));
+        let _ = plugin_actions.recover_interrupted_runs();
         Self {
             lifecycle,
             read_models,
             history,
+            plugin_actions,
         }
     }
 
@@ -1244,6 +1361,251 @@ impl AppState {
             .map_err(IpcError::from)?;
         let revision = db.current_revision().map_err(IpcError::from)?;
         Ok(RegisterPackageResult::from_record(record, revision))
+    }
+
+    // -- Plugin hosting -----------------------------------------------------
+
+    pub fn get_plugin_package_detail(
+        &self,
+        registration_id: &str,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .package_detail(registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn set_plugin_slot_enabled(
+        &self,
+        registration_id: &str,
+        slot: PluginSlotKind,
+        slot_id: &str,
+        enabled: bool,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .set_slot_enabled(registration_id, slot, slot_id, enabled)
+            .map_err(Into::into)
+    }
+
+    pub fn set_plugin_widget_order(
+        &self,
+        registration_id: &str,
+        order: Vec<String>,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .set_widget_order(registration_id, &order)
+            .map_err(Into::into)
+    }
+
+    pub fn set_plugin_permissions(
+        &self,
+        registration_id: &str,
+        permissions: Vec<String>,
+        confirmed: bool,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        let detail = PluginHostService::new(&db)
+            .set_permissions(registration_id, &permissions, confirmed)
+            .map_err(IpcError::from)?;
+        if !detail.permissions.iter().any(|permission| permission == "actions") {
+            self.plugin_actions.cancel_all_for_registration(registration_id);
+        }
+        Ok(detail)
+    }
+
+    pub fn set_plugin_authorized_targets(
+        &self,
+        registration_id: &str,
+        targets: Vec<AuthorizedTarget>,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .set_authorized_targets(registration_id, &targets)
+            .map_err(Into::into)
+    }
+
+    pub fn set_plugin_media_roots(
+        &self,
+        registration_id: &str,
+        roots: Vec<String>,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .set_allowed_media_roots(registration_id, &roots)
+            .map_err(Into::into)
+    }
+
+    pub fn set_plugin_dev_ui_url(
+        &self,
+        registration_id: &str,
+        dev_ui_url: Option<String>,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        let gateway_port = self
+            .ai_gateway()
+            .get_gateway_settings()
+            .map(|settings| settings.port)
+            .unwrap_or(crate::application::plugins::DEFAULT_HOST_GATEWAY_PORT);
+        PluginHostService::new(&db)
+            .set_dev_ui_url(registration_id, dev_ui_url.as_deref(), gateway_port)
+            .map_err(Into::into)
+    }
+
+    pub fn set_plugin_action_concurrency(
+        &self,
+        registration_id: &str,
+        limit: Option<u8>,
+    ) -> Result<PluginPackageDetail, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .set_action_concurrency_limit(registration_id, limit)
+            .map_err(Into::into)
+    }
+
+    pub fn reload_plugin(
+        &self,
+        request: PluginReloadRequest,
+    ) -> Result<PluginReloadOutcome, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .reload_plugin(&request)
+            .map_err(Into::into)
+    }
+
+    pub fn list_plugin_action_runs(
+        &self,
+        registration_id: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<PluginActionRunView>, IpcError> {
+        self.plugin_actions
+            .list_runs(registration_id, limit)
+            .map_err(Into::into)
+    }
+
+    pub fn start_plugin_action(
+        &self,
+        request: StartPluginActionRequest,
+    ) -> Result<PluginActionRunView, IpcError> {
+        if self.lifecycle.is_shutting_down() {
+            return Err(IpcError::shutting_down());
+        }
+        self.plugin_actions.start(request).map_err(Into::into)
+    }
+
+    pub fn cancel_plugin_action(&self, run_id: &str) -> Result<PluginActionRunView, IpcError> {
+        self.plugin_actions.cancel(run_id).map_err(Into::into)
+    }
+
+    pub fn get_plugin_kv_usage(&self, registration_id: &str) -> Result<KvUsage, IpcError> {
+        let db = self.lifecycle.database();
+        Ok(PluginHostService::new(&db)
+            .package_detail(registration_id)
+            .map_err(IpcError::from)?
+            .kv_usage)
+    }
+
+    pub fn clear_plugin_kv(&self, registration_id: &str) -> Result<usize, IpcError> {
+        let db = self.lifecycle.database();
+        let removed = PluginKvStore::new(&db)
+            .clear(registration_id)
+            .map_err(PluginError::from)
+            .map_err(IpcError::from)?;
+        Ok(removed)
+    }
+
+    pub fn get_plugin_theme_catalog(&self) -> Result<PluginThemeCatalog, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .theme_catalog()
+            .map_err(Into::into)
+    }
+
+    pub fn get_plugin_contributions(
+        &self,
+        registration_id: &str,
+    ) -> Result<PluginContributionsForTarget, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .contributions_for_target(registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn list_plugin_service_dependencies(
+        &self,
+        registration_id: &str,
+    ) -> Result<Vec<ServiceBindingView>, IpcError> {
+        let db = self.lifecycle.database();
+        let services = self.lifecycle.service_service();
+        PluginHostService::new(&db)
+            .list_service_dependencies(registration_id, Some(&services))
+            .map_err(Into::into)
+    }
+
+    pub fn bind_plugin_service(
+        &self,
+        registration_id: &str,
+        service_registration_id: &str,
+    ) -> Result<ServiceBindingView, IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .bind_service(registration_id, service_registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn unbind_plugin_service(
+        &self,
+        registration_id: &str,
+        service_registration_id: &str,
+    ) -> Result<(), IpcError> {
+        let db = self.lifecycle.database();
+        PluginHostService::new(&db)
+            .unbind_service(registration_id, service_registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn control_plugin_service(
+        &self,
+        registration_id: &str,
+        service_registration_id: &str,
+        action: BoundServiceAction,
+        confirmed: bool,
+    ) -> Result<ServiceActionSnapshot, IpcError> {
+        let db = self.lifecycle.database();
+        let services = self.lifecycle.service_service();
+        let snapshot = PluginHostService::new(&db)
+            .control_bound_service(
+                &services,
+                registration_id,
+                service_registration_id,
+                action,
+                confirmed,
+            )
+            .map_err(IpcError::from)?;
+        let revision = db.current_revision().map_err(IpcError::from)?;
+        Ok(ServiceActionSnapshot::from_snapshot(
+            service_registration_id,
+            snapshot,
+            revision,
+        ))
+    }
+
+    pub fn archive_registration(
+        &self,
+        registration_id: &str,
+        clear_kv: bool,
+    ) -> Result<ArchiveRegistrationResult, IpcError> {
+        let db = self.lifecycle.database();
+        RegistrationService::new(&db)
+            .archive_with_options(registration_id, clear_kv)
+            .map_err(IpcError::from)?;
+        let revision = db.current_revision().map_err(IpcError::from)?;
+        Ok(ArchiveRegistrationResult {
+            registration_id: registration_id.to_string(),
+            clear_kv,
+            revision,
+        })
     }
 
     pub fn run_task(
@@ -2064,6 +2426,243 @@ pub async fn register_package(
     request: RegisterPackageRequest,
 ) -> Result<RegisterPackageResult, IpcError> {
     run_blocking(state, move |app| app.register_package(request)).await
+}
+
+#[tauri::command]
+pub async fn get_plugin_package_detail(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_package_detail(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_slot_enabled(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    slot: PluginSlotKind,
+    slot_id: String,
+    enabled: bool,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_slot_enabled(&registration_id, slot, &slot_id, enabled)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_widget_order(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    order: Vec<String>,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_widget_order(&registration_id, order)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_permissions(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    permissions: Vec<String>,
+    confirmed: bool,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_permissions(&registration_id, permissions, confirmed)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_authorized_targets(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    targets: Vec<AuthorizedTarget>,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_authorized_targets(&registration_id, targets)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_media_roots(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    roots: Vec<String>,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_media_roots(&registration_id, roots)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_dev_ui_url(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    dev_ui_url: Option<String>,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_dev_ui_url(&registration_id, dev_ui_url)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_action_concurrency(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    limit: Option<u8>,
+) -> Result<PluginPackageDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_action_concurrency(&registration_id, limit)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reload_plugin(
+    state: tauri::State<'_, AppState>,
+    request: PluginReloadRequest,
+) -> Result<PluginReloadOutcome, IpcError> {
+    run_blocking(state, move |app| app.reload_plugin(request)).await
+}
+
+#[tauri::command]
+pub async fn list_plugin_action_runs(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<PluginActionRunView>, IpcError> {
+    run_blocking(state, move |app| {
+        app.list_plugin_action_runs(&registration_id, limit)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn start_plugin_action(
+    state: tauri::State<'_, AppState>,
+    request: StartPluginActionRequest,
+) -> Result<PluginActionRunView, IpcError> {
+    run_blocking(state, move |app| app.start_plugin_action(request)).await
+}
+
+#[tauri::command]
+pub async fn cancel_plugin_action(
+    state: tauri::State<'_, AppState>,
+    run_id: String,
+) -> Result<PluginActionRunView, IpcError> {
+    run_blocking(state, move |app| app.cancel_plugin_action(&run_id)).await
+}
+
+#[tauri::command]
+pub async fn get_plugin_kv_usage(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<KvUsage, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_kv_usage(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_plugin_kv(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<usize, IpcError> {
+    run_blocking(state, move |app| app.clear_plugin_kv(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn get_plugin_theme_catalog(
+    state: tauri::State<'_, AppState>,
+) -> Result<PluginThemeCatalog, IpcError> {
+    run_blocking(state, move |app| app.get_plugin_theme_catalog()).await
+}
+
+#[tauri::command]
+pub async fn get_plugin_contributions(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<PluginContributionsForTarget, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_contributions(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_plugin_service_dependencies(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<Vec<ServiceBindingView>, IpcError> {
+    run_blocking(state, move |app| {
+        app.list_plugin_service_dependencies(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn bind_plugin_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    service_registration_id: String,
+) -> Result<ServiceBindingView, IpcError> {
+    run_blocking(state, move |app| {
+        app.bind_plugin_service(&registration_id, &service_registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unbind_plugin_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    service_registration_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.unbind_plugin_service(&registration_id, &service_registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn control_plugin_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    service_registration_id: String,
+    action: BoundServiceAction,
+    confirmed: bool,
+) -> Result<ServiceActionSnapshot, IpcError> {
+    run_blocking(state, move |app| {
+        app.control_plugin_service(
+            &registration_id,
+            &service_registration_id,
+            action,
+            confirmed,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn archive_registration(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    clear_kv: Option<bool>,
+) -> Result<ArchiveRegistrationResult, IpcError> {
+    run_blocking(state, move |app| {
+        app.archive_registration(&registration_id, clear_kv.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -5072,5 +5671,254 @@ mod tests {
                 .as_deref(),
             Some("token_revoked")
         );
+    }
+
+    #[test]
+    fn plugin_commands_round_trip_and_map_errors() {
+        let env = TestEnv::new("plugin-commands");
+        let plugin_pkg = TempPackage::with_manifest(
+            "plugin",
+            json!({
+                "manifestVersion": 2,
+                "protocolVersion": "1.2",
+                "id": "pm.test.commands.plugin",
+                "name": "Commands Plugin",
+                "version": "1.0.0",
+                "kind": "plugin",
+                "permissions": ["actions", "storage", "notify"],
+                "storageVersion": 1,
+                "actions": [{
+                    "id": "act",
+                    "label": "Act",
+                    "executable": "./run.exe",
+                    "args": ["--fixture"],
+                    "workingDirectory": "."
+                }],
+                "contributions": {
+                    "sidebarPages": [{
+                        "id": "main",
+                        "title": "Main",
+                        "renderer": "declarative",
+                        "actionId": "act"
+                    }],
+                    "dashboardWidgets": [{
+                        "id": "stats",
+                        "title": "Stats",
+                        "size": "sm",
+                        "renderer": "declarative",
+                        "actionId": "act"
+                    }],
+                    "detailTabs": [{
+                        "id": "tab",
+                        "title": "Tab",
+                        "renderer": "declarative",
+                        "actionId": "act",
+                        "target": {"kinds": ["task"]}
+                    }]
+                }
+            }),
+        );
+        let registered = env
+            .app
+            .register_package(RegisterPackageRequest {
+                directory: plugin_pkg.root.to_string_lossy().into_owned(),
+                display_name: Some("Commands Plugin".to_string()),
+                trust_confirmed: true,
+                task_policy: None,
+                service_policy: None,
+            })
+            .unwrap();
+        assert_eq!(registered.kind, "plugin");
+        assert_eq!(registered.kv_version, 1);
+        let registration_id = registered.registration_id.clone();
+
+        let detail = env
+            .app
+            .get_plugin_package_detail(&registration_id)
+            .unwrap();
+        assert_eq!(detail.declared_permissions, vec!["actions", "storage", "notify"]);
+        assert_eq!(detail.permissions, vec!["actions", "storage", "notify"]);
+        assert_eq!(detail.contributions.sidebar_pages.len(), 1);
+        assert_eq!(detail.themes.len(), 0);
+        assert_eq!(detail.effective_action_concurrency_limit, 4);
+        assert_eq!(detail.authorized_targets.len(), 1);
+
+        let toggled = env
+            .app
+            .set_plugin_slot_enabled(&registration_id, PluginSlotKind::SidebarPages, "main", false)
+            .unwrap();
+        assert!(!toggled.enabled_slots.is_enabled(PluginSlotKind::SidebarPages, "main"));
+        let invalid_slot = env
+            .app
+            .set_plugin_slot_enabled(&registration_id, PluginSlotKind::SidebarPages, "missing", true)
+            .unwrap_err();
+        assert_eq!(invalid_slot.code, IpcErrorCode::Validation);
+        assert_eq!(invalid_slot.detail.as_deref(), Some("invalid_slot"));
+
+        let reordered = env
+            .app
+            .set_plugin_widget_order(&registration_id, vec!["stats".to_string()])
+            .unwrap();
+        assert_eq!(reordered.widget_order, vec!["stats"]);
+        assert_eq!(
+            env.app
+                .set_plugin_widget_order(&registration_id, vec!["missing".to_string()])
+                .unwrap_err()
+                .detail
+                .as_deref(),
+            Some("invalid_widget_order")
+        );
+
+        let denied_permission = env
+            .app
+            .set_plugin_permissions(&registration_id, vec!["unknown".to_string()], false)
+            .unwrap_err();
+        assert_eq!(denied_permission.code, IpcErrorCode::Validation);
+        assert_eq!(denied_permission.detail.as_deref(), Some("invalid_argument"));
+        // Revoking declared permissions is immediate.
+        env.app
+            .set_plugin_permissions(&registration_id, vec!["actions".to_string(), "storage".to_string()], false)
+            .unwrap();
+        let reconfirm = env
+            .app
+            .set_plugin_permissions(
+                &registration_id,
+                vec!["actions".to_string(), "storage".to_string(), "notify".to_string()],
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(reconfirm.code, IpcErrorCode::Conflict);
+        assert_eq!(
+            reconfirm.detail.as_deref(),
+            Some("authorization_confirmation_required")
+        );
+        assert_eq!(
+            reconfirm.data.as_deref().unwrap()["addedPermissions"],
+            json!(["notify"])
+        );
+
+        let dev_bad = env
+            .app
+            .set_plugin_dev_ui_url(&registration_id, Some("http://127.0.0.1:17890".to_string()))
+            .unwrap_err();
+        assert_eq!(dev_bad.code, IpcErrorCode::Validation);
+        assert_eq!(dev_bad.detail.as_deref(), Some("invalid_dev_ui_url"));
+        let dev_ok = env
+            .app
+            .set_plugin_dev_ui_url(&registration_id, Some("http://127.0.0.1:5173".to_string()))
+            .unwrap();
+        assert_eq!(dev_ok.dev_ui_url.as_deref(), Some("http://127.0.0.1:5173"));
+
+        let concurrency_bad = env
+            .app
+            .set_plugin_action_concurrency(&registration_id, Some(0))
+            .unwrap_err();
+        assert_eq!(concurrency_bad.code, IpcErrorCode::Validation);
+        let concurrency = env
+            .app
+            .set_plugin_action_concurrency(&registration_id, Some(2))
+            .unwrap();
+        assert_eq!(concurrency.effective_action_concurrency_limit, 2);
+
+        let catalog = env.app.get_plugin_theme_catalog().unwrap();
+        assert!(catalog.themes.iter().any(|t| t.id == "cyberpunk-2077"));
+        assert!(catalog.themes.iter().any(|t| t.id == "notion-linear"));
+
+        // Detail contributions only appear for matching authorized targets.
+        let task_pkg = TempPackage::task("plugin-target");
+        let (task_id, _) = env.register_task(&task_pkg, OverlapPolicy::Skip);
+        let contributions = env.app.get_plugin_contributions(&task_id).unwrap();
+        assert_eq!(contributions.tabs.len(), 1);
+        assert_eq!(contributions.tabs[0].plugin_registration_id, registration_id);
+        let emptied = env
+            .app
+            .set_plugin_authorized_targets(&registration_id, Vec::new())
+            .unwrap();
+        assert!(emptied.authorized_targets.is_empty());
+        assert!(env.app.get_plugin_contributions(&task_id).unwrap().tabs.is_empty());
+
+        // KV usage/clear commands work without the bridge.
+        let db = env.lifecycle.database();
+        PluginKvStore::new(&db)
+            .set(&registration_id, "count", &json!(1))
+            .unwrap();
+        assert_eq!(
+            env.app.get_plugin_kv_usage(&registration_id).unwrap().entries,
+            1
+        );
+        assert_eq!(env.app.clear_plugin_kv(&registration_id).unwrap(), 1);
+        assert_eq!(
+            env.app.get_plugin_kv_usage(&registration_id).unwrap().entries,
+            0
+        );
+
+        // Active action run blocks both archive and hot reload with stable codes.
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO plugin_action_runs
+                     (id, registration_id, action_id, slot, package_generation, state,
+                      timed_out, cancelled, started_at)
+                 VALUES ('run-active', ?1, 'act', 'sidebarPage:main', 1, 'running', 0, 0,
+                         '2026-01-01T00:00:00.000Z')",
+                params![registration_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let archive_err = env
+            .app
+            .archive_registration(&registration_id, true)
+            .unwrap_err();
+        assert_eq!(archive_err.code, IpcErrorCode::Conflict);
+        assert_eq!(archive_err.detail.as_deref(), Some("active_runs"));
+        let reload_err = env
+            .app
+            .reload_plugin(PluginReloadRequest {
+                registration_id: registration_id.clone(),
+                trust_confirmed: true,
+                approve_authorization_changes: true,
+                clear_kv_on_downgrade: false,
+            })
+            .unwrap_err();
+        assert_eq!(reload_err.code, IpcErrorCode::Conflict);
+        assert_eq!(reload_err.detail.as_deref(), Some("active_runs"));
+
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "UPDATE plugin_action_runs SET state = 'succeeded' WHERE id = 'run-active'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let reloaded = env
+            .app
+            .reload_plugin(PluginReloadRequest {
+                registration_id: registration_id.clone(),
+                trust_confirmed: true,
+                approve_authorization_changes: true,
+                clear_kv_on_downgrade: false,
+            })
+            .unwrap();
+        // Nothing changed on disk, so the reload is a clean no-op.
+        assert!(!reloaded.reloaded);
+        let archived = env
+            .app
+            .archive_registration(&registration_id, true)
+            .unwrap();
+        assert!(archived.clear_kv);
+        assert_eq!(
+            env.app
+                .get_plugin_package_detail(&registration_id)
+                .unwrap_err()
+                .detail
+                .as_deref(),
+            Some("registration_archived")
+        );
+        let runs = env
+            .app
+            .list_plugin_action_runs(&registration_id, None)
+            .unwrap_err();
+        assert_eq!(runs.detail.as_deref(), Some("registration_archived"));
     }
 }
