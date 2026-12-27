@@ -40,7 +40,25 @@ pub fn run() {
         }
     };
     let setup_lifecycle = lifecycle.clone();
+    let media_protocol = Arc::new(
+        interfaces::tauri::media_protocol::MediaProtocol::new(lifecycle.database()),
+    );
+    let plugin_protocol = Arc::clone(&media_protocol);
+    let media_protocol_async = Arc::clone(&media_protocol);
     tauri::Builder::default()
+        .register_uri_scheme_protocol(
+            interfaces::tauri::media_protocol::PM_PLUGIN_SCHEME,
+            move |_ctx, request| plugin_protocol.handle_plugin(&request),
+        )
+        .register_asynchronous_uri_scheme_protocol(
+            interfaces::tauri::media_protocol::PM_MEDIA_SCHEME,
+            move |_ctx, request, responder| {
+                let protocol = Arc::clone(&media_protocol_async);
+                std::thread::spawn(move || {
+                    responder.respond(protocol.handle_media(&request));
+                });
+            },
+        )
         .manage(AppState::new(lifecycle, data_dir.clone()))
         .invoke_handler(tauri::generate_handler![
             commands::get_shell_navigation,
