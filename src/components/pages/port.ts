@@ -8,18 +8,31 @@
 import type {
   ActivityPage,
   ActivityQuery,
+  AiProviderInput,
+  AiProviderView,
+  CallerScriptPermission,
+  CallerScriptPermissionInput,
   ConfigExportDocument,
   ConfigImportApplyRequest,
   ConfigImportPreview,
   ConfigImportResult,
+  CreatedExternalCaller,
   DashboardSnapshot,
   ExecutionDetail,
   ExecutionHistoryPage,
   ExecutionHistoryQuery,
   ExecutionSnapshot,
+  ExternalCallerInput,
+  ExternalCallerView,
+  GatewayAuditQuery,
+  GatewayAuditRecord,
+  GatewaySettings,
+  GatewayStatus,
   LogPage,
   LogPageQuery,
   LogTailQuery,
+  ModelRouteInput,
+  ModelRouteView,
   NotificationChannelInput,
   NotificationChannelView,
   NotificationDeliveryQuery,
@@ -28,6 +41,8 @@ import type {
   NotificationRouteInput,
   NotificationTestResult,
   PrecheckResult,
+  PrincipalType,
+  ProviderTestResult,
   QuietHours,
   RegisterPackageRequest,
   RegisterPackageResult,
@@ -37,6 +52,7 @@ import type {
   RequestReceipt,
   RequestView,
   ScheduleSpec,
+  ScriptAiPolicy,
   ServiceActionSnapshot,
   ServiceDetail,
   ServicePolicyDto,
@@ -93,6 +109,45 @@ export interface PagesPort {
   ): Promise<NotificationDeliveryRecord[]>
   getQuietHours(): Promise<QuietHours>
   updateQuietHours(quietHours: QuietHours): Promise<QuietHours>
+  // AI 网关（/gateway）：设置、Provider、模型路由、脚本策略、外部调用方/权限与审计
+  getGatewaySettings(): Promise<GatewaySettings>
+  updateGatewaySettings(settings: GatewaySettings): Promise<GatewaySettings>
+  getGatewayStatus(): Promise<GatewayStatus>
+  listAiProviders(): Promise<AiProviderView[]>
+  getAiProvider(providerId: string): Promise<AiProviderView>
+  createAiProvider(input: AiProviderInput): Promise<AiProviderView>
+  updateAiProvider(providerId: string, input: AiProviderInput): Promise<AiProviderView>
+  deleteAiProvider(providerId: string): Promise<void>
+  testAiProvider(providerId: string): Promise<ProviderTestResult>
+  listAiModelRoutes(): Promise<ModelRouteView[]>
+  getAiModelRoute(routeId: string): Promise<ModelRouteView>
+  createAiModelRoute(input: ModelRouteInput): Promise<ModelRouteView>
+  updateAiModelRoute(routeId: string, input: ModelRouteInput): Promise<ModelRouteView>
+  deleteAiModelRoute(routeId: string): Promise<void>
+  getScriptAiPolicy(registrationId: string): Promise<ScriptAiPolicy | null>
+  saveScriptAiPolicy(policy: ScriptAiPolicy): Promise<ScriptAiPolicy>
+  deleteScriptAiPolicy(registrationId: string): Promise<void>
+  listExternalCallers(): Promise<ExternalCallerView[]>
+  getExternalCaller(callerId: string): Promise<ExternalCallerView>
+  createExternalCaller(input: ExternalCallerInput): Promise<CreatedExternalCaller>
+  updateExternalCaller(callerId: string, input: ExternalCallerInput): Promise<ExternalCallerView>
+  deleteExternalCaller(callerId: string): Promise<void>
+  setExternalCallerEnabled(callerId: string, enabled: boolean): Promise<ExternalCallerView>
+  rotateExternalCallerToken(callerId: string): Promise<CreatedExternalCaller>
+  revokeExternalCallerToken(callerId: string): Promise<ExternalCallerView>
+  listCallerScriptPermissions(
+    principalType: PrincipalType,
+    principalId: string,
+  ): Promise<CallerScriptPermission[]>
+  setCallerScriptPermission(
+    input: CallerScriptPermissionInput,
+  ): Promise<CallerScriptPermission>
+  deleteCallerScriptPermission(
+    principalType: PrincipalType,
+    principalId: string,
+    registrationId: string,
+  ): Promise<void>
+  getGatewayAudit(query?: GatewayAuditQuery): Promise<GatewayAuditRecord[]>
   // 任务计划与任务 / 服务策略（管理写入；不会启动或停止任何脚本、服务）
   previewTaskSchedule(spec: ScheduleSpec, count?: number | null): Promise<TaskSchedulePreview>
   getTaskSchedule(registrationId: string): Promise<TaskScheduleSnapshot | null>

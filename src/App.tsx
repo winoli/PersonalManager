@@ -9,6 +9,7 @@ import {
 
 import { ActivityPage } from '@/components/pages/ActivityPage'
 import { DashboardPage } from '@/components/pages/DashboardPage'
+import { GatewayPage } from '@/components/pages/GatewayPage'
 import { RegisterPage } from '@/components/pages/RegisterPage'
 import { ServicePage } from '@/components/pages/ServicePage'
 import { TaskPage } from '@/components/pages/TaskPage'
@@ -319,6 +320,15 @@ export function App({ port = null, pagesPort = null, navigateEvents = null }: Ap
     )
   } else if (pagesPort && route.name === 'activity') {
     content = <ActivityPage port={pagesPort} navigate={navigate} refreshToken={pageRevision} />
+  } else if (pagesPort && route.name === 'gateway') {
+    content = (
+      <GatewayPage
+        port={pagesPort}
+        nav={nav.snapshot}
+        refreshToken={pageRevision}
+        onGatewayChanged={nav.reload}
+      />
+    )
   } else if (pagesPort && route.name === 'register') {
     content = <RegisterPage port={pagesPort} navigate={navigate} onRegistered={nav.reload} />
   } else {

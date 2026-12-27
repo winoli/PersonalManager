@@ -5,20 +5,35 @@ const listenMock = vi.hoisted(() => vi.fn())
 const clientMocks = vi.hoisted(() => ({
   applyConfigImport: vi.fn(),
   cancelQueuedRequest: vi.fn(),
+  createAiModelRoute: vi.fn(),
+  createAiProvider: vi.fn(),
+  createExternalCaller: vi.fn(),
   createNotificationChannel: vi.fn(),
   createNotificationRoute: vi.fn(),
+  deleteAiModelRoute: vi.fn(),
+  deleteAiProvider: vi.fn(),
+  deleteCallerScriptPermission: vi.fn(),
+  deleteExternalCaller: vi.fn(),
   deleteNotificationChannel: vi.fn(),
   deleteNotificationRoute: vi.fn(),
+  deleteScriptAiPolicy: vi.fn(),
   deleteTaskSchedule: vi.fn(),
   exportConfig: vi.fn(),
   getActivityPage: vi.fn(),
+  getAiModelRoute: vi.fn(),
+  getAiProvider: vi.fn(),
   getDashboard: vi.fn(),
   getExecutionDetail: vi.fn(),
   getExecutionHistory: vi.fn(),
+  getExternalCaller: vi.fn(),
+  getGatewayAudit: vi.fn(),
+  getGatewaySettings: vi.fn(),
+  getGatewayStatus: vi.fn(),
   getNotificationDeliveries: vi.fn(),
   getQuietHours: vi.fn(),
   getRequestDetail: vi.fn(),
   getRunLogPage: vi.fn(),
+  getScriptAiPolicy: vi.fn(),
   getServiceDetail: vi.fn(),
   getServiceLogPage: vi.fn(),
   getServiceSessionDetail: vi.fn(),
@@ -26,6 +41,10 @@ const clientMocks = vi.hoisted(() => ({
   getTaskDetail: vi.fn(),
   getTaskRequestHistory: vi.fn(),
   getTaskSchedule: vi.fn(),
+  listAiModelRoutes: vi.fn(),
+  listAiProviders: vi.fn(),
+  listCallerScriptPermissions: vi.fn(),
+  listExternalCallers: vi.fn(),
   listNotificationChannels: vi.fn(),
   listNotificationRoutes: vi.fn(),
   precheckRegistration: vi.fn(),
@@ -33,8 +52,13 @@ const clientMocks = vi.hoisted(() => ({
   previewTaskSchedule: vi.fn(),
   registerPackage: vi.fn(),
   restartService: vi.fn(),
+  revokeExternalCallerToken: vi.fn(),
+  rotateExternalCallerToken: vi.fn(),
   runTask: vi.fn(),
+  saveScriptAiPolicy: vi.fn(),
   saveTaskSchedule: vi.fn(),
+  setCallerScriptPermission: vi.fn(),
+  setExternalCallerEnabled: vi.fn(),
   setTaskScheduleEnabled: vi.fn(),
   startService: vi.fn(),
   stopExecution: vi.fn(),
@@ -42,7 +66,12 @@ const clientMocks = vi.hoisted(() => ({
   stopTaskExecutions: vi.fn(),
   tailRunLog: vi.fn(),
   tailServiceLog: vi.fn(),
+  testAiProvider: vi.fn(),
   testNotificationChannel: vi.fn(),
+  updateAiModelRoute: vi.fn(),
+  updateAiProvider: vi.fn(),
+  updateExternalCaller: vi.fn(),
+  updateGatewaySettings: vi.fn(),
   updateNotificationChannel: vi.fn(),
   updateNotificationRoute: vi.fn(),
   updateQuietHours: vi.fn(),
@@ -418,6 +447,237 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
     expect(clientMocks.getQuietHours).toHaveBeenCalledWith()
     await expect(port.updateQuietHours(quiet)).resolves.toEqual(quiet)
     expect(clientMocks.updateQuietHours).toHaveBeenCalledWith(quiet)
+  })
+
+  it('AI 网关方法调用对应 client 函数并透传参数', async () => {
+    const port = createPagesClientPort()
+    const settings = { enabled: true, autoStart: true, port: 18080, listenHost: '127.0.0.1' }
+    const status = {
+      settings,
+      listenAddress: '127.0.0.1:18080',
+      activeRunTokens: 2,
+      circuitBroken: false,
+      circuitPrincipals: [],
+    }
+    const providerView = {
+      id: 'prov-1',
+      name: 'Main',
+      baseUrl: 'https://api.example.test/v1',
+      timeoutSeconds: 60,
+      enabled: true,
+      models: ['gpt-4o-mini'],
+      hasApiKey: true,
+      credentialsRedacted: true,
+      createdAt: '2026-12-26T01:02:03.000Z',
+      updatedAt: '2026-12-26T01:02:03.000Z',
+    }
+    const providerInput = {
+      name: 'Main',
+      baseUrl: 'https://api.example.test/v1',
+      apiKey: 'sk-secret',
+      timeoutSeconds: 60,
+      enabled: true,
+      models: ['gpt-4o-mini'],
+    }
+    const providerTest = { ok: true, statusCode: 200, latencyMs: 12, errorSummary: null }
+    const routeView = {
+      id: 'route-1',
+      alias: 'fast',
+      enabled: true,
+      targets: [{ providerId: 'prov-1', model: 'gpt-4o-mini' }],
+      createdAt: '2026-12-26T01:02:03.000Z',
+      updatedAt: '2026-12-26T01:02:03.000Z',
+    }
+    const routeInput = {
+      alias: 'fast',
+      enabled: true,
+      targets: [{ providerId: 'prov-1', model: 'gpt-4o-mini' }],
+    }
+    const policy = {
+      registrationId: 't1',
+      enabled: true,
+      defaultModel: 'fast',
+      allowedModels: ['fast'],
+      maxConcurrentStreams: 4,
+      rpmLimit: 60,
+      dailyRequestLimit: 100,
+      dailyTokenLimit: 50000,
+      maxTokensPerRequest: 2048,
+    }
+    const callerView = {
+      id: 'caller-1',
+      name: 'QQ Bot',
+      enabled: true,
+      controlRpmLimit: 60,
+      tokenPrefix: 'pmx_abcdefgh',
+      hasToken: true,
+      defaultModel: 'fast',
+      allowedModels: ['fast'],
+      maxConcurrentStreams: 4,
+      rpmLimit: 60,
+      dailyRequestLimit: 100,
+      dailyTokenLimit: 50000,
+      maxTokensPerRequest: 2048,
+      lastActiveAt: null,
+      credentialsRedacted: true,
+      createdAt: '2026-12-26T01:02:03.000Z',
+      updatedAt: '2026-12-26T01:02:03.000Z',
+    }
+    const callerInput = {
+      name: 'QQ Bot',
+      enabled: true,
+      controlRpmLimit: 60,
+      defaultModel: 'fast',
+      allowedModels: ['fast'],
+      maxConcurrentStreams: 4,
+      rpmLimit: 60,
+      dailyRequestLimit: 100,
+      dailyTokenLimit: 50000,
+      maxTokensPerRequest: 2048,
+    }
+    const createdCaller = { caller: callerView, token: 'pmx_plaintext_once' }
+    const permission = {
+      principalType: 'external_caller' as const,
+      principalId: 'caller-1',
+      registrationId: 't1',
+      read: true,
+      trigger: true,
+      stop: false,
+      updatedAt: '2026-12-26T01:02:03.000Z',
+    }
+    const permissionInput = {
+      principalType: 'external_caller' as const,
+      principalId: 'caller-1',
+      registrationId: 't1',
+      read: true,
+      trigger: true,
+      stop: false,
+    }
+    const audit = {
+      id: 1,
+      createdAt: '2026-12-26T01:02:03.000Z',
+      principalType: 'external_caller' as const,
+      principalId: 'caller-1',
+      entryType: 'ai_proxy' as const,
+      action: 'chat.completions',
+      targetModel: 'fast',
+      targetRegistrationId: null,
+      upstreamProvider: 'Main',
+      upstreamModel: 'gpt-4o-mini',
+      durationMs: 42,
+      inputTokens: 120,
+      outputTokens: 45,
+      statusCode: 200,
+      errorCode: null,
+    }
+    clientMocks.getGatewaySettings.mockResolvedValue(settings)
+    clientMocks.updateGatewaySettings.mockResolvedValue(settings)
+    clientMocks.getGatewayStatus.mockResolvedValue(status)
+    clientMocks.listAiProviders.mockResolvedValue([providerView])
+    clientMocks.getAiProvider.mockResolvedValue(providerView)
+    clientMocks.createAiProvider.mockResolvedValue(providerView)
+    clientMocks.updateAiProvider.mockResolvedValue(providerView)
+    clientMocks.deleteAiProvider.mockResolvedValue(undefined)
+    clientMocks.testAiProvider.mockResolvedValue(providerTest)
+    clientMocks.listAiModelRoutes.mockResolvedValue([routeView])
+    clientMocks.getAiModelRoute.mockResolvedValue(routeView)
+    clientMocks.createAiModelRoute.mockResolvedValue(routeView)
+    clientMocks.updateAiModelRoute.mockResolvedValue(routeView)
+    clientMocks.deleteAiModelRoute.mockResolvedValue(undefined)
+    clientMocks.getScriptAiPolicy.mockResolvedValue(policy)
+    clientMocks.saveScriptAiPolicy.mockResolvedValue(policy)
+    clientMocks.deleteScriptAiPolicy.mockResolvedValue(undefined)
+    clientMocks.listExternalCallers.mockResolvedValue([callerView])
+    clientMocks.getExternalCaller.mockResolvedValue(callerView)
+    clientMocks.createExternalCaller.mockResolvedValue(createdCaller)
+    clientMocks.updateExternalCaller.mockResolvedValue(callerView)
+    clientMocks.deleteExternalCaller.mockResolvedValue(undefined)
+    clientMocks.setExternalCallerEnabled.mockResolvedValue(callerView)
+    clientMocks.rotateExternalCallerToken.mockResolvedValue(createdCaller)
+    clientMocks.revokeExternalCallerToken.mockResolvedValue(callerView)
+    clientMocks.listCallerScriptPermissions.mockResolvedValue([permission])
+    clientMocks.setCallerScriptPermission.mockResolvedValue(permission)
+    clientMocks.deleteCallerScriptPermission.mockResolvedValue(undefined)
+    clientMocks.getGatewayAudit.mockResolvedValue([audit])
+
+    await expect(port.getGatewaySettings()).resolves.toEqual(settings)
+    expect(clientMocks.getGatewaySettings).toHaveBeenCalledWith()
+    await expect(port.updateGatewaySettings(settings)).resolves.toEqual(settings)
+    expect(clientMocks.updateGatewaySettings).toHaveBeenCalledWith(settings)
+    await expect(port.getGatewayStatus()).resolves.toEqual(status)
+    expect(clientMocks.getGatewayStatus).toHaveBeenCalledWith()
+
+    await expect(port.listAiProviders()).resolves.toEqual([providerView])
+    expect(clientMocks.listAiProviders).toHaveBeenCalledWith()
+    await expect(port.getAiProvider('prov-1')).resolves.toEqual(providerView)
+    expect(clientMocks.getAiProvider).toHaveBeenCalledWith('prov-1')
+    await expect(port.createAiProvider(providerInput)).resolves.toEqual(providerView)
+    expect(clientMocks.createAiProvider).toHaveBeenCalledWith(providerInput)
+    await expect(port.updateAiProvider('prov-1', providerInput)).resolves.toEqual(providerView)
+    expect(clientMocks.updateAiProvider).toHaveBeenCalledWith('prov-1', providerInput)
+    await expect(port.deleteAiProvider('prov-1')).resolves.toBeUndefined()
+    expect(clientMocks.deleteAiProvider).toHaveBeenCalledWith('prov-1')
+    await expect(port.testAiProvider('prov-1')).resolves.toEqual(providerTest)
+    expect(clientMocks.testAiProvider).toHaveBeenCalledWith('prov-1')
+
+    await expect(port.listAiModelRoutes()).resolves.toEqual([routeView])
+    expect(clientMocks.listAiModelRoutes).toHaveBeenCalledWith()
+    await expect(port.getAiModelRoute('route-1')).resolves.toEqual(routeView)
+    expect(clientMocks.getAiModelRoute).toHaveBeenCalledWith('route-1')
+    await expect(port.createAiModelRoute(routeInput)).resolves.toEqual(routeView)
+    expect(clientMocks.createAiModelRoute).toHaveBeenCalledWith(routeInput)
+    await expect(port.updateAiModelRoute('route-1', routeInput)).resolves.toEqual(routeView)
+    expect(clientMocks.updateAiModelRoute).toHaveBeenCalledWith('route-1', routeInput)
+    await expect(port.deleteAiModelRoute('route-1')).resolves.toBeUndefined()
+    expect(clientMocks.deleteAiModelRoute).toHaveBeenCalledWith('route-1')
+
+    await expect(port.getScriptAiPolicy('t1')).resolves.toEqual(policy)
+    expect(clientMocks.getScriptAiPolicy).toHaveBeenCalledWith('t1')
+    await expect(port.saveScriptAiPolicy(policy)).resolves.toEqual(policy)
+    expect(clientMocks.saveScriptAiPolicy).toHaveBeenCalledWith(policy)
+    await expect(port.deleteScriptAiPolicy('t1')).resolves.toBeUndefined()
+    expect(clientMocks.deleteScriptAiPolicy).toHaveBeenCalledWith('t1')
+
+    await expect(port.listExternalCallers()).resolves.toEqual([callerView])
+    expect(clientMocks.listExternalCallers).toHaveBeenCalledWith()
+    await expect(port.getExternalCaller('caller-1')).resolves.toEqual(callerView)
+    expect(clientMocks.getExternalCaller).toHaveBeenCalledWith('caller-1')
+    await expect(port.createExternalCaller(callerInput)).resolves.toEqual(createdCaller)
+    expect(clientMocks.createExternalCaller).toHaveBeenCalledWith(callerInput)
+    await expect(port.updateExternalCaller('caller-1', callerInput)).resolves.toEqual(callerView)
+    expect(clientMocks.updateExternalCaller).toHaveBeenCalledWith('caller-1', callerInput)
+    await expect(port.deleteExternalCaller('caller-1')).resolves.toBeUndefined()
+    expect(clientMocks.deleteExternalCaller).toHaveBeenCalledWith('caller-1')
+    await expect(port.setExternalCallerEnabled('caller-1', false)).resolves.toEqual(callerView)
+    expect(clientMocks.setExternalCallerEnabled).toHaveBeenCalledWith('caller-1', false)
+    await expect(port.rotateExternalCallerToken('caller-1')).resolves.toEqual(createdCaller)
+    expect(clientMocks.rotateExternalCallerToken).toHaveBeenCalledWith('caller-1')
+    await expect(port.revokeExternalCallerToken('caller-1')).resolves.toEqual(callerView)
+    expect(clientMocks.revokeExternalCallerToken).toHaveBeenCalledWith('caller-1')
+
+    await expect(port.listCallerScriptPermissions('external_caller', 'caller-1')).resolves.toEqual([
+      permission,
+    ])
+    expect(clientMocks.listCallerScriptPermissions).toHaveBeenCalledWith(
+      'external_caller',
+      'caller-1',
+    )
+    await expect(port.setCallerScriptPermission(permissionInput)).resolves.toEqual(permission)
+    expect(clientMocks.setCallerScriptPermission).toHaveBeenCalledWith(permissionInput)
+    await expect(
+      port.deleteCallerScriptPermission('external_caller', 'caller-1', 't1'),
+    ).resolves.toBeUndefined()
+    expect(clientMocks.deleteCallerScriptPermission).toHaveBeenCalledWith(
+      'external_caller',
+      'caller-1',
+      't1',
+    )
+
+    await expect(port.getGatewayAudit()).resolves.toEqual([audit])
+    expect(clientMocks.getGatewayAudit).toHaveBeenLastCalledWith({})
+    const auditQuery = { principalId: 'caller-1', entryType: 'ai_proxy' as const, limit: 20 }
+    await expect(port.getGatewayAudit(auditQuery)).resolves.toEqual([audit])
+    expect(clientMocks.getGatewayAudit).toHaveBeenLastCalledWith(auditQuery)
   })
 
   it('错误原样抛出（不重试、不包装）', async () => {

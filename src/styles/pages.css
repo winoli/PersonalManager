@@ -676,6 +676,202 @@
   overflow-wrap: anywhere;
 }
 
+/* --------------------------------------------------------------------------
+   AI 网关（doc/04 §4.10、§15.6；doc/01 §6.11–6.12）
+   -------------------------------------------------------------------------- */
+
+.pm-gateway {
+  gap: var(--space-4);
+}
+
+.pm-gateway__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.pm-gateway__tab {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-compact-size);
+  line-height: var(--font-compact-line);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color var(--motion-fast) ease,
+    background var(--motion-fast) ease;
+}
+
+.pm-gateway__tab:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.pm-gateway__tab[aria-selected="true"] {
+  border-color: var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.pm-gateway__panel {
+  min-width: 0;
+}
+
+.pm-gateway-panel {
+  min-width: 0;
+}
+
+.pm-gateway-panel__head {
+  align-items: flex-start;
+}
+
+.pm-gateway-panel__heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.pm-gateway-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.pm-gateway-item {
+  gap: var(--space-2);
+}
+
+.pm-gateway-form {
+  min-width: 0;
+}
+
+.pm-gateway-form__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.pm-gateway-form__heading {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  font-weight: 600;
+}
+
+.pm-gateway-form__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--space-3);
+}
+
+.pm-gateway-textarea {
+  height: auto;
+  min-height: 76px;
+  padding: var(--space-2) var(--space-3);
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-gateway-target {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.pm-gateway-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.pm-gateway-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-3);
+}
+
+.pm-gateway-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.pm-gateway-filters .pm-field {
+  flex: 0 1 240px;
+  min-width: 160px;
+}
+
+.pm-gateway-tableWrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.pm-gateway-audit-table,
+.pm-gateway-matrix {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  color: var(--text-primary);
+}
+
+.pm-gateway-audit-table th,
+.pm-gateway-audit-table td,
+.pm-gateway-matrix th,
+.pm-gateway-matrix td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.pm-gateway-audit-table thead th,
+.pm-gateway-matrix thead th {
+  color: var(--text-secondary);
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--bg-surface-hover);
+}
+
+.pm-gateway-audit-table tbody tr:last-child td,
+.pm-gateway-matrix tbody tr:last-child th,
+.pm-gateway-matrix tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.pm-gateway-matrix tbody th {
+  font-weight: 600;
+}
+
+.pm-gateway-matrix td input[type="checkbox"] {
+  accent-color: var(--accent-primary);
+}
+
 .pm-steps {
   display: flex;
   flex-wrap: wrap;
