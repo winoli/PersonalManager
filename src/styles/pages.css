@@ -436,6 +436,58 @@
   margin-top: 4px;
 }
 
+/* 计划参数预设：与运行参数表单共用控件，敏感项置灰只读并以警示色说明启用阻断 */
+.pm-schedule-inputs {
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+.pm-schedule-inputs .pm-form {
+  max-width: none;
+}
+
+.pm-field[data-locked="true"] .pm-field__label {
+  color: var(--text-secondary);
+}
+
+.pm-field[data-locked="true"] .pm-input,
+.pm-field[data-locked="true"] .pm-select {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface-hover);
+  color: var(--text-disabled);
+  cursor: not-allowed;
+}
+
+.pm-field[data-locked="true"] .pm-check {
+  color: var(--text-secondary);
+  cursor: not-allowed;
+}
+
+.pm-field__warning {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  color: var(--status-warning-text);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-field__warningTitle {
+  margin: 0;
+  font-weight: 600;
+}
+
+.pm-field__warning ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding-left: 18px;
+}
+
 /* --------------------------------------------------------------------------
    活动筛选与列表
    -------------------------------------------------------------------------- */

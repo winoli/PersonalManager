@@ -81,7 +81,7 @@ describe('4.3 任务详情页', () => {
     expect(
       screen.getByText('在上方的执行历史、尝试列表或当前执行中选择“查看日志”，即可查看对应运行的日志。'),
     ).toBeInTheDocument()
-    expect(screen.getByText(/AI 网关访问策略、计划参数预设、协议诊断/)).toBeInTheDocument()
+    expect(screen.getByText(/AI 网关访问策略、协议诊断/)).toBeInTheDocument()
     expect(port.getTaskDetail).toHaveBeenCalledWith('t1')
   })
 

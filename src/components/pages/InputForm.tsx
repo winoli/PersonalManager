@@ -19,6 +19,14 @@ export interface InputFormProps {
   canRefill: boolean
   onChange: (key: string, value: unknown) => void
   onRefill: () => void
+  /** 控件 id 前缀；同一页面同时渲染运行表单与计划参数预设时避免重复 id。 */
+  idPrefix?: string
+  /** 分组无障碍名称；默认“运行参数”。 */
+  label?: string
+  /** 顶部说明；传 null 隐藏。 */
+  lead?: string | null
+  /** 计划预设模式：全部 secret 字段只读禁用，隐藏明文切换，且渲染值固定为空。 */
+  lockSecrets?: boolean
 }
 
 function errorMessage(error: InputError): string {
@@ -61,18 +69,25 @@ export function InputForm({
   canRefill,
   onChange,
   onRefill,
+  idPrefix = 'pm-task-input',
+  label = t('task.inputs.title'),
+  lead = t('task.inputs.lead'),
+  lockSecrets = false,
 }: InputFormProps) {
   const [revealed, setRevealed] = useState<Record<string, boolean>>({})
 
   const control = (spec: InputSpec, id: string, describedBy: string): ReactNode => {
-    const raw = draft[spec.key]
+    const locked = lockSecrets && spec.secret
+    const fieldDisabled = disabled || locked
+    // 锁定为预设的敏感字段永不渲染调用方草稿中的任何值。
+    const raw = locked ? '' : draft[spec.key]
     const common = {
       id,
-      disabled,
+      disabled: fieldDisabled,
       'aria-invalid': errors[spec.key] ? true : undefined,
       'aria-describedby': describedBy,
     } as const
-    const hidden = spec.secret && revealed[spec.key] !== true
+    const hidden = spec.secret && (locked || revealed[spec.key] !== true)
 
     switch (spec.type) {
       case 'string':
@@ -163,8 +178,8 @@ export function InputForm({
   }
 
   return (
-    <div className="pm-form" role="group" aria-label={t('task.inputs.title')}>
-      <p className="pm-page__stateText">{t('task.inputs.lead')}</p>
+    <div className="pm-form" role="group" aria-label={label}>
+      {lead !== null ? <p className="pm-page__stateText">{lead}</p> : null}
       {canRefill ? (
         <div className="pm-page__actions">
           <ActionButton onClick={onRefill} disabled={disabled}>
@@ -173,15 +188,25 @@ export function InputForm({
         </div>
       ) : null}
       {specs.map((spec) => {
-        const id = `pm-task-input-${spec.key}`
+        const id = `${idPrefix}-${spec.key}`
         const hintId = `${id}-hint`
+        const lockedHintId = `${id}-locked`
         const errorId = `${id}-error`
+        const locked = lockSecrets && spec.secret
         const error = errors[spec.key]
-        const describedBy = [spec.description ? hintId : null, error ? errorId : null]
+        const describedBy = [
+          spec.description ? hintId : null,
+          locked ? lockedHintId : null,
+          error ? errorId : null,
+        ]
           .filter((value): value is string => value !== null)
           .join(' ')
         return (
-          <div className="pm-field" key={spec.key}>
+          <div
+            className="pm-field"
+            key={spec.key}
+            data-locked={locked ? 'true' : undefined}
+          >
             {spec.type === 'boolean' ? null : (
               <label className="pm-field__label" htmlFor={id}>
                 {spec.label}
@@ -203,7 +228,7 @@ export function InputForm({
               </label>
             )}
             {control(spec, id, describedBy)}
-            {spec.secret ? (
+            {spec.secret && !locked ? (
               <div className="pm-page__actions">
                 <ActionButton
                   onClick={() =>
@@ -225,8 +250,13 @@ export function InputForm({
             {spec.type === 'file' || spec.type === 'directory' ? (
               <p className="pm-field__hint">{t('task.inputs.pathHint')}</p>
             ) : null}
-            {spec.secret ? (
+            {spec.secret && !locked ? (
               <p className="pm-field__hint">{t('task.inputs.secretHint')}</p>
+            ) : null}
+            {locked ? (
+              <p className="pm-field__hint" id={lockedHintId}>
+                {t('task.schedule.inputs.secretLocked')}
+              </p>
             ) : null}
             {error ? (
               <p className="pm-field__error" id={errorId} role="alert">

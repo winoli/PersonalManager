@@ -266,6 +266,12 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
     expect(clientMocks.saveTaskSchedule).toHaveBeenLastCalledWith('t1', spec, null)
     await port.saveTaskSchedule('t1', spec, false)
     expect(clientMocks.saveTaskSchedule).toHaveBeenLastCalledWith('t1', spec, false)
+    // 计划参数预设：显式传入空预设（停用保存、不更新预设）或非敏感预设对象。
+    await expect(port.saveTaskSchedule('t1', spec, false, null)).resolves.toBe(snapshot)
+    expect(clientMocks.saveTaskSchedule).toHaveBeenLastCalledWith('t1', spec, false, null)
+    const preset = { query: 'backup', count: 2 }
+    await expect(port.saveTaskSchedule('t1', spec, true, preset)).resolves.toBe(snapshot)
+    expect(clientMocks.saveTaskSchedule).toHaveBeenLastCalledWith('t1', spec, true, preset)
 
     await expect(port.setTaskScheduleEnabled('t1', false)).resolves.toBe(snapshot)
     expect(clientMocks.setTaskScheduleEnabled).toHaveBeenCalledWith('t1', false)

@@ -333,6 +333,84 @@ export function validateDraft(
   return { valid, errors, payload: valid ? payload : null }
 }
 
+/**
+ * 计划参数预设（doc/01 §6.2.2、doc/04 §4.3）：
+ * - `scheduledInputsDraft` 用默认值初始化草稿并回填后端已存预设，敏感键永不进入草稿；
+ * - `validateScheduledInputs` 复用 `validateDraft` 校验非敏感字段，并把
+ *   “必填未满足 / 必填敏感项”单独列为阻止启用计划的原因（与后端 `enable_blockers` 一致）；
+ * - `payload` 只在没有字段错误与启用阻断时给出，并再次剔除全部 `secret` 键。
+ */
+export interface ScheduledInputBlocker {
+  code: 'required_secret' | 'required_missing'
+  key: string
+  label: string
+}
+
+export interface ScheduledInputsValidation {
+  /** 非敏感字段的格式、范围、选项与路径等错误；必填缺失由 `blockers` 表达。 */
+  errors: Record<string, InputError>
+  /** 阻止启用定时计划的原因（按 manifest 声明顺序）。 */
+  blockers: ScheduledInputBlocker[]
+  /** 可提交到 `scheduledInputs` 的非敏感值；存在字段错误或启用阻断时为 null。 */
+  payload: Record<string, unknown> | null
+}
+
+function providedPresetValue(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return false
+  if (typeof raw === 'string') return raw !== ''
+  return true
+}
+
+function withoutSecretKeys(
+  specs: readonly InputSpec[],
+  values: Record<string, unknown>,
+): Record<string, unknown> {
+  const secretKeys = new Set(specs.filter((spec) => spec.secret).map((spec) => spec.key))
+  const payload: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(values)) {
+    if (!secretKeys.has(key)) payload[key] = value
+  }
+  return payload
+}
+
+export function scheduledInputsDraft(specs: readonly InputSpec[], preset: unknown): InputDraft {
+  const base = defaultDraft(specs)
+  const record = asRecord(preset)
+  if (!record) return base
+  const editable = specs.filter((spec) => !spec.secret)
+  return refillDraft(editable, record, base) ?? base
+}
+
+export function validateScheduledInputs(
+  specs: readonly InputSpec[],
+  draft: InputDraft,
+): ScheduledInputsValidation {
+  const editable = specs.filter((spec) => !spec.secret)
+  const validation = validateDraft(editable, draft)
+  const errors: Record<string, InputError> = {}
+  for (const [key, error] of Object.entries(validation.errors)) {
+    // 必填缺失不影响停用保存，只作为启用阻断原因。
+    if (error.code === 'required') continue
+    errors[key] = error
+  }
+
+  const blockers: ScheduledInputBlocker[] = []
+  for (const spec of specs) {
+    if (!spec.required) continue
+    if (spec.secret) {
+      blockers.push({ code: 'required_secret', key: spec.key, label: spec.label })
+      continue
+    }
+    if (spec.type === 'boolean' || spec.hasDefault) continue
+    if (providedPresetValue(draft[spec.key])) continue
+    blockers.push({ code: 'required_missing', key: spec.key, label: spec.label })
+  }
+
+  const ready = Object.keys(errors).length === 0 && blockers.length === 0
+  const payload = ready ? withoutSecretKeys(specs, validation.payload ?? {}) : null
+  return { errors, blockers, payload }
+}
+
 /** 提交成功后清空敏感值，避免留在表单或后续渲染中。 */
 export function clearSecretValues(
   specs: readonly InputSpec[],

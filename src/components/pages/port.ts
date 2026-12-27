@@ -74,6 +74,7 @@ export interface PagesPort {
     registrationId: string,
     spec: ScheduleSpec,
     enabled?: boolean | null,
+    scheduledInputs?: Record<string, unknown> | null,
   ): Promise<TaskScheduleSnapshot>
   setTaskScheduleEnabled(registrationId: string, enabled: boolean): Promise<TaskScheduleSnapshot>
   deleteTaskSchedule(registrationId: string): Promise<TaskScheduleDeleteResult>

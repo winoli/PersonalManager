@@ -2,13 +2,16 @@
  * 任务计划编辑器（doc/04 §4.3「设置」、§4.6；doc/01 §6.2、§6.2.1）。
  *
  * - 支持每日 / 每周 / 固定间隔 / 高级 Cron（五字段）编辑与 IANA 时区；
+ * - 声明的输入参数在计划内以预设编辑（复用 InputForm/inputModel）：非敏感字段可编辑，
+ *   `secret: true` 字段一律只读禁用且绝不提交其值；必填未满足或含必填敏感项时在
+ *   启用开关旁说明原因并禁止启用；
  * - 预览未来 5 次由真实 `previewTaskSchedule` 计算，表单修改后旧预览立即作废，
  *   迟到的响应不会覆盖当前表单；
- * - 保存 / 启停 / 删除全部经真实 IPC，成功后调用 `getTaskSchedule` 做权威回读，
- *   并通知任务详情重新读取；不会启动、停止或运行任务；
+ * - 保存 / 启停 / 删除全部经真实 IPC，保存携带 `scheduledInputs`，成功后调用
+ *   `getTaskSchedule` 做权威回读（含预设），并通知任务详情重新读取；不会启动、停止或运行任务；
  * - 删除必须二次确认；保存、预览、启停、删除各自忽略重复提交。
  */
-import { useRef, useState, type FormEvent } from 'react'
+import { useMemo, useRef, useState, type FormEvent } from 'react'
 
 import type {
   ScheduleSpec,
@@ -18,6 +21,14 @@ import type {
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
 import { describeFailure } from './errors'
+import { InputForm } from './InputForm'
+import {
+  scheduledInputsDraft,
+  validateScheduledInputs,
+  type InputDraft,
+  type InputSpec,
+  type ScheduledInputBlocker,
+} from './inputModel'
 import { describeSchedule, weekdayLabel } from './labels'
 import type { PagesPort } from './port'
 import {
@@ -50,6 +61,7 @@ interface ScheduleBaseline {
   enabled: boolean
   lastOccurrenceUtc: string | null
   nextOccurrenceUtc: string | null
+  scheduledInputs: Record<string, unknown> | null
 }
 
 export interface TaskScheduleEditorProps {
@@ -57,17 +69,30 @@ export interface TaskScheduleEditorProps {
   registrationId: string
   /** 来自任务详情的当前计划（仅用于首次初始化；之后以权威回读为准）。 */
   initial: TaskSchedule
+  /** 任务详情中的已存计划参数预设（仅用于首次初始化；之后以权威回读为准）。 */
+  initialScheduledInputs?: unknown
+  /** 任务 manifest 声明的输入规格；非空时展示计划参数预设编辑器。 */
+  inputSpecs?: readonly InputSpec[]
   /** 计划发生变更后调用：让任务详情重新读取（头部下次计划等随之更新）。 */
   onChanged: () => void
 }
 
-function baselineFromTaskSchedule(schedule: TaskSchedule): ScheduleBaseline | null {
+function presetRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+function baselineFromTaskSchedule(
+  schedule: TaskSchedule,
+  scheduledInputs: unknown,
+): ScheduleBaseline | null {
   if (!schedule.spec) return null
   return {
     spec: schedule.spec,
     enabled: schedule.enabled,
     lastOccurrenceUtc: schedule.lastOccurrenceUtc,
     nextOccurrenceUtc: schedule.nextOccurrenceUtc,
+    scheduledInputs: presetRecord(scheduledInputs),
   }
 }
 
@@ -96,18 +121,26 @@ function baselineItems(baseline: ScheduleBaseline): KeyValueItem[] {
   return items
 }
 
+const EMPTY_INPUT_SPECS: readonly InputSpec[] = []
+
 export function TaskScheduleEditor({
   port,
   registrationId,
   initial,
+  initialScheduledInputs = null,
+  inputSpecs = EMPTY_INPUT_SPECS,
   onChanged,
 }: TaskScheduleEditorProps) {
+  const hasInputSpecs = inputSpecs.length > 0
   const [baseline, setBaseline] = useState<ScheduleBaseline | null>(() =>
-    baselineFromTaskSchedule(initial),
+    baselineFromTaskSchedule(initial, initialScheduledInputs),
   )
   const [form, setForm] = useState<ScheduleFormState>(() => scheduleToForm(initial.spec))
   const [enabledDraft, setEnabledDraft] = useState<boolean>(() =>
     initial.spec ? initial.enabled : true,
+  )
+  const [presetDraft, setPresetDraft] = useState<InputDraft>(() =>
+    scheduledInputsDraft(inputSpecs, initialScheduledInputs),
   )
   const [fieldErrors, setFieldErrors] = useState<ScheduleFieldErrors>({})
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -130,6 +163,24 @@ export function TaskScheduleEditor({
 
   const busyOperations = saving || toggling || deleting
 
+  const presetValidation = useMemo(
+    () => validateScheduledInputs(inputSpecs, presetDraft),
+    [inputSpecs, presetDraft],
+  )
+  const blockerText = (blocker: ScheduledInputBlocker): string =>
+    blocker.code === 'required_secret'
+      ? t('task.schedule.inputs.blockerSecret', { label: blocker.label, key: blocker.key })
+      : t('task.schedule.inputs.blockerMissing', { label: blocker.label, key: blocker.key })
+  const blockerMessages = presetValidation.blockers.map(blockerText)
+
+  const updatePreset = (key: string, value: unknown) => {
+    const spec = inputSpecs.find((candidate) => candidate.key === key)
+    // 敏感项只读，且任何情况下都不把其值写入草稿。
+    if (!spec || spec.secret) return
+    setPresetDraft((previous) => ({ ...previous, [key]: value }))
+    setNotice(null)
+  }
+
   const adoptBaseline = (snapshot: TaskScheduleSnapshot | null) => {
     setPreview(null)
     setPreviewError(null)
@@ -138,6 +189,7 @@ export function TaskScheduleEditor({
       setBaseline(null)
       setForm(scheduleToForm(null))
       setEnabledDraft(true)
+      setPresetDraft(scheduledInputsDraft(inputSpecs, null))
       return
     }
     setBaseline({
@@ -145,9 +197,11 @@ export function TaskScheduleEditor({
       enabled: snapshot.enabled,
       lastOccurrenceUtc: snapshot.lastOccurrenceUtc,
       nextOccurrenceUtc: snapshot.nextOccurrenceUtc,
+      scheduledInputs: presetRecord(snapshot.scheduledInputs),
     })
     setForm(scheduleToForm(snapshot.spec))
     setEnabledDraft(snapshot.enabled)
+    setPresetDraft(scheduledInputsDraft(inputSpecs, snapshot.scheduledInputs))
   }
 
   const readbackSchedule = async (
@@ -227,6 +281,32 @@ export function TaskScheduleEditor({
     if (savingRef.current) return
     const spec = buildFromForm()
     if (!spec) return
+    let successMessage = t('task.schedule.saved')
+    let successTone: NoticeTone = 'success'
+    // 计划参数预设：非敏感字段必须通过校验；启用时必填项必须全部满足。
+    if (hasInputSpecs) {
+      if (Object.keys(presetValidation.errors).length > 0) {
+        setNotice({ tone: 'error', message: t('task.schedule.inputs.invalid') })
+        return
+      }
+      if (enabledDraft && presetValidation.blockers.length > 0) {
+        setNotice({
+          tone: 'error',
+          message: t('task.schedule.inputs.enableBlockedNotice', {
+            reasons: blockerMessages.join(' '),
+          }),
+        })
+        return
+      }
+      if (presetValidation.blockers.length > 0 || presetValidation.payload === null) {
+        // 必填项未满足时后端只接受不带预设的停用保存（保留已存预设），
+        // 因此不发送对象；回读后以权威状态为准并明确提示预设未更新。
+        successMessage = t('task.schedule.inputs.savedWithoutPreset')
+        successTone = 'warning'
+      }
+    }
+    const presetPayload =
+      hasInputSpecs && presetValidation.blockers.length === 0 ? presetValidation.payload : null
     // 提交开始后在途预览全部作废。
     previewRequestRef.current += 1
     previewInFlightRef.current = false
@@ -239,8 +319,10 @@ export function TaskScheduleEditor({
     savingRef.current = true
     setSaving(true)
     try {
-      const saved = await port.saveTaskSchedule(registrationId, spec, enabledDraft)
-      await readbackSchedule(t('task.schedule.saved'), saved)
+      const saved = hasInputSpecs
+        ? await port.saveTaskSchedule(registrationId, spec, enabledDraft, presetPayload)
+        : await port.saveTaskSchedule(registrationId, spec, enabledDraft)
+      await readbackSchedule(successMessage, saved, successTone)
       onChanged()
     } catch (cause) {
       setNotice({
@@ -566,15 +648,50 @@ export function TaskScheduleEditor({
           </div>
         ) : null}
 
-        <label className="pm-check">
-          <input
-            type="checkbox"
-            className="pm-radio"
-            checked={enabledDraft}
-            onChange={(event) => setEnabledDraft(event.target.checked)}
-          />
-          <span>{t('task.schedule.enabledLabel')}</span>
-        </label>
+        {hasInputSpecs ? (
+          <div className="pm-schedule-inputs">
+            <InputForm
+              idPrefix="pm-schedule-input"
+              specs={inputSpecs}
+              draft={presetDraft}
+              errors={presetValidation.errors}
+              disabled={busyOperations}
+              canRefill={false}
+              lockSecrets
+              label={t('task.schedule.inputs.title')}
+              lead={t('task.schedule.inputs.lead')}
+              onChange={updatePreset}
+              onRefill={() => undefined}
+            />
+          </div>
+        ) : null}
+
+        <div className="pm-field">
+          <label className="pm-check">
+            <input
+              type="checkbox"
+              className="pm-radio"
+              checked={enabledDraft}
+              onChange={(event) => setEnabledDraft(event.target.checked)}
+              aria-describedby={
+                blockerMessages.length > 0 ? 'pm-schedule-enable-warning' : undefined
+              }
+            />
+            <span>{t('task.schedule.enabledLabel')}</span>
+          </label>
+          {blockerMessages.length > 0 ? (
+            <div className="pm-field__warning" id="pm-schedule-enable-warning" role="status">
+              <p className="pm-field__warningTitle">
+                {t('task.schedule.inputs.enableBlocked')}
+              </p>
+              <ul>
+                {blockerMessages.map((message) => (
+                  <li key={message}>{message}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
 
         <div className="pm-page__actions">
           <ActionButton

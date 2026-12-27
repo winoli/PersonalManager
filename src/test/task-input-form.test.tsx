@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { ShellPort } from '@/components/shell/contracts'
@@ -21,6 +21,11 @@ function renderTask(port: ReturnType<typeof pagesPort>, path = '/tasks/t1') {
   const view = renderApp(basePort(), path, { pagesPort: port })
   const header = () => view.container.querySelector('header.pm-page__header') as HTMLElement
   return { ...view, header }
+}
+
+/** 运行参数表单（页头）与计划参数预设表单（设置区）同时存在，查询时限定到运行表单。 */
+async function runForm(): Promise<HTMLElement> {
+  return await screen.findByRole('group', { name: '运行参数' })
 }
 
 const fullSpecs = [
@@ -57,13 +62,14 @@ describe('4.3 任务运行参数表单', () => {
     })
     renderTask(port)
 
-    const query = await screen.findByLabelText(/查询/)
+    const run = await runForm()
+    const query = await within(run).findByLabelText(/查询/)
     expect(query).toHaveAttribute('type', 'text')
-    const token = screen.getByLabelText(/令牌/) as HTMLInputElement
+    const token = within(run).getByLabelText(/令牌/) as HTMLInputElement
     expect(token).toHaveAttribute('type', 'password')
     expect(token.value).toBe('')
-    expect(screen.getByLabelText(/强制/)).toHaveAttribute('type', 'checkbox')
-    expect(screen.getByRole('group', { name: '运行参数' })).toBeInTheDocument()
+    expect(within(run).getByLabelText(/强制/)).toHaveAttribute('type', 'checkbox')
+    expect(run).toHaveAccessibleName('运行参数')
     expect(screen.getByRole('button', { name: '运行' })).toBeDisabled()
   })
 
@@ -73,28 +79,33 @@ describe('4.3 任务运行参数表单', () => {
     })
     renderTask(port)
 
-    await screen.findByLabelText(/查询/)
-    fireEvent.change(screen.getByLabelText(/数量/), { target: { value: '9' } })
-    fireEvent.change(screen.getByLabelText(/模式/), { target: { value: 'unknown' } })
-    fireEvent.change(screen.getByLabelText(/文件/), { target: { value: '\\\\server\\share\\a.txt' } })
-    fireEvent.change(screen.getByLabelText(/目录/), { target: { value: 'relative\\dir' } })
+    const run = await runForm()
+    await within(run).findByLabelText(/查询/)
+    fireEvent.change(within(run).getByLabelText(/数量/), { target: { value: '9' } })
+    fireEvent.change(within(run).getByLabelText(/模式/), { target: { value: 'unknown' } })
+    fireEvent.change(within(run).getByLabelText(/文件/), {
+      target: { value: '\\\\server\\share\\a.txt' },
+    })
+    fireEvent.change(within(run).getByLabelText(/目录/), { target: { value: 'relative\\dir' } })
 
-    expect(await screen.findByText('此项为必填。')).toBeInTheDocument()
-    expect(screen.getByText('数值需在 1 到 5 之间。')).toBeInTheDocument()
-    expect(screen.getAllByText('请输入本机盘符绝对路径。')).toHaveLength(2)
+    expect(await within(run).findByText('此项为必填。')).toBeInTheDocument()
+    expect(within(run).getByText('数值需在 1 到 5 之间。')).toBeInTheDocument()
+    expect(within(run).getAllByText('请输入本机盘符绝对路径。')).toHaveLength(2)
     const runButton = screen.getByRole('button', { name: '运行' })
     expect(runButton).toBeDisabled()
     fireEvent.click(runButton)
     expect(port.runTask).not.toHaveBeenCalled()
 
-    fireEvent.change(screen.getByLabelText(/数量/), { target: { value: '2' } })
-    expect(screen.queryByText('数值需在 1 到 5 之间。')).toBeNull()
-    fireEvent.change(screen.getByLabelText(/数量/), { target: { value: '2.5' } })
-    expect(screen.getByText('必须为整数。')).toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText(/文件/), { target: { value: 'D:\\data\\a.exe' } })
-    expect(screen.getByText('文件扩展名必须为 .txt。')).toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText(/查询/), { target: { value: '123456789' } })
-    expect(screen.getByText('长度需在 0 到 8 个字符之间。')).toBeInTheDocument()
+    fireEvent.change(within(run).getByLabelText(/数量/), { target: { value: '2' } })
+    expect(within(run).queryByText('数值需在 1 到 5 之间。')).toBeNull()
+    fireEvent.change(within(run).getByLabelText(/数量/), { target: { value: '2.5' } })
+    expect(within(run).getByText('必须为整数。')).toBeInTheDocument()
+    fireEvent.change(within(run).getByLabelText(/文件/), {
+      target: { value: 'D:\\data\\a.exe' },
+    })
+    expect(within(run).getByText('文件扩展名必须为 .txt。')).toBeInTheDocument()
+    fireEvent.change(within(run).getByLabelText(/查询/), { target: { value: '123456789' } })
+    expect(within(run).getByText('长度需在 0 到 8 个字符之间。')).toBeInTheDocument()
   })
 
   it('校验通过后只发送已声明键，提交成功后清空敏感值', async () => {
@@ -105,14 +116,15 @@ describe('4.3 任务运行参数表单', () => {
     })
     renderTask(port)
 
-    fireEvent.change(await screen.findByLabelText(/查询/), { target: { value: 'backup' } })
-    fireEvent.change(screen.getByLabelText(/备注/), { target: { value: '' } })
-    fireEvent.change(screen.getByLabelText(/令牌/), { target: { value: 's3cret' } })
-    fireEvent.change(screen.getByLabelText(/数量/), { target: { value: '3' } })
-    fireEvent.click(screen.getByLabelText(/强制/))
-    fireEvent.change(screen.getByLabelText(/模式/), { target: { value: 'safe' } })
-    fireEvent.change(screen.getByLabelText(/文件/), { target: { value: 'D:\\data\\a.txt' } })
-    fireEvent.change(screen.getByLabelText(/目录/), { target: { value: 'D:\\data' } })
+    const run = await runForm()
+    fireEvent.change(await within(run).findByLabelText(/查询/), { target: { value: 'backup' } })
+    fireEvent.change(within(run).getByLabelText(/备注/), { target: { value: '' } })
+    fireEvent.change(within(run).getByLabelText(/令牌/), { target: { value: 's3cret' } })
+    fireEvent.change(within(run).getByLabelText(/数量/), { target: { value: '3' } })
+    fireEvent.click(within(run).getByLabelText(/强制/))
+    fireEvent.change(within(run).getByLabelText(/模式/), { target: { value: 'safe' } })
+    fireEvent.change(within(run).getByLabelText(/文件/), { target: { value: 'D:\\data\\a.txt' } })
+    fireEvent.change(within(run).getByLabelText(/目录/), { target: { value: 'D:\\data' } })
 
     const runButton = screen.getByRole('button', { name: '运行' })
     expect(runButton).toBeEnabled()
@@ -131,7 +143,9 @@ describe('4.3 任务运行参数表单', () => {
     })
     expect(typeof runTask.mock.calls[0][2]).toBe('string')
     expect(await screen.findByText('req-inputs')).toBeInTheDocument()
-    await waitFor(() => expect((screen.getByLabelText(/令牌/) as HTMLInputElement).value).toBe(''))
+    await waitFor(() =>
+      expect((within(run).getByLabelText(/令牌/) as HTMLInputElement).value).toBe(''),
+    )
   })
 
   it('提交结果待确认时重试沿用同一幂等键与同一组参数', async () => {
@@ -149,7 +163,9 @@ describe('4.3 任务运行参数表单', () => {
     })
     renderTask(port)
 
-    fireEvent.change(await screen.findByLabelText(/查询/), { target: { value: 'alpha' } })
+    fireEvent.change(await within(await runForm()).findByLabelText(/查询/), {
+      target: { value: 'alpha' },
+    })
     fireEvent.click(screen.getByRole('button', { name: '运行' }))
     const panel = await screen.findByRole('alert', { name: '提交结果待确认' })
     const firstKey = runTask.mock.calls[0][2]
@@ -174,10 +190,15 @@ describe('4.3 任务运行参数表单', () => {
     })
     renderTask(port)
 
-    await screen.findByLabelText(/查询/)
+    const run = await runForm()
+    await within(run).findByLabelText(/查询/)
     fireEvent.click(screen.getByRole('button', { name: '回填上次手动运行值' }))
-    expect((screen.getByLabelText(/查询/) as HTMLInputElement).value).toBe('previous')
-    expect((screen.getByLabelText(/令牌/) as HTMLInputElement).value).toBe('')
+    expect((within(run).getByLabelText(/查询/) as HTMLInputElement).value).toBe('previous')
+    expect((within(run).getByLabelText(/令牌/) as HTMLInputElement).value).toBe('')
+    // 回填只作用于运行表单，不会把上次手动值写入计划参数预设。
+    const preset = screen.getByRole('group', { name: '计划参数预设' })
+    expect((within(preset).getByLabelText(/查询/) as HTMLInputElement).value).toBe('')
+    expect((within(preset).getByLabelText(/令牌/) as HTMLInputElement).value).toBe('')
   })
 
   it('模型：忽略结构不完整的声明并复刻后端归一化', () => {

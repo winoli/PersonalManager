@@ -6,13 +6,13 @@
  * - 当前执行：每个活动 Execution 独立卡片，可单独停止；多个活动执行时提供“全部停止”；
  *   `queuedOne` 单独展示并可取消排队（结果以返回的请求状态为准）。
  * - 计划与任务策略：计划支持每日/每周/固定间隔/Cron 五项编辑、时区、未来 5 次预览、
- *   保存、启停与二次确认删除；任务策略支持重叠策略、并行上限、超时、重试与停止宽限。
- *   写操作全部经真实 IPC 并在成功后权威回读，不会运行任务。
+ *   非敏感计划参数预设、保存、启停与二次确认删除；任务策略支持重叠策略、并行上限、
+ *   超时、重试与停止宽限。写操作全部经真实 IPC 并在成功后权威回读，不会运行任务。
  * - 最近执行结果：按需读取 `getExecutionDetail` 展开尝试、产物与结构化事件。
  * - 请求历史与执行历史：游标分页、按需读取请求详情；日志区复用受管日志面板
  *   查看真实 run 日志（stdout / stderr 筛选、向前加载、刷新尾部）。
  * - 计划与任务策略：写操作成功后刷新详情与历史；AI 网关访问策略、协议诊断、
- *   计划参数预设、插件扩展标签与声明式结果区尚未接入，页面明确说明，不显示示例数据。
+ *   插件扩展标签与声明式结果区尚未接入，页面明确说明，不显示示例数据。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Play, Square } from 'lucide-react'
@@ -678,6 +678,8 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
           port={port}
           registrationId={registrationId}
           initial={detail.schedule}
+          initialScheduledInputs={detail.scheduledInputs}
+          inputSpecs={inputSpecs}
           onChanged={resource.reload}
         />
       </Section>

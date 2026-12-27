@@ -62,8 +62,10 @@ export function createPagesClientPort(): PagesPort {
     applyConfigImport: (request) => applyConfigImport(request),
     previewTaskSchedule: (spec, count) => previewTaskSchedule(spec, count ?? null),
     getTaskSchedule: (registrationId) => getTaskSchedule(registrationId),
-    saveTaskSchedule: (registrationId, spec, enabled) =>
-      saveTaskSchedule(registrationId, spec, enabled ?? null),
+    saveTaskSchedule: (registrationId, spec, enabled, scheduledInputs) =>
+      scheduledInputs === undefined
+        ? saveTaskSchedule(registrationId, spec, enabled ?? null)
+        : saveTaskSchedule(registrationId, spec, enabled ?? null, scheduledInputs),
     setTaskScheduleEnabled: (registrationId, enabled) =>
       setTaskScheduleEnabled(registrationId, enabled),
     deleteTaskSchedule: (registrationId) => deleteTaskSchedule(registrationId),
