@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -31,6 +32,9 @@ import { useMediaQuery } from '@/components/shell/useMediaQuery'
 import { useNotifications } from '@/components/shell/useNotifications'
 import { useShellInvalidation, useTopicRevision } from '@/components/shell/useShellInvalidation'
 import { useShellNavigation } from '@/components/shell/useShellNavigation'
+import { PluginHostProvider } from '@/features/plugins/PluginHostContext'
+import { PluginManagePage, PluginViewPage } from '@/features/plugins/PluginPage'
+import { withPluginShellCapabilities } from '@/features/plugins/pluginTheme'
 import { t } from '@/i18n'
 
 const COLLAPSED_STORAGE_KEY = 'pm.sidebar.collapsed'
@@ -121,14 +125,18 @@ function placeholderCopy(route: AppRoute): PlaceholderCopy | null {
  * `src/api/client.ts` 中实现后由入口注入。
  */
 export function App({ port = null, pagesPort = null, navigateEvents = null }: AppProps) {
+  const shellPort = useMemo(
+    () => port ? withPluginShellCapabilities(port, pagesPort) : null,
+    [pagesPort, port],
+  )
   // 先订阅失效通知，再读取快照（doc/04 §7.1）。
-  const invalidation = useShellInvalidation(port)
+  const invalidation = useShellInvalidation(shellPort)
   // 页面在导航失效信号变化时重新读取各自快照。
   const pageRevision = useTopicRevision(invalidation, 'navigation')
-  const nav = useShellNavigation(port, invalidation)
+  const nav = useShellNavigation(shellPort, invalidation)
   const systemAppearance = useSystemAppearance()
-  const appearance = useAppearance(port, invalidation, systemAppearance)
-  const notifications = useNotifications(port, invalidation)
+  const appearance = useAppearance(shellPort, invalidation, systemAppearance)
+  const notifications = useNotifications(shellPort, invalidation)
 
   const [route, setRoute] = useState<AppRoute>(() => matchRoute(window.location.pathname))
   const [searchOpen, setSearchOpen] = useState(false)
@@ -291,6 +299,16 @@ export function App({ port = null, pagesPort = null, navigateEvents = null }: Ap
         </div>
       </div>
     )
+  } else if (pagesPort && route.name === 'pluginManage') {
+    content = <PluginManagePage key={route.registrationId} registrationId={route.registrationId} />
+  } else if (pagesPort && route.name === 'pluginView') {
+    content = (
+      <PluginViewPage
+        key={`${route.registrationId}:${route.viewId}`}
+        registrationId={route.registrationId}
+        viewId={route.viewId}
+      />
+    )
   } else if (pagesPort && route.name === 'dashboard') {
     content = (
       <DashboardPage
@@ -351,36 +369,43 @@ export function App({ port = null, pagesPort = null, navigateEvents = null }: Ap
   }
 
   return (
-    <div className="pm-app" data-sidebar-collapsed={collapsed ? 'true' : 'false'}>
-      <a className="pm-skip-link" href="#pm-main" onClick={handleSkipToMain}>
-        {t('app.skipToMain')}
-      </a>
+    <PluginHostProvider
+      port={pagesPort}
+      navigation={nav.snapshot}
+      appearance={appearance}
+      navigate={navigate}
+    >
+      <div className="pm-app" data-sidebar-collapsed={collapsed ? 'true' : 'false'}>
+        <a className="pm-skip-link" href="#pm-main" onClick={handleSkipToMain}>
+          {t('app.skipToMain')}
+        </a>
 
-      <Sidebar
-        port={port}
-        nav={nav}
-        route={route}
-        collapsed={collapsed}
-        onSetCollapsed={handleSetCollapsed}
-        navigate={navigate}
-      />
-
-      <div className="pm-shell">
-        <Toolbar
-          breadcrumb={breadcrumb}
+        <Sidebar
+          port={shellPort}
+          nav={nav}
+          route={route}
+          collapsed={collapsed}
+          onSetCollapsed={handleSetCollapsed}
           navigate={navigate}
-          appearance={appearance}
-          notifications={notifications}
-          searchOpen={searchOpen}
-          onOpenSearch={openSearch}
-          searchTriggerRef={searchTriggerRef}
         />
-        <main id="pm-main" ref={mainRef} className="pm-main" tabIndex={-1}>
-          {content}
-        </main>
-      </div>
 
-      {searchOpen ? <SearchDialog port={port} navigate={navigate} onClose={closeSearch} /> : null}
-    </div>
+        <div className="pm-shell">
+          <Toolbar
+            breadcrumb={breadcrumb}
+            navigate={navigate}
+            appearance={appearance}
+            notifications={notifications}
+            searchOpen={searchOpen}
+            onOpenSearch={openSearch}
+            searchTriggerRef={searchTriggerRef}
+          />
+          <main id="pm-main" ref={mainRef} className="pm-main" tabIndex={-1}>
+            {content}
+          </main>
+        </div>
+
+        {searchOpen ? <SearchDialog port={shellPort} navigate={navigate} onClose={closeSearch} /> : null}
+      </div>
+    </PluginHostProvider>
   )
 }

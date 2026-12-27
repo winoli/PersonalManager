@@ -10,6 +10,7 @@ import { ExternalLink, Square } from 'lucide-react'
 import type { DashboardSnapshot } from '@/api/client'
 import type { ShellNavigationSnapshot } from '@/components/shell/contracts'
 import { ROUTES, servicePath, taskPath } from '@/components/shell/router'
+import { PluginDashboardWidgets } from '@/features/plugins/PluginDashboardWidgets'
 import { formatDateTime, formatShortDateTime, isoTitle, t } from '@/i18n'
 
 import { describeFailure } from './errors'
@@ -120,7 +121,9 @@ export function DashboardPage({ port, nav, navigate, refreshToken }: DashboardPa
 
   const lead = <p className="pm-page__lead">{t('dashboard.lead')}</p>
 
+  const hasPluginCandidates = nav?.items.some((item) => item.kind === 'plugin') ?? false
   const isEmpty =
+    !hasPluginCandidates &&
     snapshot.summary.activeTaskCount === 0 &&
     snapshot.summary.activeExecutionCount === 0 &&
     snapshot.summary.readyServiceCount === 0 &&
@@ -305,13 +308,7 @@ export function DashboardPage({ port, nav, navigate, refreshToken }: DashboardPa
         )}
       </Section>
 
-      {snapshot.dashboardWidgets.length > 0 ? (
-        <Section title={t('dashboard.widgetsTitle')}>
-          <p className="pm-page__text">
-            {t('dashboard.widgetsPending', { count: snapshot.dashboardWidgets.length })}
-          </p>
-        </Section>
-      ) : null}
+      <PluginDashboardWidgets navigation={nav} refreshToken={refreshToken} />
 
       <Section title={t('dashboard.scheduleTitle')}>
         {snapshot.nextScheduled.length === 0 ? (

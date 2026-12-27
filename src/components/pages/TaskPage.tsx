@@ -11,8 +11,8 @@
  * - 最近执行结果：按需读取 `getExecutionDetail` 展开尝试、产物与结构化事件。
  * - 请求历史与执行历史：游标分页、按需读取请求详情；日志区复用受管日志面板
  *   查看真实 run 日志（stdout / stderr 筛选、向前加载、刷新尾部）。
- * - 计划与任务策略：写操作成功后刷新详情与历史；AI 网关访问策略、协议诊断、
- *   插件扩展标签与声明式结果区尚未接入，页面明确说明，不显示示例数据。
+ * - 计划与任务策略：写操作成功后刷新详情与历史；AI 网关访问策略、协议诊断尚未接入，
+ *   页面明确说明，不显示示例数据。插件扩展标签/动作按后端贡献目录追加渲染（8.2）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Play, Square } from 'lucide-react'
@@ -71,6 +71,7 @@ import {
 } from './ui'
 import { useNow } from './useNow'
 import { usePageResource } from './usePageResource'
+import { PluginDetailExtensions } from '@/features/plugins/PluginDetailExtensions'
 
 export interface TaskPageProps {
   port: PagesPort
@@ -508,6 +509,8 @@ export function TaskPage({ port, registrationId, refreshToken }: TaskPageProps) 
         ) : null}
         {stopAllMessage ? <InlineNotice tone="info">{stopAllMessage}</InlineNotice> : null}
       </header>
+
+      <PluginDetailExtensions targetRegistrationId={registrationId} targetKind="task" />
 
       {uncertain ? (
         <section

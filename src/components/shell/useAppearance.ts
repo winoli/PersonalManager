@@ -25,6 +25,7 @@ export interface AppearanceState {
   density: Density
   themes: ThemeDescriptor[]
   resolvedTokens: Record<string, string>
+  warnings: readonly string[]
   sidebarIndicator?: SidebarIndicator
   focusStyle?: FocusStyle
   /** 与当前状态对应的后端生效主题；本地乐观切换后置空，避免沿用过期装饰属性。 */
@@ -54,6 +55,7 @@ const INITIAL_STATE: AppearanceState = {
   density: DEFAULT_APPEARANCE.density,
   themes: [...BUILTIN_THEMES],
   resolvedTokens: {},
+  warnings: [],
   activeThemeId: null,
 }
 
@@ -65,6 +67,7 @@ function adoptSnapshot(snapshot: ThemeCatalogSnapshot): AppearanceState {
     density: snapshot.density,
     themes: snapshot.themes && snapshot.themes.length > 0 ? snapshot.themes : [...BUILTIN_THEMES],
     resolvedTokens: snapshot.resolvedTokens ?? {},
+    warnings: snapshot.warnings ?? [],
     sidebarIndicator: snapshot.sidebarIndicator,
     focusStyle: snapshot.focusStyle,
     activeThemeId: snapshot.activeThemeId,
@@ -78,6 +81,13 @@ function applyPatch(state: AppearanceState, patch: AppearanceUpdate): Appearance
     preferredLightTheme: patch.preferredLightTheme ?? state.preferredLightTheme,
     preferredDarkTheme: patch.preferredDarkTheme ?? state.preferredDarkTheme,
     density: patch.density ?? state.density,
+    // 主题变化时不能沿用上一套插件 tokens；密度变化则保留当前覆写。
+    resolvedTokens:
+      patch.preference !== undefined ||
+      patch.preferredLightTheme !== undefined ||
+      patch.preferredDarkTheme !== undefined
+        ? {}
+        : state.resolvedTokens,
     // 乐观切换后快照装饰属性不再对应当前主题，解析时忽略直到后端返回新快照。
     activeThemeId: null,
   }

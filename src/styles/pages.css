@@ -1025,3 +1025,316 @@
     transition: none;
   }
 }
+
+/* --------------------------------------------------------------------------
+   插件混合宿主与声明式 ui.blocks（doc/04 §12.1、§15.7；doc/02 §14.5）
+   仅使用语义 token，两套内置基线与插件主题覆写自动生效。
+   -------------------------------------------------------------------------- */
+
+.pm-plugin-detail {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pm-plugin-slotGroups {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
+.pm-plugin-slotGroup {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  display: grid;
+  gap: var(--space-2);
+  align-content: start;
+}
+
+.pm-plugin-slotGroup legend {
+  padding: 0 var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  font-weight: 600;
+}
+
+.pm-plugin-permissions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.pm-plugin-themes {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+}
+
+.pm-plugin-widgets {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  align-items: start;
+}
+
+.pm-plugin-widget {
+  min-width: 0;
+}
+
+.pm-plugin-widget[data-size="lg"] {
+  grid-column: 1 / -1;
+}
+
+.pm-plugin-frame {
+  position: relative;
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.pm-plugin-frame__loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--bg-canvas);
+  z-index: 1;
+}
+
+.pm-plugin-frame__surface {
+  width: 100%;
+  min-height: 180px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.pm-plugin-frame[data-slot-type="dashboardWidget"] .pm-plugin-frame__surface {
+  height: calc(100% - 28px);
+  min-height: 0;
+}
+
+.pm-plugin-frame__securityNote {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-plugin-declarative {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pm-plugin-declarative__toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.pm-declarative {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pm-declarative__section {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pm-declarative__heading {
+  margin: 0;
+  color: var(--text-primary);
+}
+
+.pm-declarative__text {
+  margin: 0;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.pm-declarative__text[data-tone="muted"] {
+  color: var(--text-muted);
+}
+
+.pm-declarative__text[data-tone="success"] {
+  color: var(--status-success-text);
+}
+
+.pm-declarative__text[data-tone="warning"] {
+  color: var(--status-warning-text);
+}
+
+.pm-declarative__text[data-tone="error"] {
+  color: var(--status-error-text);
+}
+
+.pm-declarative__markdown {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.pm-declarative__markdownHeading {
+  margin: 0;
+  color: var(--text-primary);
+}
+
+.pm-declarative__markdownList {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+}
+
+.pm-declarative__table {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.pm-declarative__tableWrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.pm-declarative__tableWrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  color: var(--text-primary);
+}
+
+.pm-declarative__tableWrap th,
+.pm-declarative__tableWrap td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.pm-declarative__tableWrap thead th {
+  color: var(--text-secondary);
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--bg-surface-hover);
+}
+
+.pm-declarative__tableWrap tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.pm-declarative__tableWrap thead .pm-link-button {
+  color: inherit;
+}
+
+.pm-declarative__chart {
+  margin: 0;
+  display: grid;
+  gap: var(--space-2);
+  max-width: 640px;
+}
+
+.pm-declarative__chartSvg {
+  width: 100%;
+  height: auto;
+  color: var(--text-secondary);
+}
+
+.pm-declarative__pie {
+  width: 160px;
+  aspect-ratio: 1 / 1;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+}
+
+.pm-declarative__legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+}
+
+.pm-declarative__legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-declarative__legendMark {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-sm);
+}
+
+.pm-declarative__mediaGrid {
+  display: grid;
+  gap: var(--space-2);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.pm-declarative__mediaGrid[data-columns="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.pm-declarative__mediaGrid[data-columns="4"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.pm-declarative__mediaItem {
+  margin: 0;
+  display: grid;
+  gap: var(--space-1);
+  align-content: start;
+  min-width: 0;
+}
+
+.pm-declarative__mediaItem img,
+.pm-declarative__mediaItem video {
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.pm-declarative__mediaItem figcaption {
+  display: grid;
+  gap: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+  overflow-wrap: anywhere;
+}
+
+.pm-declarative__mediaPlaceholder {
+  display: grid;
+  place-items: center;
+  min-height: 120px;
+  padding: var(--space-2);
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  text-align: center;
+  font-size: var(--font-caption-size);
+  line-height: var(--font-caption-line);
+}
+
+.pm-declarative__unit {
+  margin-left: var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+}

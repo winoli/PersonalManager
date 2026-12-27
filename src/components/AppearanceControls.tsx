@@ -62,6 +62,11 @@ export function AppearanceControls({ appearance, variant }: AppearanceControlsPr
 
   const resolvedText = buildResolvedText(appearance, nameOf)
   const isSystem = state.preference === 'system'
+  const activeDescriptor = themes.find((theme) => theme.id === appearance.resolved.themeId)
+  const themeWarnings = [
+    ...state.warnings,
+    ...(activeDescriptor?.warnings ?? []),
+  ].filter((warning, index, all) => all.indexOf(warning) === index)
 
   const renderThemeOption = (theme: ThemeDescriptor) => (
     <label key={theme.id} className="pm-appearance__option">
@@ -222,6 +227,22 @@ export function AppearanceControls({ appearance, variant }: AppearanceControlsPr
           ))}
         </div>
       </fieldset>
+
+      {appearance.resolved.fallbackApplied ? (
+        <p className="pm-appearance__warning" role="status">
+          {t('appearance.fallback', { theme: nameOf(appearance.resolved.baseTheme) })}
+        </p>
+      ) : null}
+      {themeWarnings.map((warning) => (
+        <p className="pm-appearance__warning" role="status" key={warning}>
+          {t('appearance.pluginWarning', { message: warning })}
+        </p>
+      ))}
+      {activeDescriptor?.contrast?.some((check) => !check.passesAa) ? (
+        <p className="pm-appearance__warning" role="status">
+          {t('appearance.contrastWarning')}
+        </p>
+      ) : null}
 
       <div className="pm-appearance__status" aria-live="polite">
         {appearance.status === 'loading' ? (

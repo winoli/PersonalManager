@@ -4,7 +4,11 @@
  */
 import {
   applyConfigImport,
+  bindPluginService,
+  cancelPluginAction,
   cancelQueuedRequest,
+  clearPluginKv,
+  controlPluginService,
   createAiModelRoute,
   createAiProvider,
   createExternalCaller,
@@ -30,6 +34,10 @@ import {
   getGatewaySettings,
   getGatewayStatus,
   getNotificationDeliveries,
+  getPluginContributions,
+  getPluginKvUsage,
+  getPluginPackageDetail,
+  getPluginThemeCatalog,
   getQuietHours,
   getRequestDetail,
   getRunLogPage,
@@ -47,10 +55,13 @@ import {
   listExternalCallers,
   listNotificationChannels,
   listNotificationRoutes,
+  listPluginActionRuns,
+  listPluginServiceDependencies,
   precheckRegistration,
   previewConfigImport,
   previewTaskSchedule,
   registerPackage,
+  reloadPlugin,
   restartService,
   revokeExternalCallerToken,
   rotateExternalCallerToken,
@@ -59,7 +70,15 @@ import {
   saveTaskSchedule,
   setCallerScriptPermission,
   setExternalCallerEnabled,
+  setPluginActionConcurrency,
+  setPluginAuthorizedTargets,
+  setPluginDevUiUrl,
+  setPluginMediaRoots,
+  setPluginPermissions,
+  setPluginSlotEnabled,
+  setPluginWidgetOrder,
   setTaskScheduleEnabled,
+  startPluginAction,
   startService,
   stopExecution,
   stopService,
@@ -68,6 +87,7 @@ import {
   tailServiceLog,
   testAiProvider,
   testNotificationChannel,
+  unbindPluginService,
   updateAiModelRoute,
   updateAiProvider,
   updateExternalCaller,
@@ -168,5 +188,35 @@ export function createPagesClientPort(): PagesPort {
     tailRunLog: (runId, query = {}) => tailRunLog(runId, query),
     getServiceLogPage: (sessionId, query = {}) => getServiceLogPage(sessionId, query),
     tailServiceLog: (sessionId, query = {}) => tailServiceLog(sessionId, query),
+
+    getPluginPackageDetail: (registrationId) => getPluginPackageDetail(registrationId),
+    setPluginSlotEnabled: (registrationId, slot, slotId, enabled) =>
+      setPluginSlotEnabled(registrationId, slot, slotId, enabled),
+    setPluginWidgetOrder: (registrationId, order) => setPluginWidgetOrder(registrationId, order),
+    setPluginPermissions: (registrationId, permissions, confirmed = false) =>
+      setPluginPermissions(registrationId, permissions, confirmed),
+    setPluginAuthorizedTargets: (registrationId, targets) =>
+      setPluginAuthorizedTargets(registrationId, targets),
+    setPluginMediaRoots: (registrationId, roots) => setPluginMediaRoots(registrationId, roots),
+    setPluginDevUiUrl: (registrationId, devUiUrl) => setPluginDevUiUrl(registrationId, devUiUrl),
+    setPluginActionConcurrency: (registrationId, limit) =>
+      setPluginActionConcurrency(registrationId, limit),
+    reloadPlugin: (request) => reloadPlugin(request),
+    listPluginActionRuns: (registrationId, limit = 50) =>
+      listPluginActionRuns(registrationId, limit),
+    startPluginAction: (request) => startPluginAction(request),
+    cancelPluginAction: (runId) => cancelPluginAction(runId),
+    getPluginKvUsage: (registrationId) => getPluginKvUsage(registrationId),
+    clearPluginKv: (registrationId) => clearPluginKv(registrationId),
+    getPluginThemeCatalog: () => getPluginThemeCatalog(),
+    getPluginContributions: (registrationId) => getPluginContributions(registrationId),
+    listPluginServiceDependencies: (registrationId) =>
+      listPluginServiceDependencies(registrationId),
+    bindPluginService: (registrationId, serviceRegistrationId) =>
+      bindPluginService(registrationId, serviceRegistrationId),
+    unbindPluginService: (registrationId, serviceRegistrationId) =>
+      unbindPluginService(registrationId, serviceRegistrationId),
+    controlPluginService: (registrationId, serviceRegistrationId, action, confirmed = false) =>
+      controlPluginService(registrationId, serviceRegistrationId, action, confirmed),
   }
 }

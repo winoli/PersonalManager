@@ -165,9 +165,8 @@ describe('4.2 概览页', () => {
     expect(readyLink).toHaveAttribute('rel', 'noopener noreferrer')
     expect(within(services).getAllByRole('button', { name: '复制访问地址' })).toHaveLength(1)
 
-    // 小组件占位
-    const widgets = screen.getByRole('region', { name: '插件小组件' })
-    expect(widgets).toHaveTextContent('已收到 2 个插件小组件，但宿主小组件渲染尚未接入。')
+    // 小组件：导航快照没有已启用的插件页时，宿主不渲染占位区
+    expect(screen.queryByRole('region', { name: '插件小组件' })).not.toBeInTheDocument()
 
     // 下一批计划
     const schedule = screen.getByRole('region', { name: '下一批计划' })

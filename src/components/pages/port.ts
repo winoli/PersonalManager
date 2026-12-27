@@ -8,6 +8,7 @@
 import type {
   ActivityPage,
   ActivityQuery,
+  BoundServiceAction,
   AiProviderInput,
   AiProviderView,
   CallerScriptPermission,
@@ -40,6 +41,15 @@ import type {
   NotificationRoute,
   NotificationRouteInput,
   NotificationTestResult,
+  PluginActionRunView,
+  PluginAuthorizedTarget,
+  PluginContributionsForTarget,
+  PluginKvUsage,
+  PluginPackageDetail,
+  PluginReloadOutcome,
+  PluginReloadRequest,
+  PluginSlotKind,
+  PluginThemeCatalog,
   PrecheckResult,
   PrincipalType,
   ProviderTestResult,
@@ -54,12 +64,14 @@ import type {
   ScheduleSpec,
   ScriptAiPolicy,
   ServiceActionSnapshot,
+  ServiceBindingView,
   ServiceDetail,
   ServicePolicyDto,
   ServicePolicySnapshot,
   ServiceSessionDetail,
   ServiceSessionHistoryPage,
   ServiceSessionHistoryQuery,
+  StartPluginActionRequest,
   TaskDetail,
   TaskPolicyDto,
   TaskPolicySnapshot,
@@ -180,4 +192,46 @@ export interface PagesPort {
   tailRunLog(runId: string, query?: LogTailQuery): Promise<LogPage>
   getServiceLogPage(sessionId: string, query?: LogPageQuery): Promise<LogPage>
   tailServiceLog(sessionId: string, query?: LogTailQuery): Promise<LogPage>
+
+  // 8.2 插件混合 UI。可选方法让仅注入旧页面的外壳继续显示“尚未接入”。
+  getPluginPackageDetail?(registrationId: string): Promise<PluginPackageDetail>
+  setPluginSlotEnabled?(
+    registrationId: string,
+    slot: PluginSlotKind,
+    slotId: string,
+    enabled: boolean,
+  ): Promise<PluginPackageDetail>
+  setPluginWidgetOrder?(registrationId: string, order: readonly string[]): Promise<PluginPackageDetail>
+  setPluginPermissions?(
+    registrationId: string,
+    permissions: readonly string[],
+    confirmed?: boolean,
+  ): Promise<PluginPackageDetail>
+  setPluginAuthorizedTargets?(
+    registrationId: string,
+    targets: readonly PluginAuthorizedTarget[],
+  ): Promise<PluginPackageDetail>
+  setPluginMediaRoots?(registrationId: string, roots: readonly string[]): Promise<PluginPackageDetail>
+  setPluginDevUiUrl?(registrationId: string, devUiUrl: string | null): Promise<PluginPackageDetail>
+  setPluginActionConcurrency?(registrationId: string, limit: number | null): Promise<PluginPackageDetail>
+  reloadPlugin?(request: PluginReloadRequest): Promise<PluginReloadOutcome>
+  listPluginActionRuns?(registrationId: string, limit?: number | null): Promise<PluginActionRunView[]>
+  startPluginAction?(request: StartPluginActionRequest): Promise<PluginActionRunView>
+  cancelPluginAction?(runId: string): Promise<PluginActionRunView>
+  getPluginKvUsage?(registrationId: string): Promise<PluginKvUsage>
+  clearPluginKv?(registrationId: string): Promise<number>
+  getPluginThemeCatalog?(): Promise<PluginThemeCatalog>
+  getPluginContributions?(registrationId: string): Promise<PluginContributionsForTarget>
+  listPluginServiceDependencies?(registrationId: string): Promise<ServiceBindingView[]>
+  bindPluginService?(
+    registrationId: string,
+    serviceRegistrationId: string,
+  ): Promise<ServiceBindingView>
+  unbindPluginService?(registrationId: string, serviceRegistrationId: string): Promise<void>
+  controlPluginService?(
+    registrationId: string,
+    serviceRegistrationId: string,
+    action: BoundServiceAction,
+    confirmed?: boolean,
+  ): Promise<ServiceActionSnapshot>
 }

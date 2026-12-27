@@ -44,6 +44,7 @@ import {
 } from './ui'
 import { useNow } from './useNow'
 import { usePageResource } from './usePageResource'
+import { PluginDetailExtensions } from '@/features/plugins/PluginDetailExtensions'
 
 export interface ServicePageProps {
   port: PagesPort
@@ -286,6 +287,8 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
         {actionError ? <InlineNotice tone="error">{actionError}</InlineNotice> : null}
         {actionDone ? <InlineNotice tone="info">{actionDone}</InlineNotice> : null}
       </header>
+
+      <PluginDetailExtensions targetRegistrationId={registrationId} targetKind="service" />
 
       <Section title={t('service.currentSessionTitle')}>
         {currentSession ? (

@@ -130,6 +130,14 @@ export interface ThemeDescriptor {
   source: 'builtin' | 'plugin'
   /** 插件主题所属扩展包名称（仅展示用）。 */
   pluginName?: string
+  /** 后端 themes/*.json 合并与 WCAG 体检的非阻塞诊断。 */
+  warnings?: readonly string[]
+  contrast?: readonly {
+    foreground: string
+    background: string
+    ratio: string
+    passesAa: boolean
+  }[]
 }
 
 /** doc/02 §8.3 `ThemeCatalogSnapshot` 中桌面外壳需要的部分。 */
@@ -148,6 +156,8 @@ export interface ThemeCatalogSnapshot {
   themes: ThemeDescriptor[]
   /** 宿主已校验、合并后的最终语义变量；插件主题以 CSS 变量覆写到 :root。 */
   resolvedTokens: Record<string, string>
+  /** 主题目录级的非阻塞协议/兼容性警告。 */
+  warnings?: readonly string[]
   /** 如后端给出装饰属性则以快照为准，否则由基线推导。 */
   sidebarIndicator?: SidebarIndicator
   focusStyle?: FocusStyle
