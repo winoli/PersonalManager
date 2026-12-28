@@ -338,16 +338,23 @@ function MediaItem({
   resolveMedia?: (path: string) => Promise<ResolvedPluginMedia>
 }) {
   const [resolved, setResolved] = useState<ResolvedPluginMedia | null>(null)
-  const [failed, setFailed] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
   const path = text(item.path)
   useEffect(() => {
     let alive = true
     setResolved(null)
-    setFailed(false)
+    setFailure(null)
     if (!allowed || !resolveMedia) return undefined
     resolveMedia(path).then(
-      (media) => { if (alive) setResolved(media) },
-      () => { if (alive) setFailed(true) },
+      (media) => {
+        if (!alive) return
+        setResolved(media)
+        setFailure(null)
+      },
+      (cause) => {
+        // 后端错误原样展示真实原因（forbidden / not_found / invalid_argument 等），不伪造。
+        if (alive) setFailure(cause instanceof Error ? cause.message : String(cause))
+      },
     )
     return () => { alive = false }
   }, [allowed, path, resolveMedia])
@@ -366,8 +373,8 @@ function MediaItem({
             ? t('declarative.mediaNotWired')
             : !allowed
               ? t('declarative.mediaPermission')
-              : failed
-                ? t('declarative.mediaFailed')
+              : failure
+                ? `${t('declarative.mediaFailed')} ${failure}`
                 : t('common.loading')}
         </div>
       )}
@@ -433,6 +440,16 @@ export function DeclarativeBlockRenderer(props: DeclarativeBlockRendererProps) {
   )
   const permissions = props.permissions ?? props.detail?.permissions ?? []
   const actionIds = props.actionIds ?? props.detail?.actionIds ?? []
+  // doc/03 §28.4：声明式 media 块只携带本机 path，可用时经
+  // resolve_plugin_media 换取带滑动 TTL 的 pm-media URL；调用方显式传入的
+  // resolveMedia 优先（iframe 桥 / 测试注入），端口缺命令则保持诚实空态。
+  const resolveMedia = useMemo(() => {
+    if (props.resolveMedia) return props.resolveMedia
+    const command = props.port?.resolvePluginMedia
+    const registrationId = props.detail?.registrationId
+    if (!command || !registrationId) return undefined
+    return (path: string) => command(registrationId, path)
+  }, [props.resolveMedia, props.port, props.detail])
   const enabledViewIds = props.enabledViewIds ?? props.detail?.contributions.sidebarPages
     .filter((view) => props.detail?.enabledSlots.sidebarPages[view.id] !== false)
     .map((view) => view.id) ?? []
@@ -608,7 +625,7 @@ export function DeclarativeBlockRenderer(props: DeclarativeBlockRendererProps) {
                 key={`${text(item.path)}-${itemIndex}`}
                 item={item}
                 allowed={permissions.includes('media.read')}
-                resolveMedia={props.resolveMedia}
+                resolveMedia={resolveMedia}
               />
             ))}
           </div>

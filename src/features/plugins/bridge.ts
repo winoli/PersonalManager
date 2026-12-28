@@ -276,12 +276,47 @@ export class FrameBridge {
         await this.port.cancelPluginAction(runId)
         return null
       }
+      case 'media.resolve': {
+        // PMSP §27：需 media.read；localPath 由后端复核盘符绝对路径与
+        // 包内 / 关联 artifact / allowedMediaRoots 三大白名单，宿主不重复裁决。
+        if (!this.detail.permissions.includes('media.read')) {
+          throw new PluginBridgeError(
+            'forbidden',
+            '当前插件未授予 media.read 权限，媒体解析已在请求前阻止。',
+          )
+        }
+        const localPath = typeof args[0] === 'string' ? args[0] : ''
+        if (!localPath) {
+          throw new PluginBridgeError('invalid_argument', 'media.resolve 需要非空的本机绝对路径。')
+        }
+        if (!this.port.resolvePluginMedia) throw notWired('pm.media.resolve')
+        return this.port.resolvePluginMedia(this.detail.registrationId, localPath)
+      }
+      case 'media.resolveArtifact': {
+        // PMSP §27 / doc/03 §28.4：executionId 与 artifactId 由插件从
+        // getArtifacts 等结构化查询取真实值；后端校验执行归属、产物可用性
+        // 与 allowedMediaRoots，缺文件 not_found、越界 forbidden。
+        if (!this.detail.permissions.includes('media.read')) {
+          throw new PluginBridgeError(
+            'forbidden',
+            '当前插件未授予 media.read 权限，媒体解析已在请求前阻止。',
+          )
+        }
+        const executionId = typeof args[0] === 'string' ? args[0] : ''
+        const artifactId = typeof args[1] === 'string' ? args[1] : ''
+        if (!executionId || !artifactId) {
+          throw new PluginBridgeError(
+            'invalid_argument',
+            'media.resolveArtifact 需要 executionId 与 artifactId。',
+          )
+        }
+        if (!this.port.resolvePluginMediaArtifact) throw notWired('pm.media.resolveArtifact')
+        return this.port.resolvePluginMediaArtifact(this.detail.registrationId, executionId, artifactId)
+      }
       case 'storage.get':
       case 'storage.set':
       case 'storage.delete':
       case 'storage.listKeys':
-      case 'media.resolve':
-      case 'media.resolveArtifact':
       case 'ai.models':
       case 'ai.chat':
       case 'ai.chatStream':

@@ -63,6 +63,8 @@ import {
   registerPackage,
   reloadPlugin,
   restartService,
+  resolvePluginMedia,
+  resolvePluginMediaArtifact,
   revokeExternalCallerToken,
   rotateExternalCallerToken,
   runTask,
@@ -206,6 +208,9 @@ export function createPagesClientPort(): PagesPort {
       listPluginActionRuns(registrationId, limit),
     startPluginAction: (request) => startPluginAction(request),
     cancelPluginAction: (runId) => cancelPluginAction(runId),
+    resolvePluginMedia: (registrationId, localPath) => resolvePluginMedia(registrationId, localPath),
+    resolvePluginMediaArtifact: (registrationId, executionId, artifactId) =>
+      resolvePluginMediaArtifact(registrationId, executionId, artifactId),
     getPluginKvUsage: (registrationId) => getPluginKvUsage(registrationId),
     clearPluginKv: (registrationId) => clearPluginKv(registrationId),
     getPluginThemeCatalog: () => getPluginThemeCatalog(),
