@@ -10,8 +10,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import type {
   AiProviderView,
   ExternalCallerView,
+  GatewayPrincipalUsage,
   GatewaySettings,
   GatewayStatus,
+  GatewayUsageSummary,
   ModelRouteView,
 } from '@/api/client'
 import { describeFailure } from '@/components/pages/errors'
@@ -39,7 +41,9 @@ import {
   gatewaySettingsToForm,
   gatewayStatusBadge,
   gatewayToggleSettings,
+  quotaProgress,
   validateGatewaySettingsForm,
+  type GatewayQuotaProgress,
   type GatewaySettingsErrors,
   type GatewaySettingsFormState,
   type RegistrationOption,
@@ -49,6 +53,16 @@ import {
 interface GatewayBundle {
   settings: GatewaySettings
   status: GatewayStatus
+}
+
+/** 加载中/失败时的占位汇总：零值不会展示给用户（见 renderUsageCard 的守卫）。 */
+const EMPTY_USAGE_SUMMARY: GatewayUsageSummary = {
+  date: '',
+  totalRequests: 0,
+  errorRequests: 0,
+  totalInputTokens: 0,
+  totalOutputTokens: 0,
+  principals: [],
 }
 
 interface ResourceState<T> {
@@ -148,6 +162,9 @@ export function GatewayPage({ port, nav, refreshToken, onGatewayChanged }: Gatew
   const routes = useResource<ModelRouteView[]>(loadRoutes, [])
   const callers = useResource<ExternalCallerView[]>(loadCallers, [])
 
+  const loadUsage = useCallback(() => port.getGatewayUsageSummary(), [port])
+  const usage = useResource<GatewayUsageSummary>(loadUsage, EMPTY_USAGE_SUMMARY)
+
   const savedSettings = bundle.data?.settings ?? null
   const status = bundle.data?.status ?? null
 
@@ -158,13 +175,14 @@ export function GatewayPage({ port, nav, refreshToken, onGatewayChanged }: Gatew
     }
   }, [savedSettings])
 
-  // 外部刷新（外壳导航失效信号递增 refreshToken）时重新拉取整个 bundle。
+  // 外部刷新（外壳导航失效信号递增 refreshToken）时重新拉取整个 bundle 与今日用量。
   const refreshTokenRef = useRef(refreshToken)
   useEffect(() => {
     if (refreshTokenRef.current === refreshToken) return
     refreshTokenRef.current = refreshToken
     void bundle.reload()
-  }, [refreshToken, bundle.reload])
+    void usage.reload()
+  }, [refreshToken, bundle.reload, usage.reload])
 
   const registrations = useMemo<RegistrationOption[]>(
     () =>
@@ -277,6 +295,8 @@ export function GatewayPage({ port, nav, refreshToken, onGatewayChanged }: Gatew
   const circuitBroken = status?.circuitBroken === true
   const statusBadge = gatewayStatusBadge(savedSettings, status)
   const busy = toggling || saving
+  const usageReady = usage.loaded && usage.error === null
+  const usageData = usage.data
 
   const renderOverview = () => {
     if (!status || !savedSettings) return null
@@ -316,6 +336,83 @@ export function GatewayPage({ port, nav, refreshToken, onGatewayChanged }: Gatew
             </div>
           </div>
           <p className="pm-field__hint">{t('gateway.quota.note')}</p>
+        </section>
+
+        <section className="pm-card pm-stack" aria-label={t('gateway.usage.title')}>
+          <div className="pm-section__head">
+            <h3 className="pm-page__sectionTitle">{t('gateway.usage.title')}</h3>
+            {usageReady && usageData ? (
+              <span className="pm-meta pm-tabular">
+                {t('gateway.usage.date', { date: usageData.date })}
+              </span>
+            ) : null}
+          </div>
+          {usage.loading && !usage.loaded ? (
+            <LoadingState label={t('gateway.usage.loading')} />
+          ) : null}
+          {usage.error ? (
+            <div className="pm-stack pm-stack--tight">
+              <InlineNotice tone="error">
+                {t('gateway.usage.loadError', { message: usage.error })}
+              </InlineNotice>
+              <div className="pm-page__actions">
+                <ActionButton
+                  size="sm"
+                  onClick={() => void usage.reload()}
+                  disabled={usage.loading}
+                >
+                  {t('gateway.retry')}
+                </ActionButton>
+              </div>
+            </div>
+          ) : null}
+          {usageReady && usageData ? (
+            <>
+              <div className="pm-gateway-metrics">
+                <div className="pm-summary">
+                  <span className="pm-summary__label">{t('gateway.usage.totalRequests')}</span>
+                  <p className="pm-summary__value">{usageData.totalRequests}</p>
+                  {usageData.errorRequests > 0 ? (
+                    <StatusBadge
+                      label={t('gateway.usage.errorBadge', { count: usageData.errorRequests })}
+                      tone="error"
+                    />
+                  ) : null}
+                </div>
+                <div className="pm-summary">
+                  <span className="pm-summary__label">{t('gateway.usage.inputTokens')}</span>
+                  <p className="pm-summary__value">{usageData.totalInputTokens}</p>
+                </div>
+                <div className="pm-summary">
+                  <span className="pm-summary__label">{t('gateway.usage.outputTokens')}</span>
+                  <p className="pm-summary__value">{usageData.totalOutputTokens}</p>
+                </div>
+              </div>
+              {usageData.principals.length === 0 ? (
+                <p className="pm-page__stateText">{t('gateway.usage.empty')}</p>
+              ) : (
+                <div className="pm-gateway-tableWrap">
+                  <table
+                    className="pm-gateway-usage-table"
+                    aria-label={t('gateway.usage.tableLabel')}
+                  >
+                    <thead>
+                      <tr>
+                        <th scope="col">{t('gateway.usage.colPrincipal')}</th>
+                        <th scope="col">{t('gateway.usage.colRequests')}</th>
+                        <th scope="col">{t('gateway.usage.colTokens')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {usageData.principals.map((principal) => (
+                        <UsageRow key={principal.principalId} principal={principal} />
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          ) : null}
         </section>
 
         <section className="pm-card pm-stack" aria-label={t('gateway.settings.title')}>
@@ -562,5 +659,66 @@ export function GatewayPage({ port, nav, refreshToken, onGatewayChanged }: Gatew
         </>
       ) : null}
     </div>
+  )
+}
+
+/** 配额占用进度：有限额渲染可访问的进度条，无限制只显示文本。 */
+function UsageMeter({
+  meterLabel,
+  progress,
+}: {
+  meterLabel: string
+  progress: GatewayQuotaProgress
+}) {
+  if (progress.percent === null) {
+    return <span className="pm-meta">{progress.label}</span>
+  }
+  return (
+    <div className="pm-usageMeter">
+      <div
+        className="pm-usageMeter__track"
+        role="progressbar"
+        aria-label={meterLabel}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={progress.percent}
+        aria-valuetext={progress.label}
+        data-tone={progress.tone}
+      >
+        <div
+          className="pm-usageMeter__fill"
+          style={{ width: `${progress.percent}%` }}
+        />
+      </div>
+      <span className="pm-meta pm-tabular">{progress.label}</span>
+    </div>
+  )
+}
+
+function UsageRow({ principal }: { principal: GatewayPrincipalUsage }) {
+  const name = principal.principalName?.trim() || principal.principalId
+  const tokenTotal = principal.inputTokens + principal.outputTokens
+  return (
+    <tr aria-label={t('gateway.usage.rowLabel', { name })}>
+      <td>{name}</td>
+      <td>
+        <UsageMeter
+          meterLabel={t('gateway.usage.requestMeterLabel', { name })}
+          progress={quotaProgress(principal.requests, principal.dailyRequestLimit)}
+        />
+      </td>
+      <td>
+        <span className="pm-meta pm-tabular">
+          {t('gateway.usage.tokenValue', {
+            input: principal.inputTokens,
+            output: principal.outputTokens,
+          })}
+        </span>
+        <UsageMeter
+          meterLabel={t('gateway.usage.tokenMeterLabel', { name })}
+          progress={quotaProgress(tokenTotal, principal.dailyTokenLimit)}
+        />
+      </td>
+    </tr>
   )
 }

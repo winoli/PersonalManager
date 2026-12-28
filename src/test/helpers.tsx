@@ -16,6 +16,8 @@ import type {
   ExecutionHistoryItem,
   ExecutionHistoryPage,
   ExecutionResultDto,
+  GatewayPrincipalUsage,
+  GatewayUsageSummary,
   ExecutionSnapshot,
   LogEntryDto,
   LogPage,
@@ -965,6 +967,35 @@ export function logEntry(overrides: Partial<LogEntryDto> = {}): LogEntryDto {
   }
 }
 
+export function gatewayPrincipalUsage(
+  overrides: Partial<GatewayPrincipalUsage> = {},
+): GatewayPrincipalUsage {
+  return {
+    principalId: 'reg:t1',
+    principalName: '订单同步',
+    requests: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    dailyRequestLimit: null,
+    dailyTokenLimit: null,
+    ...overrides,
+  }
+}
+
+export function gatewayUsageSummary(
+  overrides: Partial<GatewayUsageSummary> = {},
+): GatewayUsageSummary {
+  return {
+    date: '2026-12-29',
+    totalRequests: 0,
+    errorRequests: 0,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    principals: [],
+    ...overrides,
+  }
+}
+
 export function logPage(overrides: Partial<LogPage> = {}): LogPage {
   return {
     direction: 'backward',
@@ -1058,6 +1089,7 @@ export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
     setCallerScriptPermission: vi.fn(),
     deleteCallerScriptPermission: vi.fn().mockResolvedValue(undefined),
     getGatewayAudit: vi.fn().mockResolvedValue([]),
+    getGatewayUsageSummary: vi.fn().mockResolvedValue(gatewayUsageSummary()),
     previewTaskSchedule: vi.fn().mockResolvedValue(taskSchedulePreview()),
     getTaskSchedule: vi.fn().mockResolvedValue(null),
     saveTaskSchedule: vi.fn().mockResolvedValue(taskScheduleSnapshot()),

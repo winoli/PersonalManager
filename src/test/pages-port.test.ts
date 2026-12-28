@@ -29,6 +29,7 @@ const clientMocks = vi.hoisted(() => ({
   getGatewayAudit: vi.fn(),
   getGatewaySettings: vi.fn(),
   getGatewayStatus: vi.fn(),
+  getGatewayUsageSummary: vi.fn(),
   getNotificationDeliveries: vi.fn(),
   getQuietHours: vi.fn(),
   getRequestDetail: vi.fn(),
@@ -680,6 +681,18 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
     const auditQuery = { principalId: 'caller-1', entryType: 'ai_proxy' as const, limit: 20 }
     await expect(port.getGatewayAudit(auditQuery)).resolves.toEqual([audit])
     expect(clientMocks.getGatewayAudit).toHaveBeenLastCalledWith(auditQuery)
+
+    const usageSummary = {
+      date: '2026-12-29',
+      totalRequests: 3,
+      errorRequests: 1,
+      totalInputTokens: 10,
+      totalOutputTokens: 20,
+      principals: [],
+    }
+    clientMocks.getGatewayUsageSummary.mockResolvedValue(usageSummary)
+    await expect(port.getGatewayUsageSummary()).resolves.toEqual(usageSummary)
+    expect(clientMocks.getGatewayUsageSummary).toHaveBeenCalledWith()
   })
 
   it('错误原样抛出（不重试、不包装）', async () => {

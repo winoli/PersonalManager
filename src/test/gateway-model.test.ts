@@ -40,6 +40,7 @@ import {
   permissionFlags,
   providerToDraft,
   providerToggleInput,
+  quotaProgress,
   routeToggleInput,
   scriptPolicyToForm,
   validateExternalCallerDraft,
@@ -164,6 +165,18 @@ describe('网关模型 · 标签与地址', () => {
     expect(gatewayStateLabel({})).toBe('已停止')
     expect(gatewayBaseUrl('127.0.0.1:17890')).toBe('http://127.0.0.1:17890/v1')
     expect(gatewayMcpUrl('127.0.0.1:17890')).toBe('http://127.0.0.1:17890/mcp')
+
+    // 今日用量配额占用：≥80% 警告、100% 错误、无限制不渲染进度
+    expect(quotaProgress(90, 100)).toEqual({ percent: 90, tone: 'warning', label: '90 / 100' })
+    expect(quotaProgress(80, 100)).toEqual({ percent: 80, tone: 'warning', label: '80 / 100' })
+    expect(quotaProgress(79, 100)).toEqual({ percent: 79, tone: 'neutral', label: '79 / 100' })
+    expect(quotaProgress(50, 50)).toEqual({ percent: 100, tone: 'error', label: '50 / 50' })
+    expect(quotaProgress(120, 100)).toEqual({ percent: 100, tone: 'error', label: '120 / 100' })
+    expect(quotaProgress(3800, null)).toEqual({
+      percent: null,
+      tone: 'neutral',
+      label: '3800 · 无限制',
+    })
 
     expect(
       formatRouteTargets(

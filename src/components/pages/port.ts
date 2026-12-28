@@ -29,6 +29,7 @@ import type {
   GatewayAuditRecord,
   GatewaySettings,
   GatewayStatus,
+  GatewayUsageSummary,
   LogPage,
   LogPageQuery,
   LogTailQuery,
@@ -126,6 +127,8 @@ export interface PagesPort {
   getGatewaySettings(): Promise<GatewaySettings>
   updateGatewaySettings(settings: GatewaySettings): Promise<GatewaySettings>
   getGatewayStatus(): Promise<GatewayStatus>
+  /** 今日（本地自然日）AI 网关用量汇总：请求数、Token 与各调用主体配额占用。 */
+  getGatewayUsageSummary(): Promise<GatewayUsageSummary>
   listAiProviders(): Promise<AiProviderView[]>
   getAiProvider(providerId: string): Promise<AiProviderView>
   createAiProvider(input: AiProviderInput): Promise<AiProviderView>

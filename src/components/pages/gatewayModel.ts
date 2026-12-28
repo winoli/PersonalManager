@@ -130,6 +130,26 @@ export function gatewayBaseUrl(listenAddress: string): string {
   return `http://${listenAddress}/v1`
 }
 
+export interface GatewayQuotaProgress {
+  /** 占用百分比（0–100，封顶 100）；null 表示无限制，不渲染进度条。 */
+  percent: number | null
+  /** ≥80% 警告、≥100% 错误、其余普通；无限制为普通。 */
+  tone: 'neutral' | 'warning' | 'error'
+  /** 单元格文本：有限额 `{current} / {limit}`，无限制 `{current} · 无限制`。 */
+  label: string
+}
+
+/** 当日配额占用进度（doc/04 §4.10）：限额 null 表示无限制。 */
+export function quotaProgress(current: number, limit: number | null): GatewayQuotaProgress {
+  if (limit === null || !Number.isFinite(limit) || limit <= 0) {
+    return { percent: null, tone: 'neutral', label: `${current} · ${t('gateway.usage.unlimited')}` }
+  }
+  const percent = Math.min(100, Math.max(0, Math.round((current / limit) * 100)))
+  const tone: GatewayQuotaProgress['tone'] =
+    percent >= 100 ? 'error' : percent >= 80 ? 'warning' : 'neutral'
+  return { percent, tone, label: `${current} / ${limit}` }
+}
+
 export function gatewayMcpUrl(listenAddress: string): string {
   return `http://${listenAddress}/mcp`
 }

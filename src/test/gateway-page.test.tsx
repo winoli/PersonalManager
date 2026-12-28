@@ -23,6 +23,8 @@ import type { PagesPort } from '@/components/pages/port'
 import type { ShellPort } from '@/components/shell/contracts'
 import {
   SAMPLE_TIME,
+  gatewayPrincipalUsage,
+  gatewayUsageSummary,
   navItem,
   navSnapshot,
   pagesPort,
@@ -286,6 +288,10 @@ describe('AI 网关 · 概览与设置', () => {
     listenerRef.current?.({ topic: 'navigation' })
     await waitFor(() => expect(getGatewayStatus).toHaveBeenCalledTimes(2))
     expect(getGatewaySettings).toHaveBeenCalledTimes(2)
+    // 今日用量作为独立资源一并跟随外部刷新重载。
+    await waitFor(() =>
+      expect(port.getGatewayUsageSummary).toHaveBeenCalledTimes(2),
+    )
   })
 
   it('启停与端口设置走真实 IPC、回读状态、刷新外壳并提示需重启的常驻服务', async () => {
@@ -386,6 +392,130 @@ describe('AI 网关 · 概览与设置', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByRole('button', { name: '开启网关' })).toBeInTheDocument()
     expect(getGatewaySettings).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('AI 网关 · 今日用量', () => {
+  it('概览与配额展示今日汇总与各调用主体配额占用：≥80% 警告、100% 错误、无限制', async () => {
+    const usage = gatewayUsageSummary({
+      date: '2026-12-29',
+      totalRequests: 143,
+      errorRequests: 7,
+      totalInputTokens: 1200,
+      totalOutputTokens: 3400,
+      principals: [
+        gatewayPrincipalUsage({
+          principalId: 'reg:t1',
+          principalName: '订单同步',
+          requests: 90,
+          inputTokens: 400,
+          outputTokens: 200,
+          dailyRequestLimit: 100,
+          dailyTokenLimit: 1000,
+        }),
+        gatewayPrincipalUsage({
+          principalId: 'caller-1',
+          principalName: 'QQ Bot',
+          requests: 50,
+          inputTokens: 700,
+          outputTokens: 3100,
+          dailyRequestLimit: 50,
+          dailyTokenLimit: null,
+        }),
+        gatewayPrincipalUsage({
+          principalId: 'reg:t9',
+          principalName: null,
+          requests: 3,
+          inputTokens: 0,
+          outputTokens: 0,
+          dailyRequestLimit: null,
+          dailyTokenLimit: null,
+        }),
+      ],
+    })
+    const getGatewayUsageSummary = vi.fn().mockResolvedValue(usage)
+    renderGateway({ getGatewayUsageSummary })
+    await openTab('概览与配额')
+
+    const card = await screen.findByRole('region', { name: '今日用量' })
+    expect(getGatewayUsageSummary).toHaveBeenCalledTimes(1)
+    expect(within(card).getByText('本地自然日 2026-12-29')).toBeInTheDocument()
+    expect(within(card).getByText('143')).toBeInTheDocument()
+    expect(within(card).getByText('失败 7')).toBeInTheDocument()
+    expect(within(card).getByText('1200')).toBeInTheDocument()
+    expect(within(card).getByText('3400')).toBeInTheDocument()
+
+    const table = within(card).getByRole('table', { name: '调用主体用量与配额占用' })
+    expect(
+      within(table).getByRole('columnheader', { name: '调用主体' }),
+    ).toBeInTheDocument()
+    expect(
+      within(table).getByRole('columnheader', { name: '请求数（每日上限）' }),
+    ).toBeInTheDocument()
+
+    // 90% 请求配额 → 警告；60% Token 配额 → 普通
+    const ordersRow = within(table).getByRole('row', { name: '订单同步 的当日用量' })
+    expect(within(ordersRow).getByText('90 / 100')).toBeInTheDocument()
+    const requestMeter = within(ordersRow).getByRole('progressbar', {
+      name: '订单同步 请求配额',
+    })
+    expect(requestMeter).toHaveAttribute('aria-valuenow', '90')
+    expect(requestMeter).toHaveAttribute('data-tone', 'warning')
+    const tokenMeter = within(ordersRow).getByRole('progressbar', {
+      name: '订单同步 Token 配额',
+    })
+    expect(tokenMeter).toHaveAttribute('aria-valuenow', '60')
+    expect(tokenMeter).toHaveAttribute('data-tone', 'neutral')
+    expect(within(ordersRow).getByText('输入 400 · 输出 200')).toBeInTheDocument()
+
+    // 100% 请求配额 → 错误；Token 无限制 → 不渲染进度条
+    const callerRow = within(table).getByRole('row', { name: 'QQ Bot 的当日用量' })
+    expect(within(callerRow).getByText('50 / 50')).toBeInTheDocument()
+    expect(
+      within(callerRow).getByRole('progressbar', { name: 'QQ Bot 请求配额' }),
+    ).toHaveAttribute('data-tone', 'error')
+    expect(within(callerRow).getByText('3800 · 无限制')).toBeInTheDocument()
+    expect(within(callerRow).queryByRole('progressbar', { name: /Token 配额/ })).toBeNull()
+
+    // 名称缺失时回退为 principalId，且完全无限额时不渲染任何进度条
+    const fallbackRow = within(table).getByRole('row', { name: 'reg:t9 的当日用量' })
+    expect(within(fallbackRow).getByText('3 · 无限制')).toBeInTheDocument()
+    expect(within(fallbackRow).queryByRole('progressbar')).toBeNull()
+  })
+
+  it('今日暂无转发时展示诚实空态，不渲染表格', async () => {
+    renderGateway({})
+    await openTab('概览与配额')
+
+    const card = await screen.findByRole('region', { name: '今日用量' })
+    expect(within(card).getByText('今日暂无转发。')).toBeInTheDocument()
+    expect(within(card).queryByRole('table')).toBeNull()
+    expect(within(card).getAllByText('0').length).toBeGreaterThanOrEqual(3)
+  })
+
+  it('用量加载失败展示错误并可重试，不伪造数据', async () => {
+    const getGatewayUsageSummary = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('数据库忙'))
+      .mockResolvedValue(
+        gatewayUsageSummary({
+          totalRequests: 5,
+          principals: [gatewayPrincipalUsage({ requests: 5 })],
+        }),
+      )
+    renderGateway({ getGatewayUsageSummary })
+    await openTab('概览与配额')
+
+    const card = await screen.findByRole('region', { name: '今日用量' })
+    expect(
+      await within(card).findByText('读取今日用量失败：数据库忙'),
+    ).toBeInTheDocument()
+    expect(within(card).queryByRole('table')).toBeNull()
+
+    fireEvent.click(within(card).getByRole('button', { name: '重试' }))
+    await waitFor(() => expect(getGatewayUsageSummary).toHaveBeenCalledTimes(2))
+    expect(await within(card).findByText('5')).toBeInTheDocument()
+    expect(within(card).getByRole('table', { name: '调用主体用量与配额占用' })).toBeInTheDocument()
   })
 })
 
