@@ -765,6 +765,19 @@ impl ReadModels {
     // -- Shell navigation ---------------------------------------------------
 
     pub fn shell_navigation(&self) -> Result<ShellNavigationSnapshot, ReadModelError> {
+        // Local gateway listener state is projected by the Tauri layer through
+        // `shell_navigation_with_gateway`; the pure read model keeps an honest
+        // idle placeholder when no runtime listener is available.
+        self.shell_navigation_with_gateway(GatewayNavSummary {
+            status: GatewayNavStatus::Idle,
+            active_alerts: 0,
+        })
+    }
+
+    pub fn shell_navigation_with_gateway(
+        &self,
+        gateway_nav: GatewayNavSummary,
+    ) -> Result<ShellNavigationSnapshot, ReadModelError> {
         let items = self.navigation_items()?;
         let plugin_sidebar_entries = self.plugin_sidebar_entries()?;
         let (unread, latest) = self.notification_stats()?;
@@ -773,12 +786,7 @@ impl ReadModels {
             revision,
             items,
             plugin_sidebar_entries,
-            // Local gateway listener state is projected by the Tauri layer;
-            // the read model keeps an honest idle placeholder.
-            gateway_nav: GatewayNavSummary {
-                status: GatewayNavStatus::Idle,
-                active_alerts: 0,
-            },
+            gateway_nav,
             unread_notification_count: u32_from(unread),
             latest_notification_id: latest,
         })
@@ -905,7 +913,7 @@ impl ReadModels {
              FROM registered_scripts r
              LEFT JOIN task_definitions t ON t.registration_id = r.id
              LEFT JOIN service_definitions s ON s.registration_id = r.id
-             WHERE r.removed_at IS NULL AND r.kind IN ('task', 'service')
+             WHERE r.removed_at IS NULL AND r.kind IN ('task', 'service', 'plugin')
              ORDER BY COALESCE(t.display_name, s.display_name, r.name) COLLATE NOCASE, r.id",
             &[],
         )?;
@@ -1050,6 +1058,29 @@ impl ReadModels {
                         active_count: u32::from(active),
                         queued: false,
                         attention: summary_kind == SummaryKind::Attention,
+                    });
+                }
+                "plugin" => {
+                    // Plugins have no long-running task/service execution state.
+                    // Summary semantics reuse the existing enum: `Idle` means
+                    // the registration is trusted and its package is available
+                    // (usable in the sidebar/overview); `Unavailable` means it
+                    // is untrusted or its package directory is unavailable.
+                    let plugin_available = runnable;
+                    items.push(NavigationItem {
+                        id,
+                        kind,
+                        manifest_id,
+                        name: opt_text(row, "name").unwrap_or_default(),
+                        available: plugin_available,
+                        summary_kind: if plugin_available {
+                            SummaryKind::Idle
+                        } else {
+                            SummaryKind::Unavailable
+                        },
+                        active_count: 0,
+                        queued: false,
+                        attention: false,
                     });
                 }
                 _ => {}
@@ -3652,5 +3683,93 @@ mod tests {
         assert_eq!(widgets[0]["available"], json!(true));
         assert_eq!(widgets[1]["refreshSeconds"], 60);
         assert_eq!(widgets[2]["size"], "lg");
+    }
+
+    #[test]
+    fn registered_plugins_appear_in_navigation_items_and_sidebar_entries() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let models = ReadModels::new(db.clone());
+        insert_plugin_row(
+            &db,
+            "p-visible",
+            "home.example.visible",
+            "Visible Plugin",
+            json!({
+                "sidebarPages": [
+                    {"id": "main", "title": "Main Page", "order": 5,
+                     "renderer": "declarative", "actionId": "act"}
+                ],
+                "dashboardWidgets": [
+                    {"id": "w1", "title": "Widget", "size": "sm",
+                     "renderer": "declarative", "actionId": "act"}
+                ]
+            }),
+            json!({
+                "sidebarPages": {"main": true},
+                "dashboardWidgets": {"w1": true},
+                "detailTabs": {}, "detailActions": {}, "themes": {}
+            }),
+            json!(["w1"]),
+        );
+        insert_plugin_row(
+            &db,
+            "p-disabled",
+            "home.example.disabled",
+            "Disabled Plugin",
+            json!({
+                "sidebarPages": [{"id": "page", "renderer": "declarative", "actionId": "act"}]
+            }),
+            json!({
+                "sidebarPages": {"page": true},
+                "dashboardWidgets": {}, "detailTabs": {}, "detailActions": {}, "themes": {}
+            }),
+            json!([]),
+        );
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "UPDATE registered_scripts SET available = 0 WHERE id = 'p-disabled'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let navigation = models.shell_navigation().unwrap();
+        let plugin_items: Vec<&NavigationItem> = navigation
+            .items
+            .iter()
+            .filter(|item| item.kind == "plugin")
+            .collect();
+        assert_eq!(plugin_items.len(), 2);
+        let visible = plugin_items
+            .iter()
+            .find(|item| item.id == "p-visible")
+            .expect("registered plugin must appear in navigation items");
+        assert_eq!(visible.manifest_id, "home.example.visible");
+        assert_eq!(visible.name, "Visible Plugin");
+        assert!(visible.available);
+        assert_eq!(visible.summary_kind, SummaryKind::Idle);
+        assert_eq!(visible.active_count, 0);
+        assert!(!visible.queued);
+        assert!(!visible.attention);
+        let disabled = plugin_items
+            .iter()
+            .find(|item| item.id == "p-disabled")
+            .unwrap();
+        assert!(!disabled.available);
+        assert_eq!(disabled.summary_kind, SummaryKind::Unavailable);
+
+        // Sidebar page contributions remain projected for enabled slots, so
+        // the sidebar "扩展插件" group and overview plugin widgets (which filter
+        // navigation items by kind === 'plugin') both receive registrations.
+        assert_eq!(navigation.plugin_sidebar_entries.len(), 2);
+        let entry = navigation
+            .plugin_sidebar_entries
+            .iter()
+            .find(|entry| entry.registration_id == "p-visible")
+            .expect("enabled sidebar page must remain projected");
+        assert_eq!(entry.view_id, "main");
+        assert_eq!(entry.title, "Main Page");
+        assert!(entry.available);
     }
 }

@@ -15,6 +15,7 @@ import { formatDateTime, formatShortDateTime, isoTitle, t } from '@/i18n'
 
 import { describeFailure } from './errors'
 import { ExecutionFacts } from './execution'
+import { openExternalUrl } from './openExternal'
 import {
   DASHBOARD_SERVICE_GROUP_ORDER,
   activitySeverityLabel,
@@ -261,7 +262,9 @@ export function DashboardPage({ port, nav, navigate, refreshToken }: DashboardPa
                 <span className="pm-meta pm-tabular">{items.length}</span>
               </h3>
               <ul className="pm-list">
-                {items.map((service) => (
+                {items.map((service) => {
+                  const serviceReadyUrl = service.readyUrl
+                  return (
                   <li key={service.registrationId} className="pm-list__row pm-row pm-row--wrap">
                     <button
                       type="button"
@@ -274,23 +277,23 @@ export function DashboardPage({ port, nav, navigate, refreshToken }: DashboardPa
                       label={serviceStateLabel(service.state)}
                       tone={serviceStateTone(service.state)}
                     />
-                    {service.readyUrl ? (
+                    {serviceReadyUrl ? (
                       <>
-                        <Mono>{service.readyUrl}</Mono>
+                        <Mono>{serviceReadyUrl}</Mono>
                         <CopyButton
-                          value={service.readyUrl}
+                          value={serviceReadyUrl}
                           label={t('service.copyAddress')}
                         />
-                        <a
+                        <button
+                          type="button"
+                          role="link"
                           className="pm-button pm-button--secondary pm-button--sm"
-                          href={service.readyUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                          onClick={() => void openExternalUrl(serviceReadyUrl)}
                           aria-label={t('service.openLink', { label: service.name })}
                         >
                           <ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />
                           <span>{t('service.openWeb')}</span>
-                        </a>
+                        </button>
                       </>
                     ) : null}
                     {service.nextRestartAt ? (
@@ -301,7 +304,8 @@ export function DashboardPage({ port, nav, navigate, refreshToken }: DashboardPa
                       </span>
                     ) : null}
                   </li>
-                ))}
+                  )
+                })}
               </ul>
             </div>
           ))

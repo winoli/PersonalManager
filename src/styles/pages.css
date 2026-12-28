@@ -1338,3 +1338,78 @@
   color: var(--text-secondary);
   font-size: var(--font-caption-size);
 }
+
+/* 服务页日志定位：点击「查看日志」后平滑滚动到日志区并短暂高亮标题。 */
+.pm-section[data-highlight='log'] {
+  scroll-margin-top: var(--space-4);
+}
+
+.pm-section[data-highlight='log'] .pm-page__sectionTitle {
+  animation: pm-log-highlight 1.5s ease-out;
+}
+
+@keyframes pm-log-highlight {
+  0%,
+  55% {
+    color: var(--accent-primary);
+  }
+  100% {
+    color: inherit;
+  }
+}
+
+/* AI 网关 · 今日用量配额占用进度（doc/04 §4.10） */
+.pm-gateway-usage-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.pm-gateway-usage-table th,
+.pm-gateway-usage-table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+
+.pm-gateway-usage-table th {
+  color: var(--text-secondary);
+  font-size: var(--font-caption-size);
+  font-weight: 600;
+}
+
+.pm-usageMeter {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 140px;
+}
+
+.pm-usageMeter__track {
+  height: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.pm-usageMeter__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-primary);
+}
+
+.pm-usageMeter__track[data-tone='warning'] .pm-usageMeter__fill {
+  background: var(--status-warning);
+}
+
+.pm-usageMeter__track[data-tone='error'] .pm-usageMeter__fill {
+  background: var(--status-error);
+}
+
+.pm-usageMeter__track[data-tone='warning'] {
+  border-color: var(--status-warning);
+}
+
+.pm-usageMeter__track[data-tone='error'] {
+  border-color: var(--status-error);
+}

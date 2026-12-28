@@ -1,5 +1,10 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const openUrlMock = vi.hoisted(() => vi.fn())
+
+// opener 插件必须 mock：jsdom 没有 Tauri 桥，openUrl 会走 invoke 失败。
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }))
 
 import type { ShellPort } from '@/components/shell/contracts'
 import {
@@ -24,6 +29,11 @@ function basePort(overrides: Partial<ShellPort> = {}): ShellPort {
     ...overrides,
   }
 }
+
+beforeEach(() => {
+  openUrlMock.mockReset()
+  openUrlMock.mockResolvedValue(undefined)
+})
 
 function summaryList(): HTMLElement {
   const label = screen.getByText('活动任务')
@@ -160,9 +170,9 @@ describe('4.2 概览页', () => {
     ])
     expect(within(services).getByText(/将于 \d{2}:\d{2} 后重启/)).toBeInTheDocument()
     const readyLink = within(services).getByRole('link', { name: '打开地址：资料库' })
-    expect(readyLink).toHaveAttribute('href', 'http://127.0.0.1:8080/')
-    expect(readyLink).toHaveAttribute('target', '_blank')
-    expect(readyLink).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(readyLink).not.toHaveAttribute('href')
+    fireEvent.click(readyLink)
+    await waitFor(() => expect(openUrlMock).toHaveBeenCalledWith('http://127.0.0.1:8080/'))
     expect(within(services).getAllByRole('button', { name: '复制访问地址' })).toHaveLength(1)
 
     // 小组件：导航快照没有已启用的插件页时，宿主不渲染占位区

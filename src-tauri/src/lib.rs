@@ -49,6 +49,7 @@ pub fn run() {
     let plugin_protocol = Arc::clone(&media_protocol);
     let media_protocol_async = Arc::clone(&media_protocol);
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol(
             interfaces::tauri::media_protocol::PM_PLUGIN_SCHEME,
             move |_ctx, request| plugin_protocol.handle_plugin(&request),
@@ -92,6 +93,7 @@ pub fn run() {
             commands::get_gateway_settings,
             commands::update_gateway_settings,
             commands::get_gateway_status,
+            commands::get_gateway_usage_summary,
             commands::start_gateway,
             commands::stop_gateway,
             commands::list_ai_providers,

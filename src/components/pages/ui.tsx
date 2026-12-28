@@ -79,10 +79,15 @@ export interface CopyButtonProps {
   value: string
   /** 按钮的无障碍名称与悬停提示，例如“复制请求 ID”。 */
   label: string
+  /**
+   * 可见文字；缺省只显示「复制」图标文字。含义不明的按钮（如多个端点）
+   * 应传入与 label 一致的可见标签，让屏幕阅读器与视觉用户看到同样的信息。
+   */
+  visibleLabel?: string
   size?: 'sm' | 'md'
 }
 
-export function CopyButton({ value, label, size = 'sm' }: CopyButtonProps) {
+export function CopyButton({ value, label, visibleLabel, size = 'sm' }: CopyButtonProps) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
   const [failure, setFailure] = useState('')
 
@@ -123,7 +128,7 @@ export function CopyButton({ value, label, size = 'sm' }: CopyButtonProps) {
         ) : (
           <Copy size={14} strokeWidth={1.75} aria-hidden="true" />
         )}
-        <span>{state === 'copied' ? t('common.copied') : t('common.copy')}</span>
+        <span>{state === 'copied' ? t('common.copied') : (visibleLabel ?? t('common.copy'))}</span>
       </button>
       <span className="pm-copy__status" role="status" aria-live="polite">
         {state === 'failed' ? failure : ''}
