@@ -3701,12 +3701,33 @@ mod tests {
         assert_eq!(exported["formatVersion"], 3);
         assert!(exported["settings"].is_object());
         assert!(exported["registrations"].is_array());
+        assert!(exported["settings"]["quietHours"].is_object());
+        assert!(exported["settings"]["gateway"].is_object());
+        assert!(exported["settings"]["notificationChannels"].is_array());
+        assert!(exported["settings"]["notificationRoutes"].is_array());
+        assert!(exported["settings"]["aiProviders"].is_array());
+        assert!(exported["settings"]["modelRoutes"].is_array());
+        assert!(exported["settings"]["externalCallers"].is_array());
 
         let pkg = TempPackage::task("cfg");
         let content = json!({
             "formatVersion": 3,
             "exportedAt": "2026-12-24T08:00:00Z",
-            "settings": { "theme": "notion-linear", "density": "compact" },
+            "settings": {
+                "theme": "notion-linear",
+                "density": "compact",
+                "quietHours": {
+                    "enabled": true,
+                    "start": "22:00",
+                    "end": "07:00",
+                    "allowError": true
+                },
+                "gateway": {
+                    "port": 17891,
+                    "autoStart": false,
+                    "listenHost": "127.0.0.1"
+                }
+            },
             "registrations": [{
                 "manifestId": "pm.test.commands.cfg",
                 "directory": pkg.root.to_string_lossy(),
@@ -3720,6 +3741,14 @@ mod tests {
         assert_eq!(preview.format_version, 3);
         assert!(preview.can_apply);
         assert!(preview.unsupported_modules.is_empty());
+        assert!(preview
+            .settings_diff
+            .iter()
+            .any(|change| change.field == "quietHours"));
+        assert!(preview
+            .settings_diff
+            .iter()
+            .any(|change| change.field == "gateway"));
         let result = env
             .app
             .apply_config_import(ConfigImportApplyRequest {
@@ -3741,6 +3770,13 @@ mod tests {
         let settings = env.app.get_appearance_settings().unwrap();
         assert_eq!(settings.theme, "notion-linear");
         assert_eq!(settings.density, "compact");
+        let quiet = env.app.get_quiet_hours().unwrap();
+        assert!(quiet.enabled);
+        assert_eq!(quiet.start, "22:00");
+        assert_eq!(quiet.end, "07:00");
+        let gateway = env.app.get_gateway_settings().unwrap();
+        assert_eq!(gateway.port, 17891);
+        assert!(!gateway.auto_start);
 
         let invalid = env.app.preview_config_import("{not json").unwrap_err();
         assert_eq!(invalid.code, IpcErrorCode::Validation);

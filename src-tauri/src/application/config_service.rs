@@ -10,6 +10,12 @@
 //! required by doc/02 §16. No command accepts file paths: callers pass the
 //! JSON text through the controlled Tauri IPC surface.
 
+use crate::application::ai_gateway::GatewaySettings;
+use crate::application::inputs::preset_violations;
+use crate::application::notification_router::QuietHours;
+use crate::application::plugins::{
+    initial_plugin_columns, AuthorizedTarget, ContributionsView, EnabledSlots,
+};
 use crate::application::read_models::{
     DEFAULT_DENSITY, DEFAULT_PREFERRED_DARK_THEME, DEFAULT_PREFERRED_LIGHT_THEME, DEFAULT_THEME,
 };
@@ -18,8 +24,10 @@ use crate::application::registration_service::{
 };
 use crate::domain::schedule::ScheduleSpec;
 use crate::domain::types::OverlapPolicy;
+use crate::infrastructure::channels::{validate_channel_params, ChannelType};
 use crate::infrastructure::db::{now_rfc3339, Database, DbError};
 use crate::protocol::event_parser::ScriptKind;
+use crate::protocol::manifest_loader::{parse_manifest_bytes, Manifest};
 use crate::protocol::path_resolver::validate_local_drive_absolute_path;
 use chrono::{DateTime, NaiveTime, SecondsFormat, Utc, Weekday};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -43,7 +51,7 @@ const SUPPORTED_SETTINGS_KEYS: [&str; 4] = [
 /// Known export modules/fields from the v1/v2/v3 schemas that this backend
 /// does not persist or enforce yet. Encountering one blocks import with an
 /// explicit `unsupportedModules` preview entry instead of silently dropping it.
-const UNSUPPORTED_SETTINGS_KEYS: [&str; 16] = [
+const UNSUPPORTED_SETTINGS_KEYS: [&str; 9] = [
     "logRetentionDays",
     "logTotalCapacityBytes",
     "defaultStopGraceSeconds",
@@ -53,6 +61,12 @@ const UNSUPPORTED_SETTINGS_KEYS: [&str; 16] = [
     "defaultServiceReadyTimeoutSeconds",
     "defaultServiceMaxRestarts",
     "windowsNotifications",
+];
+
+/// Settings-level config-export modules that are imported/applied by this
+/// service. They are parsed separately instead of falling through to scalar
+/// passthrough storage.
+const MODULE_SETTINGS_KEYS: [&str; 7] = [
     "quietHours",
     "gateway",
     "notificationChannels",
@@ -62,22 +76,25 @@ const UNSUPPORTED_SETTINGS_KEYS: [&str; 16] = [
     "externalCallers",
 ];
 
-const UNSUPPORTED_REGISTRATION_KEYS: [&str; 12] = [
+const UNSUPPORTED_REGISTRATION_KEYS: [&str; 4] = [
     "sortOrder",
     "sortIndex",
-    "scheduledInputs",
     "allowedInputRoots",
-    "allowedMediaRoots",
-    "aiPolicy",
-    "widgetOrder",
-    "enabledSlots",
-    "grantedPermissions",
-    "authorizedTargets",
     "notificationRouteRefs",
-    "grants",
 ];
 
-const FORBIDDEN_CREDENTIAL_KEYS: [&str; 11] = [
+const MAX_CHANNEL_NAME_CHARS: usize = 100;
+const MAX_ROUTE_NAME_CHARS: usize = 100;
+const MAX_PROVIDER_NAME_CHARS: usize = 100;
+const MAX_CALLER_NAME_CHARS: usize = 100;
+const DEFAULT_PROVIDER_TIMEOUT_SECONDS: u32 = 60;
+const DEFAULT_CHANNEL_TIMEOUT_SECONDS: u32 = 10;
+const DEFAULT_CHANNEL_RATE_LIMIT: u32 = 20;
+const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 4;
+const DEFAULT_CONTROL_RPM_LIMIT: u32 = 60;
+const DEFAULT_MAX_TOKENS_PER_REQUEST: u32 = 4096;
+
+const FORBIDDEN_CREDENTIAL_KEYS: [&str; 23] = [
     "token",
     "secret",
     "token_hash",
@@ -89,6 +106,18 @@ const FORBIDDEN_CREDENTIAL_KEYS: [&str; 11] = [
     "encryptedSecret",
     "credential",
     "credentials",
+    "credential_ciphertext",
+    "credentialCiphertext",
+    "api_key_ciphertext",
+    "apiKeyCiphertext",
+    "deviceKey",
+    "device_key",
+    "access_token",
+    "webhook_token",
+    "authorization",
+    "bearer",
+    "privateKey",
+    "private_key",
 ];
 
 const FORBIDDEN_LOCAL_KEYS: [&str; 3] = ["devUiUrl", "pluginKv", "kv"];
@@ -233,6 +262,265 @@ impl ConfigServicePolicy {
     }
 }
 
+fn config_default_true() -> bool {
+    true
+}
+
+fn config_default_empty_object() -> Value {
+    json!({})
+}
+
+fn config_default_min_level() -> String {
+    "info".to_string()
+}
+
+fn config_default_source_scope() -> String {
+    "all".to_string()
+}
+
+fn config_default_control_rpm() -> u32 {
+    DEFAULT_CONTROL_RPM_LIMIT
+}
+
+fn config_default_max_concurrent() -> u32 {
+    DEFAULT_MAX_CONCURRENT_STREAMS
+}
+
+fn config_default_max_tokens() -> u32 {
+    DEFAULT_MAX_TOKENS_PER_REQUEST
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportNotificationChannel {
+    name: String,
+    #[serde(rename = "type")]
+    channel_type: String,
+    #[serde(default = "config_default_true")]
+    enabled: bool,
+    #[serde(default = "config_default_empty_object")]
+    params: Value,
+    #[serde(default = "config_default_channel_timeout")]
+    timeout_seconds: u32,
+    #[serde(default = "config_default_channel_rate")]
+    rate_limit_per_minute: u32,
+    #[serde(default = "config_default_true")]
+    follow_quiet_hours: bool,
+    #[serde(default)]
+    credentials_redacted: bool,
+}
+
+fn config_default_channel_timeout() -> u32 {
+    DEFAULT_CHANNEL_TIMEOUT_SECONDS
+}
+
+fn config_default_channel_rate() -> u32 {
+    DEFAULT_CHANNEL_RATE_LIMIT
+}
+
+fn config_default_gateway_port() -> u16 {
+    17890
+}
+
+fn config_default_loopback() -> String {
+    "127.0.0.1".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportGatewayConfig {
+    #[serde(default = "config_default_gateway_port")]
+    port: u16,
+    #[serde(default)]
+    auto_start: bool,
+    #[serde(default = "config_default_loopback")]
+    listen_host: String,
+}
+
+impl ExportGatewayConfig {
+    fn from_settings(settings: &GatewaySettings) -> Self {
+        Self {
+            port: settings.port,
+            auto_start: settings.auto_start,
+            listen_host: settings.listen_host.clone(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !(1024..=65535).contains(&self.port) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                "settings.gateway.port must be within 1024..=65535",
+            ));
+        }
+        if self.listen_host.trim() != "127.0.0.1" {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                "settings.gateway.listenHost is locked to 127.0.0.1",
+            ));
+        }
+        Ok(())
+    }
+
+    fn to_settings(&self, enabled: bool) -> GatewaySettings {
+        GatewaySettings {
+            enabled,
+            auto_start: self.auto_start,
+            port: self.port,
+            listen_host: "127.0.0.1".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportNotificationRoute {
+    name: String,
+    #[serde(default = "config_default_true")]
+    enabled: bool,
+    #[serde(default)]
+    sort_order: i64,
+    #[serde(default = "config_default_source_scope")]
+    source_scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_registration_manifest_ids: Vec<String>,
+    #[serde(default = "config_default_min_level")]
+    min_level: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    event_types: Vec<String>,
+    channel_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportAiProvider {
+    name: String,
+    base_url: String,
+    #[serde(default = "config_default_provider_timeout")]
+    timeout_seconds: u32,
+    #[serde(default = "config_default_true")]
+    enabled: bool,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    credentials_redacted: bool,
+}
+
+fn config_default_provider_timeout() -> u32 {
+    DEFAULT_PROVIDER_TIMEOUT_SECONDS
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportModelTarget {
+    provider_name: String,
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    priority: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportModelRoute {
+    alias: String,
+    #[serde(default = "config_default_true")]
+    enabled: bool,
+    targets: Vec<ExportModelTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportExternalCaller {
+    name: String,
+    #[serde(default = "config_default_true")]
+    enabled: bool,
+    #[serde(default = "config_default_control_rpm")]
+    control_rpm_limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_model: Option<String>,
+    #[serde(default)]
+    allowed_models: Vec<String>,
+    #[serde(default = "config_default_max_concurrent")]
+    max_concurrent_streams: u32,
+    #[serde(default)]
+    rpm_limit: u32,
+    #[serde(default)]
+    daily_request_limit: u64,
+    #[serde(default)]
+    daily_token_limit: u64,
+    #[serde(default = "config_default_max_tokens")]
+    max_tokens_per_request: u32,
+    #[serde(default)]
+    credentials_redacted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ExportAiPolicy {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_model: Option<String>,
+    allowed_models: Vec<String>,
+    max_concurrent_streams: u32,
+    rpm_limit: u32,
+    daily_request_limit: u64,
+    daily_token_limit: u64,
+    max_tokens_per_request: u32,
+}
+
+impl Default for ExportAiPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_model: None,
+            allowed_models: Vec::new(),
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            rpm_limit: 0,
+            daily_request_limit: 0,
+            daily_token_limit: 0,
+            max_tokens_per_request: DEFAULT_MAX_TOKENS_PER_REQUEST,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportTargetSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kinds: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportAuthorizedTarget {
+    slot_type: String,
+    slot_id: String,
+    target: ExportTargetSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportGrantSet {
+    read: bool,
+    trigger: bool,
+    stop: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportGrant {
+    principal_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principal_manifest_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_caller_name: Option<String>,
+    grants: ExportGrantSet,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigImportAction {
@@ -242,7 +530,7 @@ pub enum ConfigImportAction {
     Relocate,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportPreviewItem {
     pub index: usize,
@@ -282,6 +570,22 @@ pub struct ConfigImportPreviewItem {
     pub task_policy: Option<TaskPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_policy: Option<ConfigServicePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_inputs: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_policy: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_order: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_slots: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_permissions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_targets: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_media_roots: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Value>,
     pub auto_start_requested: bool,
     pub requires_trust_confirmation: bool,
     pub allowed_decisions: Vec<ConfigImportAction>,
@@ -359,6 +663,25 @@ struct ParsedSettings {
     preferred_dark_theme: Option<String>,
     density: Option<String>,
     passthrough_scalars: Vec<(String, Value)>,
+    quiet_hours: Option<QuietHours>,
+    gateway: Option<ExportGatewayConfig>,
+    notification_channels: Option<Vec<ExportNotificationChannel>>,
+    notification_routes: Option<Vec<ExportNotificationRoute>>,
+    ai_providers: Option<Vec<ExportAiProvider>>,
+    model_routes: Option<Vec<ExportModelRoute>>,
+    external_callers: Option<Vec<ExportExternalCaller>>,
+}
+
+impl ParsedSettings {
+    fn has_module_settings(&self) -> bool {
+        self.quiet_hours.is_some()
+            || self.gateway.is_some()
+            || self.notification_channels.is_some()
+            || self.notification_routes.is_some()
+            || self.ai_providers.is_some()
+            || self.model_routes.is_some()
+            || self.external_callers.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -369,8 +692,16 @@ struct ParsedRegistration {
     display_name: String,
     kind: ScriptKind,
     schedule: Option<(ScheduleSpec, bool)>,
+    scheduled_inputs: Option<Map<String, Value>>,
     task_policy: Option<TaskPolicy>,
     service_policy: Option<ServicePolicy>,
+    ai_policy: Option<ExportAiPolicy>,
+    widget_order: Option<Vec<String>>,
+    enabled_slots: Option<Vec<String>>,
+    granted_permissions: Option<Vec<String>>,
+    authorized_targets: Option<Vec<ExportAuthorizedTarget>>,
+    allowed_media_roots: Option<Vec<String>>,
+    grants: Option<Vec<ExportGrant>>,
 }
 
 #[derive(Debug, Clone)]
@@ -415,6 +746,7 @@ struct PackageData {
     kind: ScriptKind,
     protocol_major: i64,
     manifest_json: String,
+    manifest: Manifest,
     package_fingerprint: String,
     negotiation_summary: String,
 }
@@ -438,12 +770,16 @@ impl PackageData {
             "missingOptional": preview.missing_optional,
         })
         .to_string();
+        let manifest = parse_manifest_bytes(preview.manifest_json.as_bytes()).map_err(|error| {
+            ConfigError::storage(format!("invalid package manifest snapshot: {}", error.message))
+        })?;
         Ok(Self {
             canonical_path: preview.canonical_path.clone(),
             version: preview.version.clone(),
             kind: preview.kind,
             protocol_major,
             manifest_json: preview.manifest_json.clone(),
+            manifest,
             package_fingerprint: preview.package_fingerprint.clone(),
             negotiation_summary,
         })
@@ -459,6 +795,7 @@ enum PlannedWrite {
     },
     UpdatePolicy {
         registration_id: String,
+        manifest_json: String,
         registration: ParsedRegistration,
         auto_start: bool,
     },
@@ -515,6 +852,7 @@ impl<'a> ConfigService<'a> {
                 continue;
             };
             if SUPPORTED_SETTINGS_KEYS.contains(&key)
+                || MODULE_SETTINGS_KEYS.contains(&key)
                 || INTERNAL_SETTINGS_KEYS.contains(&key)
                 || forbidden_credential_key(key)
             {
@@ -534,9 +872,54 @@ impl<'a> ConfigService<'a> {
             }
         }
 
+        let quiet_hours = self.local_quiet_hours()?;
+        let gateway = ExportGatewayConfig::from_settings(&self.local_gateway()?);
+        settings.insert(
+            "quietHours".to_string(),
+            serde_json::to_value(&quiet_hours)
+                .map_err(|error| ConfigError::storage(format!("serialize quietHours: {error}")))?,
+        );
+        settings.insert(
+            "gateway".to_string(),
+            serde_json::to_value(&gateway)
+                .map_err(|error| ConfigError::storage(format!("serialize gateway: {error}")))?,
+        );
+        let module_values = [
+            (
+                "notificationChannels",
+                serde_json::to_value(self.export_notification_channels()?)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+            ),
+            (
+                "notificationRoutes",
+                serde_json::to_value(self.export_notification_routes()?)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+            ),
+            (
+                "aiProviders",
+                serde_json::to_value(self.export_ai_providers()?)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+            ),
+            (
+                "modelRoutes",
+                serde_json::to_value(self.export_model_routes()?)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+            ),
+            (
+                "externalCallers",
+                serde_json::to_value(self.export_external_callers()?)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+            ),
+        ];
+        for (key, value) in module_values {
+            settings.insert(key.to_string(), value);
+        }
+
         let mut registrations = Vec::new();
         for row in self.db.read_json(
-            "SELECT id, path, manifest_id, name, kind, auto_start
+            "SELECT id, path, manifest_id, name, kind, auto_start, manifest_json,
+                    contributions_json, permissions_json, enabled_slots_json,
+                    widget_order_json, authorized_targets_json, allowed_media_roots_json
              FROM registered_scripts
              WHERE removed_at IS NULL
              ORDER BY created_at, id",
@@ -573,7 +956,8 @@ impl<'a> ConfigService<'a> {
                         }),
                     );
                     let schedules = self.db.read_json(
-                        "SELECT spec_json, enabled FROM schedules WHERE task_id = ?1 LIMIT 1",
+                        "SELECT spec_json, enabled, scheduled_inputs_json
+                         FROM schedules WHERE task_id = ?1 LIMIT 1",
                         &[&task_id],
                     )?;
                     if let Some(schedule) = schedules.first() {
@@ -587,6 +971,18 @@ impl<'a> ConfigService<'a> {
                             Value::Bool(row_flag(schedule, "enabled")),
                         );
                         entry.insert("schedule".to_string(), export_schedule(&spec)?);
+                        if let Some(raw) = schedule
+                            .get("scheduled_inputs_json")
+                            .and_then(Value::as_str)
+                            .filter(|raw| !raw.is_empty())
+                        {
+                            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+                                entry.insert(
+                                    "scheduledInputs".to_string(),
+                                    Value::Object(sanitize_scheduled_inputs(&map)),
+                                );
+                            }
+                        }
                     }
                 }
             } else if kind == "service" {
@@ -617,6 +1013,7 @@ impl<'a> ConfigService<'a> {
                     );
                 }
             }
+            self.export_plugin_and_ai_fields(&row, &id, &mut entry)?;
             registrations.push(Value::Object(entry));
         }
 
@@ -766,6 +1163,7 @@ impl<'a> ConfigService<'a> {
                         registration,
                         preview_item.package_fingerprint.as_deref(),
                     )?;
+                    validate_registration_config(registration, &package.manifest)?;
                     let auto_start = auto_start_requested && auto_start_confirmed && trust_confirmed;
                     if auto_start_requested && !auto_start_confirmed {
                         suppressed_auto_start.push(registration.manifest_id.clone());
@@ -809,7 +1207,7 @@ impl<'a> ConfigService<'a> {
                     }
                     let local_check = RegistrationService::new(self.db)
                         .precheck(Path::new(&existing.path));
-                    match local_check {
+                    let manifest_json = match local_check {
                         Ok(preview_local)
                             if preview_local.manifest_id == registration.manifest_id
                                 && preview_local.kind == registration.kind =>
@@ -825,6 +1223,7 @@ impl<'a> ConfigService<'a> {
                                     "local package changed since preview; preview again",
                                 ));
                             }
+                            preview_local.manifest_json
                         }
                         _ => {
                             return Err(ConfigError::conflict(
@@ -835,7 +1234,14 @@ impl<'a> ConfigService<'a> {
                                 ),
                             ))
                         }
-                    }
+                    };
+                    let manifest = parse_manifest_bytes(manifest_json.as_bytes()).map_err(|error| {
+                        ConfigError::storage(format!(
+                            "invalid local package manifest snapshot: {}",
+                            error.message
+                        ))
+                    })?;
+                    validate_registration_config(registration, &manifest)?;
                     let auto_start = auto_start_requested && auto_start_confirmed;
                     if auto_start_requested && !auto_start_confirmed {
                         suppressed_auto_start.push(registration.manifest_id.clone());
@@ -851,6 +1257,7 @@ impl<'a> ConfigService<'a> {
                     });
                     planned.push(PlannedWrite::UpdatePolicy {
                         registration_id: existing.id,
+                        manifest_json,
                         registration: registration.clone(),
                         auto_start,
                     });
@@ -886,6 +1293,7 @@ impl<'a> ConfigService<'a> {
                         )
                     })?;
                     let package = self.validated_package(Path::new(directory), registration, None)?;
+                    validate_registration_config(registration, &package.manifest)?;
                     if let Some(conflict) = self.path_conflict(
                         &package.canonical_path,
                         self.live_registration(&registration.manifest_id)?
@@ -977,11 +1385,18 @@ impl<'a> ConfigService<'a> {
             }
         }
 
-        let any_write = !settings_updates.is_empty() || has_any_status_change;
+        let modules = if request.apply_settings {
+            Some(&parsed.settings)
+        } else {
+            None
+        };
+        let any_write = !settings_updates.is_empty()
+            || has_any_status_change
+            || modules.is_some_and(ParsedSettings::has_module_settings);
         if any_write {
             let mut captured: Option<ConfigError> = None;
             let txn_result = self.db.with_write_txn(|tx| {
-                let outcome = apply_plan_tx(tx, &planned, &settings_updates);
+                let outcome = apply_plan_tx(tx, &planned, &settings_updates, modules);
                 match outcome {
                     Ok(()) => Ok(()),
                     Err(error) => {
@@ -1018,7 +1433,8 @@ impl<'a> ConfigService<'a> {
                     || effective.preferred_light_theme.is_some()
                     || effective.preferred_dark_theme.is_some()
                     || effective.density.is_some()
-                    || !effective.passthrough_scalars.is_empty()),
+                    || !effective.passthrough_scalars.is_empty()
+                    || parsed.settings.has_module_settings()),
             registrations: applied_items,
             suppressed_auto_start,
         })
@@ -1035,38 +1451,188 @@ impl<'a> ConfigService<'a> {
         let effective = effective_settings(&parsed.settings)?;
         let local = self.local_appearance()?;
         let mut settings_diff = Vec::new();
-        let mut push_diff = |field: &str, current: &str, incoming: &Option<String>| {
-            if let Some(incoming) = incoming {
-                if incoming != current {
-                    settings_diff.push(ConfigSettingChange {
-                        field: field.to_string(),
-                        current: Value::String(current.to_string()),
-                        incoming: Value::String(incoming.clone()),
-                    });
+        push_setting_change(
+            &mut settings_diff,
+            "theme",
+            Value::String(local.theme.clone()),
+            effective.theme.clone().map(Value::String),
+        );
+        push_setting_change(
+            &mut settings_diff,
+            "preferredLightTheme",
+            Value::String(local.preferred_light_theme.clone()),
+            effective
+                .preferred_light_theme
+                .clone()
+                .map(Value::String),
+        );
+        push_setting_change(
+            &mut settings_diff,
+            "preferredDarkTheme",
+            Value::String(local.preferred_dark_theme.clone()),
+            effective.preferred_dark_theme.clone().map(Value::String),
+        );
+        push_setting_change(
+            &mut settings_diff,
+            "density",
+            Value::String(local.density.clone()),
+            effective.density.clone().map(Value::String),
+        );
+        let (_, theme_fallbacks) = effective_settings_with_fallbacks(&parsed.settings)?;
+
+        let local_quiet = self.local_quiet_hours()?;
+        let local_gateway = ExportGatewayConfig::from_settings(&self.local_gateway()?);
+        let local_channels = self.export_notification_channels()?;
+        let local_routes = self.export_notification_routes()?;
+        let local_providers = self.export_ai_providers()?;
+        let local_model_routes = self.export_model_routes()?;
+        let local_callers = self.export_external_callers()?;
+
+        if let Some(incoming) = &parsed.settings.quiet_hours {
+            push_setting_change(
+                &mut settings_diff,
+                "quietHours",
+                serde_json::to_value(&local_quiet)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+                Some(
+                    serde_json::to_value(incoming)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                ),
+            );
+        }
+        if let Some(incoming) = &parsed.settings.gateway {
+            push_setting_change(
+                &mut settings_diff,
+                "gateway",
+                serde_json::to_value(&local_gateway)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+                Some(
+                    serde_json::to_value(incoming)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                ),
+            );
+        }
+        if let Some(incoming) = &parsed.settings.notification_channels {
+            push_setting_change(
+                &mut settings_diff,
+                "notificationChannels",
+                serde_json::to_value(&local_channels)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+                Some(
+                    serde_json::to_value(incoming)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                ),
+            );
+        }
+        if let Some(incoming) = &parsed.settings.notification_routes {
+            push_setting_change(
+                &mut settings_diff,
+                "notificationRoutes",
+                serde_json::to_value(&local_routes)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+                Some(
+                    serde_json::to_value(incoming)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                ),
+            );
+        }
+        if let Some(incoming) = &parsed.settings.ai_providers {
+            push_setting_change(
+                &mut settings_diff,
+                "aiProviders",
+                serde_json::to_value(&local_providers)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+                Some(
+                    serde_json::to_value(incoming)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                ),
+            );
+        }
+        if let Some(incoming) = &parsed.settings.model_routes {
+            push_setting_change(
+                &mut settings_diff,
+                "modelRoutes",
+                serde_json::to_value(&local_model_routes)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+                Some(
+                    serde_json::to_value(incoming)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                ),
+            );
+        }
+        if let Some(incoming) = &parsed.settings.external_callers {
+            push_setting_change(
+                &mut settings_diff,
+                "externalCallers",
+                serde_json::to_value(&local_callers)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+                Some(
+                    serde_json::to_value(incoming)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                ),
+            );
+        }
+
+        // Semantic reference checks use the effective post-import collections.
+        let effective_channel_names: HashSet<String> = match &parsed.settings.notification_channels {
+            Some(channels) => channels.iter().map(|channel| channel.name.clone()).collect(),
+            None => local_channels
+                .iter()
+                .map(|channel| channel.name.clone())
+                .collect(),
+        };
+        if let Some(routes) = &parsed.settings.notification_routes {
+            for route in routes {
+                for channel_name in &route.channel_names {
+                    if !effective_channel_names.contains(channel_name) {
+                        return Err(ConfigError::validation(
+                            "invalid_export",
+                            format!(
+                                "notification route `{}` references unknown channel `{channel_name}`",
+                                route.name
+                            ),
+                        ));
+                    }
                 }
             }
+        }
+        let effective_provider_names: HashSet<String> = match &parsed.settings.ai_providers {
+            Some(providers) => providers.iter().map(|provider| provider.name.clone()).collect(),
+            None => local_providers
+                .iter()
+                .map(|provider| provider.name.clone())
+                .collect(),
         };
-        push_diff("theme", &local.theme, &effective.theme);
-        push_diff(
-            "preferredLightTheme",
-            &local.preferred_light_theme,
-            &effective.preferred_light_theme,
-        );
-        push_diff(
-            "preferredDarkTheme",
-            &local.preferred_dark_theme,
-            &effective.preferred_dark_theme,
-        );
-        push_diff("density", &local.density, &effective.density);
-        let (_, theme_fallbacks) = effective_settings_with_fallbacks(&parsed.settings)?;
+        if let Some(routes) = &parsed.settings.model_routes {
+            for route in routes {
+                for target in &route.targets {
+                    if !effective_provider_names.contains(&target.provider_name) {
+                        return Err(ConfigError::validation(
+                            "invalid_export",
+                            format!(
+                                "model route `{}` references unknown provider `{}`",
+                                route.alias, target.provider_name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
 
         let mut items = Vec::with_capacity(parsed.registrations.len());
         for registration in &parsed.registrations {
             items.push(self.analyze_registration(registration)?);
         }
-        let items_json = serde_json::to_string(&items)
+        let fingerprint = json!({
+            "content": content,
+            "settingsDiff": &settings_diff,
+            "themeFallbacks": &theme_fallbacks,
+            "registrations": &items,
+            "unsupportedModules": &unsupported_modules,
+        });
+        let fingerprint_json = serde_json::to_string(&fingerprint)
             .map_err(|error| ConfigError::storage(format!("serialize preview: {error}")))?;
-        let preview_token = sha256_hex(format!("{content}\n{items_json}").as_bytes());
+        let preview_token = sha256_hex(fingerprint_json.as_bytes());
         Ok(ConfigImportPreview {
             format_version: parsed.format_version,
             exported_at: parsed.exported_at.clone(),
@@ -1099,6 +1665,7 @@ impl<'a> ConfigService<'a> {
         let mut package_fingerprint = None;
         let mut manifest_matches = false;
         let mut path_conflict = None;
+        let mut incoming_manifest: Option<Manifest> = None;
 
         match RegistrationService::new(self.db).precheck(Path::new(&registration.directory)) {
             Ok(preview) => {
@@ -1110,6 +1677,9 @@ impl<'a> ConfigService<'a> {
                 package_fingerprint = Some(preview.package_fingerprint.clone());
                 manifest_matches = preview.manifest_id == registration.manifest_id
                     && preview.kind == registration.kind;
+                if manifest_matches {
+                    incoming_manifest = parse_manifest_bytes(preview.manifest_json.as_bytes()).ok();
+                }
                 if let Some(conflict) = preview.path_conflict {
                     if conflict.manifest_id != registration.manifest_id {
                         path_conflict = Some(ConfigConflictRef {
@@ -1127,6 +1697,7 @@ impl<'a> ConfigService<'a> {
 
         let mut existing_directory_available = false;
         let mut existing_package_fingerprint = None;
+        let mut existing_manifest: Option<Manifest> = None;
         if let Some(record) = &existing {
             match RegistrationService::new(self.db).precheck(Path::new(&record.path)) {
                 Ok(preview)
@@ -1134,10 +1705,15 @@ impl<'a> ConfigService<'a> {
                         && kind_str(preview.kind) == record.kind =>
                 {
                     existing_directory_available = true;
-                    existing_package_fingerprint = Some(preview.package_fingerprint);
+                    existing_package_fingerprint = Some(preview.package_fingerprint.clone());
+                    existing_manifest = parse_manifest_bytes(preview.manifest_json.as_bytes()).ok();
                 }
                 _ => {}
             }
+        }
+
+        if let Some(manifest) = incoming_manifest.as_ref().or(existing_manifest.as_ref()) {
+            validate_registration_config(registration, manifest)?;
         }
 
         let has_existing = existing.is_some();
@@ -1202,6 +1778,26 @@ impl<'a> ConfigService<'a> {
                 .service_policy
                 .as_ref()
                 .map(ConfigServicePolicy::from),
+            scheduled_inputs: registration
+                .scheduled_inputs
+                .as_ref()
+                .map(|inputs| Value::Object(inputs.clone())),
+            ai_policy: registration
+                .ai_policy
+                .as_ref()
+                .and_then(|policy| serde_json::to_value(policy).ok()),
+            widget_order: registration.widget_order.clone(),
+            enabled_slots: registration.enabled_slots.clone(),
+            granted_permissions: registration.granted_permissions.clone(),
+            authorized_targets: registration
+                .authorized_targets
+                .as_ref()
+                .and_then(|targets| serde_json::to_value(targets).ok()),
+            allowed_media_roots: registration.allowed_media_roots.clone(),
+            grants: registration
+                .grants
+                .as_ref()
+                .and_then(|grants| serde_json::to_value(grants).ok()),
             auto_start_requested,
             requires_trust_confirmation,
             allowed_decisions,
@@ -1337,6 +1933,415 @@ impl<'a> ConfigService<'a> {
                 .remove("density")
                 .unwrap_or_else(|| DEFAULT_DENSITY.to_string()),
         })
+    }
+
+    fn local_quiet_hours(&self) -> Result<QuietHours, ConfigError> {
+        let rows = self.db.read_json(
+            "SELECT value_json FROM settings WHERE key = 'quiet_hours'",
+            &[],
+        )?;
+        let Some(raw) = rows
+            .first()
+            .and_then(|row| row.get("value_json"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(QuietHours::default());
+        };
+        serde_json::from_str::<QuietHours>(raw)
+            .map_err(|error| ConfigError::storage(format!("invalid quiet_hours setting: {error}")))
+    }
+
+    fn local_gateway(&self) -> Result<GatewaySettings, ConfigError> {
+        let rows = self.db.read_json(
+            "SELECT value_json FROM settings WHERE key = 'gateway'",
+            &[],
+        )?;
+        let Some(raw) = rows
+            .first()
+            .and_then(|row| row.get("value_json"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(GatewaySettings::default());
+        };
+        serde_json::from_str::<GatewaySettings>(raw)
+            .map_err(|error| ConfigError::storage(format!("invalid gateway setting: {error}")))
+    }
+
+    fn export_notification_channels(&self) -> Result<Vec<ExportNotificationChannel>, ConfigError> {
+        let rows = self.db.read_json(
+            "SELECT id, name, channel_type, enabled, params_json, timeout_seconds,
+                    rate_limit_per_minute, follow_quiet_hours, built_in, created_at
+             FROM notification_channels
+             ORDER BY built_in DESC, created_at, id",
+            &[],
+        )?;
+        let mut channels = Vec::with_capacity(rows.len());
+        for row in rows {
+            let params = serde_json::from_str::<Value>(&row_text(&row, "params_json"))
+                .map(|value| sanitize_export_params(&value))
+                .unwrap_or_else(|_| json!({}));
+            channels.push(ExportNotificationChannel {
+                name: row_text(&row, "name"),
+                channel_type: row_text(&row, "channel_type"),
+                enabled: row_flag(&row, "enabled"),
+                params,
+                timeout_seconds: row_i64(&row, "timeout_seconds")
+                    .unwrap_or(DEFAULT_CHANNEL_TIMEOUT_SECONDS as i64) as u32,
+                rate_limit_per_minute: row_i64(&row, "rate_limit_per_minute")
+                    .unwrap_or(DEFAULT_CHANNEL_RATE_LIMIT as i64) as u32,
+                follow_quiet_hours: row_flag(&row, "follow_quiet_hours"),
+                credentials_redacted: true,
+            });
+        }
+        Ok(channels)
+    }
+
+    fn export_notification_routes(&self) -> Result<Vec<ExportNotificationRoute>, ConfigError> {
+        let channel_names: HashMap<String, String> = self
+            .db
+            .read_json(
+                "SELECT id, name FROM notification_channels ORDER BY created_at, id",
+                &[],
+            )?
+            .into_iter()
+            .map(|row| (row_text(&row, "id"), row_text(&row, "name")))
+            .collect();
+        let manifest_ids: HashMap<String, String> = self
+            .db
+            .read_json("SELECT id, manifest_id FROM registered_scripts", &[])?
+            .into_iter()
+            .map(|row| (row_text(&row, "id"), row_text(&row, "manifest_id")))
+            .collect();
+        let rows = self.db.read_json(
+            "SELECT id, name, enabled, sort_order, source_scope,
+                    source_registration_ids_json, min_level, target_channel_ids_json
+             FROM notification_routes
+             ORDER BY sort_order, created_at, id",
+            &[],
+        )?;
+        let mut routes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let target_ids: Vec<String> = serde_json::from_str::<Vec<String>>(
+                &row_text(&row, "target_channel_ids_json"),
+            )
+            .unwrap_or_default();
+            let channel_names: Vec<String> = target_ids
+                .iter()
+                .filter_map(|id| channel_names.get(id).cloned())
+                .collect();
+            if channel_names.is_empty() {
+                continue;
+            }
+            let source_ids: Vec<String> = serde_json::from_str::<Vec<String>>(
+                &row_text(&row, "source_registration_ids_json"),
+            )
+            .unwrap_or_default();
+            let source_registration_manifest_ids: Vec<String> = source_ids
+                .iter()
+                .filter_map(|id| manifest_ids.get(id).cloned())
+                .collect();
+            routes.push(ExportNotificationRoute {
+                name: row_text(&row, "name"),
+                enabled: row_flag(&row, "enabled"),
+                sort_order: row_i64(&row, "sort_order").unwrap_or(0),
+                source_scope: row_text(&row, "source_scope"),
+                source_registration_manifest_ids,
+                min_level: row_text(&row, "min_level"),
+                event_types: Vec::new(),
+                channel_names,
+            });
+        }
+        Ok(routes)
+    }
+
+    fn export_ai_providers(&self) -> Result<Vec<ExportAiProvider>, ConfigError> {
+        let rows = self.db.read_json(
+            "SELECT id, name, base_url, timeout_seconds, enabled, models_json
+             FROM ai_providers ORDER BY created_at, id",
+            &[],
+        )?;
+        let mut providers = Vec::with_capacity(rows.len());
+        for row in rows {
+            let models = serde_json::from_str::<Vec<String>>(&row_text(&row, "models_json"))
+                .unwrap_or_default();
+            providers.push(ExportAiProvider {
+                name: row_text(&row, "name"),
+                base_url: row_text(&row, "base_url"),
+                timeout_seconds: row_i64(&row, "timeout_seconds")
+                    .unwrap_or(DEFAULT_PROVIDER_TIMEOUT_SECONDS as i64) as u32,
+                enabled: row_flag(&row, "enabled"),
+                models,
+                credentials_redacted: true,
+            });
+        }
+        Ok(providers)
+    }
+
+    fn export_model_routes(&self) -> Result<Vec<ExportModelRoute>, ConfigError> {
+        let provider_names: HashMap<String, String> = self
+            .db
+            .read_json("SELECT id, name FROM ai_providers ORDER BY created_at, id", &[])?
+            .into_iter()
+            .map(|row| (row_text(&row, "id"), row_text(&row, "name")))
+            .collect();
+        let rows = self.db.read_json(
+            "SELECT id, alias, enabled, targets_json
+             FROM ai_model_routes ORDER BY created_at, id",
+            &[],
+        )?;
+        let mut routes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw_targets: Vec<Value> = serde_json::from_str(&row_text(&row, "targets_json"))
+                .unwrap_or_default();
+            let mut targets = Vec::new();
+            for target in raw_targets {
+                let provider_id = target
+                    .get("providerId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(provider_name) = provider_names.get(provider_id) else {
+                    return Err(ConfigError::storage(format!(
+                        "model route `{}` references missing provider `{provider_id}`",
+                        row_text(&row, "alias")
+                    )));
+                };
+                let model = target
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                targets.push(ExportModelTarget {
+                    provider_name: provider_name.clone(),
+                    model,
+                    priority: None,
+                });
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            routes.push(ExportModelRoute {
+                alias: row_text(&row, "alias"),
+                enabled: row_flag(&row, "enabled"),
+                targets,
+            });
+        }
+        Ok(routes)
+    }
+
+    fn export_external_callers(&self) -> Result<Vec<ExportExternalCaller>, ConfigError> {
+        let rows = self.db.read_json(
+            "SELECT id, name, enabled, control_rpm_limit, token_prefix, default_model,
+                    allowed_models_json, max_concurrent_streams, rpm_limit,
+                    daily_request_limit, daily_token_limit, max_tokens_per_request
+             FROM external_callers ORDER BY created_at, id",
+            &[],
+        )?;
+        let mut callers = Vec::with_capacity(rows.len());
+        for row in rows {
+            let allowed_models =
+                serde_json::from_str::<Vec<String>>(&row_text(&row, "allowed_models_json"))
+                    .unwrap_or_default();
+            let token_prefix = row_text(&row, "token_prefix");
+            let default_model = row
+                .get("default_model")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            callers.push(ExportExternalCaller {
+                name: row_text(&row, "name"),
+                enabled: row_flag(&row, "enabled"),
+                control_rpm_limit: row_i64(&row, "control_rpm_limit")
+                    .unwrap_or(DEFAULT_CONTROL_RPM_LIMIT as i64) as u32,
+                token_prefix: (!token_prefix.is_empty()).then_some(token_prefix),
+                default_model,
+                allowed_models,
+                max_concurrent_streams: row_i64(&row, "max_concurrent_streams")
+                    .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS as i64) as u32,
+                rpm_limit: row_i64(&row, "rpm_limit").unwrap_or(0).max(0) as u32,
+                daily_request_limit: row_i64(&row, "daily_request_limit").unwrap_or(0).max(0)
+                    as u64,
+                daily_token_limit: row_i64(&row, "daily_token_limit").unwrap_or(0).max(0) as u64,
+                max_tokens_per_request: row_i64(&row, "max_tokens_per_request")
+                    .unwrap_or(DEFAULT_MAX_TOKENS_PER_REQUEST as i64) as u32,
+                credentials_redacted: true,
+            });
+        }
+        Ok(callers)
+    }
+
+    fn export_ai_policy(
+        &self,
+        registration_id: &str,
+    ) -> Result<Option<ExportAiPolicy>, ConfigError> {
+        let rows = self.db.read_json(
+            "SELECT enabled, default_model, allowed_models_json, max_concurrent_streams,
+                    rpm_limit, daily_request_limit, daily_token_limit, max_tokens_per_request
+             FROM script_ai_policies WHERE registration_id = ?1",
+            &[&registration_id],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let allowed_models =
+            serde_json::from_str::<Vec<String>>(&row_text(row, "allowed_models_json"))
+                .unwrap_or_default();
+        let default_model = row
+            .get("default_model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        Ok(Some(ExportAiPolicy {
+            enabled: row_flag(row, "enabled"),
+            default_model,
+            allowed_models,
+            max_concurrent_streams: row_i64(row, "max_concurrent_streams")
+                .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS as i64) as u32,
+            rpm_limit: row_i64(row, "rpm_limit").unwrap_or(0).max(0) as u32,
+            daily_request_limit: row_i64(row, "daily_request_limit").unwrap_or(0).max(0) as u64,
+            daily_token_limit: row_i64(row, "daily_token_limit").unwrap_or(0).max(0) as u64,
+            max_tokens_per_request: row_i64(row, "max_tokens_per_request")
+                .unwrap_or(DEFAULT_MAX_TOKENS_PER_REQUEST as i64) as u32,
+        }))
+    }
+
+    fn export_registration_grants(
+        &self,
+        registration_id: &str,
+    ) -> Result<Vec<ExportGrant>, ConfigError> {
+        let rows = self.db.read_json(
+            "SELECT principal_type, principal_id, can_read, can_trigger, can_stop
+             FROM caller_script_permissions WHERE registration_id = ?1
+             ORDER BY principal_type, principal_id",
+            &[&registration_id],
+        )?;
+        let mut grants = Vec::new();
+        for row in rows {
+            let principal_type = row_text(&row, "principal_type");
+            let principal_id = row_text(&row, "principal_id");
+            let grant_set = ExportGrantSet {
+                read: row_flag(&row, "can_read"),
+                trigger: row_flag(&row, "can_trigger"),
+                stop: row_flag(&row, "can_stop"),
+            };
+            match principal_type.as_str() {
+                "external_caller" => {
+                    let names = self.db.read_json(
+                        "SELECT name FROM external_callers WHERE id = ?1",
+                        &[&principal_id],
+                    )?;
+                    let Some(name) = names
+                        .first()
+                        .map(|name_row| row_text(name_row, "name"))
+                    else {
+                        continue;
+                    };
+                    grants.push(ExportGrant {
+                        principal_type,
+                        principal_manifest_id: None,
+                        external_caller_name: Some(name),
+                        grants: grant_set,
+                    });
+                }
+                "plugin" => {
+                    let manifests = self.db.read_json(
+                        "SELECT manifest_id FROM registered_scripts WHERE id = ?1",
+                        &[&principal_id],
+                    )?;
+                    let Some(manifest_id) = manifests
+                        .first()
+                        .map(|manifest_row| row_text(manifest_row, "manifest_id"))
+                    else {
+                        continue;
+                    };
+                    grants.push(ExportGrant {
+                        principal_type,
+                        principal_manifest_id: Some(manifest_id),
+                        external_caller_name: None,
+                        grants: grant_set,
+                    });
+                }
+                _ => {}
+            }
+        }
+        grants.sort_by(|a, b| {
+            (
+                a.principal_type.as_str(),
+                a.external_caller_name.as_deref(),
+                a.principal_manifest_id.as_deref(),
+            )
+                .cmp(&(
+                    b.principal_type.as_str(),
+                    b.external_caller_name.as_deref(),
+                    b.principal_manifest_id.as_deref(),
+                ))
+        });
+        Ok(grants)
+    }
+
+    fn export_plugin_and_ai_fields(
+        &self,
+        row: &Map<String, Value>,
+        registration_id: &str,
+        entry: &mut Map<String, Value>,
+    ) -> Result<(), ConfigError> {
+        if let Some(raw) = row.get("permissions_json").and_then(Value::as_str) {
+            if let Ok(permissions) = serde_json::from_str::<Vec<String>>(raw) {
+                entry.insert("grantedPermissions".to_string(), json!(permissions));
+            }
+        }
+        if let Some(raw) = row.get("enabled_slots_json").and_then(Value::as_str) {
+            if let Ok(slots) = serde_json::from_str::<EnabledSlots>(raw) {
+                entry.insert("enabledSlots".to_string(), json!(flatten_enabled_slots(&slots)));
+            }
+        }
+        if let Some(raw) = row.get("widget_order_json").and_then(Value::as_str) {
+            if let Ok(order) = serde_json::from_str::<Vec<String>>(raw) {
+                entry.insert("widgetOrder".to_string(), json!(order));
+            }
+        }
+        if let Some(raw) = row
+            .get("authorized_targets_json")
+            .and_then(Value::as_str)
+        {
+            if let Ok(targets) = serde_json::from_str::<Vec<AuthorizedTarget>>(raw) {
+                let contributions = contributions_from_export_row(row);
+                let exported: Vec<ExportAuthorizedTarget> = targets
+                    .into_iter()
+                    .filter_map(|target| export_authorized_target(&contributions, target))
+                    .collect();
+                entry.insert(
+                    "authorizedTargets".to_string(),
+                    serde_json::to_value(exported)
+                        .map_err(|error| ConfigError::storage(error.to_string()))?,
+                );
+            }
+        }
+        if let Some(raw) = row
+            .get("allowed_media_roots_json")
+            .and_then(Value::as_str)
+        {
+            if let Ok(roots) = serde_json::from_str::<Vec<String>>(raw) {
+                let normalized: Vec<String> = roots
+                    .into_iter()
+                    .map(|root| normalize_export_path(&root))
+                    .filter(|root| validate_local_drive_absolute_path(root).is_ok())
+                    .collect();
+                entry.insert("allowedMediaRoots".to_string(), json!(normalized));
+            }
+        }
+        if let Some(policy) = self.export_ai_policy(registration_id)? {
+            entry.insert(
+                "aiPolicy".to_string(),
+                serde_json::to_value(policy)
+                    .map_err(|error| ConfigError::storage(error.to_string()))?,
+            );
+        }
+        let grants = self.export_registration_grants(registration_id)?;
+        entry.insert(
+            "grants".to_string(),
+            serde_json::to_value(grants).map_err(|error| ConfigError::storage(error.to_string()))?,
+        );
+        Ok(())
     }
 }
 
@@ -1568,6 +2573,536 @@ fn scan_forbidden(value: &Value, path: &str, is_root: bool) -> Result<(), Config
     }
 }
 
+fn parse_module_value<T: serde::de::DeserializeOwned>(
+    value: &Value,
+    label: &str,
+) -> Result<T, ConfigError> {
+    serde_json::from_value(value.clone()).map_err(|error| {
+        ConfigError::validation("invalid_export", format!("{label} is invalid: {error}"))
+    })
+}
+
+fn is_valid_manifest_id_text(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if !(3..=128).contains(&bytes.len()) {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|byte| {
+        byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || matches!(*byte, b'.' | b'_' | b'-')
+    })
+}
+
+fn is_valid_model_alias(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    bytes[1..].iter().all(|byte| {
+        byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || matches!(*byte, b'.' | b'_' | b'-')
+    })
+}
+
+fn validate_http_url_config(raw: &str, field: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{field} must not be empty"),
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|error| {
+        ConfigError::validation(
+            "invalid_export",
+            format!("{field} is not a valid URL: {error}"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{field} must be an http(s) URL with a host"),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{field} must not embed credentials in the URL"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_notification_channels(
+    value: &Value,
+) -> Result<Vec<ExportNotificationChannel>, ConfigError> {
+    let mut channels: Vec<ExportNotificationChannel> =
+        parse_module_value(value, "settings.notificationChannels")?;
+    let mut seen_names = HashSet::new();
+    let mut native_seen = false;
+    for channel in &mut channels {
+        channel.name = channel.name.trim().to_string();
+        if channel.name.is_empty() || channel.name.chars().count() > MAX_CHANNEL_NAME_CHARS {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "settings.notificationChannels name must contain 1..={MAX_CHANNEL_NAME_CHARS} characters"
+                ),
+            ));
+        }
+        if !seen_names.insert(channel.name.clone()) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!("duplicate notification channel name `{}`", channel.name),
+            ));
+        }
+        if !channel.credentials_redacted {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification channel `{}` must be marked credentialsRedacted",
+                    channel.name
+                ),
+            ));
+        }
+        let channel_type = ChannelType::parse(&channel.channel_type).ok_or_else(|| {
+            ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification channel `{}` has unknown type `{}`",
+                    channel.name, channel.channel_type
+                ),
+            )
+        })?;
+        if channel_type == ChannelType::WindowsNative {
+            if native_seen {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    "only one windows_native notification channel is allowed",
+                ));
+            }
+            native_seen = true;
+        } else {
+            channel.enabled = false;
+        }
+        if channel.params.is_null() {
+            channel.params = json!({});
+        }
+        if !channel.params.is_object() {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification channel `{}` params must be an object",
+                    channel.name
+                ),
+            ));
+        }
+        if !(1..=300).contains(&channel.timeout_seconds) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification channel `{}` timeoutSeconds must be within 1..=300",
+                    channel.name
+                ),
+            ));
+        }
+        if !(1..=1000).contains(&channel.rate_limit_per_minute) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification channel `{}` rateLimitPerMinute must be within 1..=1000",
+                    channel.name
+                ),
+            ));
+        }
+        validate_channel_params(channel_type, &channel.params).map_err(|error| {
+            ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification channel `{}` params are invalid: {error}",
+                    channel.name
+                ),
+            )
+        })?;
+    }
+    Ok(channels)
+}
+
+fn parse_notification_routes(value: &Value) -> Result<Vec<ExportNotificationRoute>, ConfigError> {
+    let mut routes: Vec<ExportNotificationRoute> =
+        parse_module_value(value, "settings.notificationRoutes")?;
+    let mut seen_names = HashSet::new();
+    for route in &mut routes {
+        route.name = route.name.trim().to_string();
+        if route.name.is_empty() || route.name.chars().count() > MAX_ROUTE_NAME_CHARS {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification route name must contain 1..={MAX_ROUTE_NAME_CHARS} characters"
+                ),
+            ));
+        }
+        if !seen_names.insert(route.name.clone()) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!("duplicate notification route name `{}`", route.name),
+            ));
+        }
+        if !matches!(
+            route.source_scope.as_str(),
+            "all" | "tasks" | "services" | "gateway_system" | "registrations"
+        ) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification route `{}` has invalid sourceScope `{}`",
+                    route.name, route.source_scope
+                ),
+            ));
+        }
+        if !matches!(route.min_level.as_str(), "info" | "warning" | "error") {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification route `{}` has invalid minLevel `{}`",
+                    route.name, route.min_level
+                ),
+            ));
+        }
+        let mut channel_names = Vec::new();
+        for raw in &route.channel_names {
+            let name = raw.trim();
+            if name.is_empty() || name.chars().count() > MAX_CHANNEL_NAME_CHARS {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "notification route `{}` channelNames entries must contain 1..={MAX_CHANNEL_NAME_CHARS} characters",
+                        route.name
+                    ),
+                ));
+            }
+            if !channel_names.iter().any(|existing| existing == name) {
+                channel_names.push(name.to_string());
+            }
+        }
+        if channel_names.is_empty() {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification route `{}` needs at least one target channel",
+                    route.name
+                ),
+            ));
+        }
+        route.channel_names = channel_names;
+        let mut source_manifest_ids = Vec::new();
+        for raw in &route.source_registration_manifest_ids {
+            let id = raw.trim();
+            if !is_valid_manifest_id_text(id) {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "notification route `{}` has invalid manifestId `{raw}`",
+                        route.name
+                    ),
+                ));
+            }
+            if !source_manifest_ids.iter().any(|existing| existing == id) {
+                source_manifest_ids.push(id.to_string());
+            }
+        }
+        if route.source_scope == "registrations" && source_manifest_ids.is_empty() {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "notification route `{}` registrations scope requires sourceRegistrationManifestIds",
+                    route.name
+                ),
+            ));
+        }
+        route.source_registration_manifest_ids = source_manifest_ids;
+    }
+    Ok(routes)
+}
+
+fn parse_ai_providers(value: &Value) -> Result<Vec<ExportAiProvider>, ConfigError> {
+    let mut providers: Vec<ExportAiProvider> =
+        parse_module_value(value, "settings.aiProviders")?;
+    let mut seen_names = HashSet::new();
+    for provider in &mut providers {
+        provider.name = provider.name.trim().to_string();
+        if provider.name.is_empty() || provider.name.chars().count() > MAX_PROVIDER_NAME_CHARS {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "aiProvider name must contain 1..={MAX_PROVIDER_NAME_CHARS} characters"
+                ),
+            ));
+        }
+        if !seen_names.insert(provider.name.clone()) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!("duplicate aiProvider name `{}`", provider.name),
+            ));
+        }
+        provider.base_url = provider.base_url.trim().trim_end_matches('/').to_string();
+        validate_http_url_config(
+            &provider.base_url,
+            &format!("aiProviders.{} baseUrl", provider.name),
+        )?;
+        if !(1..=300).contains(&provider.timeout_seconds) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "aiProvider `{}` timeoutSeconds must be within 1..=300",
+                    provider.name
+                ),
+            ));
+        }
+        let mut models = Vec::new();
+        for raw in &provider.models {
+            let model = raw.trim();
+            if model.is_empty() || model.chars().count() > 200 {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "aiProvider `{}` models entries must contain 1..=200 characters",
+                        provider.name
+                    ),
+                ));
+            }
+            if !models.iter().any(|existing| existing == model) {
+                models.push(model.to_string());
+            }
+        }
+        provider.models = models;
+        if !provider.credentials_redacted {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "aiProvider `{}` must be marked credentialsRedacted",
+                    provider.name
+                ),
+            ));
+        }
+        provider.enabled = false;
+    }
+    Ok(providers)
+}
+
+fn parse_model_routes(value: &Value) -> Result<Vec<ExportModelRoute>, ConfigError> {
+    let mut routes: Vec<ExportModelRoute> = parse_module_value(value, "settings.modelRoutes")?;
+    let mut seen_aliases = HashSet::new();
+    for route in &mut routes {
+        route.alias = route.alias.trim().to_string();
+        if !is_valid_model_alias(&route.alias) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "model route alias `{}` must match ^[a-z][a-z0-9._-]{{0,63}}$",
+                    route.alias
+                ),
+            ));
+        }
+        if !seen_aliases.insert(route.alias.clone()) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!("duplicate model route alias `{}`", route.alias),
+            ));
+        }
+        if route.targets.is_empty() {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "model route `{}` needs at least one upstream target",
+                    route.alias
+                ),
+            ));
+        }
+        let mut seen_targets = HashSet::new();
+        for target in &mut route.targets {
+            target.provider_name = target.provider_name.trim().to_string();
+            if target.provider_name.is_empty()
+                || target.provider_name.chars().count() > MAX_PROVIDER_NAME_CHARS
+            {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "model route `{}` target providerName must contain 1..={MAX_PROVIDER_NAME_CHARS} characters",
+                        route.alias
+                    ),
+                ));
+            }
+            target.model = target.model.trim().to_string();
+            if target.model.is_empty() || target.model.chars().count() > 200 {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "model route `{}` target model must contain 1..=200 characters",
+                        route.alias
+                    ),
+                ));
+            }
+            if !seen_targets.insert((target.provider_name.clone(), target.model.clone())) {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "model route `{}` contains duplicate target {}/{}",
+                        route.alias, target.provider_name, target.model
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(routes)
+}
+
+fn parse_external_callers(value: &Value) -> Result<Vec<ExportExternalCaller>, ConfigError> {
+    let mut callers: Vec<ExportExternalCaller> =
+        parse_module_value(value, "settings.externalCallers")?;
+    let mut seen_names = HashSet::new();
+    for caller in &mut callers {
+        caller.name = caller.name.trim().to_string();
+        if caller.name.is_empty() || caller.name.chars().count() > MAX_CALLER_NAME_CHARS {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "externalCaller name must contain 1..={MAX_CALLER_NAME_CHARS} characters"
+                ),
+            ));
+        }
+        if !seen_names.insert(caller.name.clone()) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!("duplicate externalCaller name `{}`", caller.name),
+            ));
+        }
+        if !(1..=1_000_000).contains(&caller.control_rpm_limit) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "externalCaller `{}` controlRpmLimit must be within 1..=1000000",
+                    caller.name
+                ),
+            ));
+        }
+        caller.token_prefix = match &caller.token_prefix {
+            Some(raw) => {
+                let prefix = raw.trim().to_string();
+                if prefix.is_empty() || prefix.chars().count() > 16 {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "externalCaller `{}` tokenPrefix must contain 1..=16 characters",
+                            caller.name
+                        ),
+                    ));
+                }
+                Some(prefix)
+            }
+            None => None,
+        };
+        let mut allowed_models = Vec::new();
+        for raw in &caller.allowed_models {
+            let model = raw.trim().to_string();
+            if !is_valid_model_alias(&model) {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "externalCaller `{}` allowedModels entry `{model}` must match ^[a-z][a-z0-9._-]{{0,63}}$",
+                        caller.name
+                    ),
+                ));
+            }
+            if !allowed_models.iter().any(|existing| existing == &model) {
+                allowed_models.push(model);
+            }
+        }
+        caller.default_model = match &caller.default_model {
+            Some(raw) => {
+                let model = raw.trim().to_string();
+                if !is_valid_model_alias(&model) {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "externalCaller `{}` defaultModel `{model}` must match ^[a-z][a-z0-9._-]{{0,63}}$",
+                            caller.name
+                        ),
+                    ));
+                }
+                if !allowed_models.iter().any(|existing| existing == &model) {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "externalCaller `{}` defaultModel must be part of allowedModels",
+                            caller.name
+                        ),
+                    ));
+                }
+                Some(model)
+            }
+            None => None,
+        };
+        caller.allowed_models = allowed_models;
+        if !(1..=64).contains(&caller.max_concurrent_streams) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "externalCaller `{}` maxConcurrentStreams must be within 1..=64",
+                    caller.name
+                ),
+            ));
+        }
+        if caller.rpm_limit > 1_000_000 {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "externalCaller `{}` rpmLimit must be within 0..=1000000",
+                    caller.name
+                ),
+            ));
+        }
+        if caller.daily_request_limit > i64::MAX as u64
+            || caller.daily_token_limit > i64::MAX as u64
+        {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!("externalCaller `{}` daily limits are too large", caller.name),
+            ));
+        }
+        if !(1..=1_000_000).contains(&caller.max_tokens_per_request) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "externalCaller `{}` maxTokensPerRequest must be within 1..=1000000",
+                    caller.name
+                ),
+            ));
+        }
+        if !caller.credentials_redacted {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "externalCaller `{}` must be marked credentialsRedacted",
+                    caller.name
+                ),
+            ));
+        }
+        caller.enabled = false;
+    }
+    Ok(callers)
+}
+
 fn parse_settings(normalized: &Value) -> Result<ParsedSettings, ConfigError> {
     let Some(settings) = normalized.get("settings").and_then(Value::as_object) else {
         return Err(ConfigError::validation(
@@ -1588,6 +3123,7 @@ fn parse_settings(normalized: &Value) -> Result<ParsedSettings, ConfigError> {
     let mut passthrough_scalars = Vec::new();
     for (key, value) in settings {
         if SUPPORTED_SETTINGS_KEYS.contains(&key.as_str())
+            || MODULE_SETTINGS_KEYS.contains(&key.as_str())
             || UNSUPPORTED_SETTINGS_KEYS.contains(&key.as_str())
             || INTERNAL_SETTINGS_KEYS.contains(&key.as_str())
             || forbidden_credential_key(key)
@@ -1601,12 +3137,62 @@ fn parse_settings(normalized: &Value) -> Result<ParsedSettings, ConfigError> {
             _ => {}
         }
     }
+
+    let quiet_hours = match settings.get("quietHours") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let quiet: QuietHours = parse_module_value(value, "settings.quietHours")?;
+            quiet.validate().map_err(|error| {
+                ConfigError::validation(
+                    "invalid_export",
+                    format!("settings.quietHours is invalid: {error}"),
+                )
+            })?;
+            Some(quiet)
+        }
+    };
+    let gateway = match settings.get("gateway") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let gateway: ExportGatewayConfig = parse_module_value(value, "settings.gateway")?;
+            gateway.validate()?;
+            Some(gateway)
+        }
+    };
+    let notification_channels = match settings.get("notificationChannels") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_notification_channels(value)?),
+    };
+    let notification_routes = match settings.get("notificationRoutes") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_notification_routes(value)?),
+    };
+    let ai_providers = match settings.get("aiProviders") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_ai_providers(value)?),
+    };
+    let model_routes = match settings.get("modelRoutes") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_model_routes(value)?),
+    };
+    let external_callers = match settings.get("externalCallers") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_external_callers(value)?),
+    };
+
     Ok(ParsedSettings {
         theme: read_string("theme")?,
         preferred_light_theme: read_string("preferredLightTheme")?,
         preferred_dark_theme: read_string("preferredDarkTheme")?,
         density: read_string("density")?,
         passthrough_scalars,
+        quiet_hours,
+        gateway,
+        notification_channels,
+        notification_routes,
+        ai_providers,
+        model_routes,
+        external_callers,
     })
 }
 
@@ -1720,6 +3306,202 @@ fn parse_registration(
         None | Some(Value::Null) => None,
         Some(value) => Some(parse_schedule(index, value)?),
     };
+    let scheduled_inputs = match entry.get("scheduledInputs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            for (key, value) in map {
+                if key.is_empty() {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!("registrations[{index}].scheduledInputs keys must not be empty"),
+                    ));
+                }
+                if !matches!(
+                    value,
+                    Value::String(_) | Value::Number(_) | Value::Bool(_)
+                ) {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "registrations[{index}].scheduledInputs.{key} must be a string, number or boolean"
+                        ),
+                    ));
+                }
+            }
+            Some(map.clone())
+        }
+        Some(_) => {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!("registrations[{index}].scheduledInputs must be an object"),
+            ))
+        }
+    };
+    let ai_policy = match entry.get("aiPolicy") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let mut policy: ExportAiPolicy =
+                parse_module_value(value, &format!("registrations[{index}].aiPolicy"))?;
+            validate_ai_policy(&mut policy, &format!("registrations[{index}].aiPolicy"))?;
+            Some(policy)
+        }
+    };
+    let widget_order = match entry.get("widgetOrder") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_module_value::<Vec<String>>(
+            value,
+            &format!("registrations[{index}].widgetOrder"),
+        )?),
+    };
+    let enabled_slots = match entry.get("enabledSlots") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_module_value::<Vec<String>>(
+            value,
+            &format!("registrations[{index}].enabledSlots"),
+        )?),
+    };
+    let granted_permissions = match entry.get("grantedPermissions") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_module_value::<Vec<String>>(
+            value,
+            &format!("registrations[{index}].grantedPermissions"),
+        )?),
+    };
+    let authorized_targets = match entry.get("authorizedTargets") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let targets: Vec<ExportAuthorizedTarget> = parse_module_value(
+                value,
+                &format!("registrations[{index}].authorizedTargets"),
+            )?;
+            for target in &targets {
+                if !matches!(target.slot_type.as_str(), "detailTab" | "detailAction") {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "registrations[{index}].authorizedTargets slotType `{}` is invalid",
+                            target.slot_type
+                        ),
+                    ));
+                }
+                let manifest_ids = target.target.manifest_ids.as_deref().unwrap_or(&[]);
+                let kinds = target.target.kinds.as_deref().unwrap_or(&[]);
+                if manifest_ids.is_empty() && kinds.is_empty() {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "registrations[{index}].authorizedTargets target for `{}` must not be empty",
+                            target.slot_id
+                        ),
+                    ));
+                }
+            }
+            Some(targets)
+        }
+    };
+    let allowed_media_roots = match entry.get("allowedMediaRoots") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let raw_roots: Vec<String> = parse_module_value(
+                value,
+                &format!("registrations[{index}].allowedMediaRoots"),
+            )?;
+            let mut roots: Vec<String> = Vec::new();
+            for raw in raw_roots {
+                let trimmed = raw.trim().to_string();
+                validate_local_drive_absolute_path(&trimmed).map_err(|error| {
+                    ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "registrations[{index}].allowedMediaRoots entry `{trimmed}` is invalid: {error}"
+                        ),
+                    )
+                })?;
+                if !roots.iter().any(|existing| existing == &trimmed) {
+                    roots.push(trimmed);
+                }
+            }
+            Some(roots)
+        }
+    };
+    let grants = match entry.get("grants") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let grants: Vec<ExportGrant> =
+                parse_module_value(value, &format!("registrations[{index}].grants"))?;
+            let mut seen = HashSet::new();
+            for grant in &grants {
+                let key = match grant.principal_type.as_str() {
+                    "external_caller" => {
+                        let Some(name) = grant
+                            .external_caller_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                        else {
+                            return Err(ConfigError::validation(
+                                "invalid_export",
+                                format!(
+                                    "registrations[{index}].grants external_caller requires externalCallerName"
+                                ),
+                            ));
+                        };
+                        if grant.principal_manifest_id.is_some() {
+                            return Err(ConfigError::validation(
+                                "invalid_export",
+                                format!(
+                                    "registrations[{index}].grants external_caller must not carry principalManifestId"
+                                ),
+                            ));
+                        }
+                        ("external_caller".to_string(), name.to_string())
+                    }
+                    "plugin" => {
+                        let Some(manifest_id) = grant.principal_manifest_id.as_deref() else {
+                            return Err(ConfigError::validation(
+                                "invalid_export",
+                                format!(
+                                    "registrations[{index}].grants plugin requires principalManifestId"
+                                ),
+                            ));
+                        };
+                        if !is_valid_manifest_id_text(manifest_id) {
+                            return Err(ConfigError::validation(
+                                "invalid_export",
+                                format!(
+                                    "registrations[{index}].grants principalManifestId `{manifest_id}` is invalid"
+                                ),
+                            ));
+                        }
+                        if grant.external_caller_name.is_some() {
+                            return Err(ConfigError::validation(
+                                "invalid_export",
+                                format!(
+                                    "registrations[{index}].grants plugin must not carry externalCallerName"
+                                ),
+                            ));
+                        }
+                        ("plugin".to_string(), manifest_id.to_string())
+                    }
+                    other => {
+                        return Err(ConfigError::validation(
+                            "invalid_export",
+                            format!(
+                                "registrations[{index}].grants principalType `{other}` is invalid"
+                            ),
+                        ))
+                    }
+                };
+                if !seen.insert(key) {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!("registrations[{index}].grants contains duplicate principal"),
+                    ));
+                }
+            }
+            Some(grants)
+        }
+    };
 
     let (task_policy, service_policy) = match kind {
         ScriptKind::Task => {
@@ -1727,6 +3509,14 @@ fn parse_registration(
                 return Err(ConfigError::validation(
                     "invalid_export",
                     format!("registrations[{index}] task must not carry servicePolicy"),
+                ));
+            }
+            if scheduled_inputs.is_some() && schedule_spec.is_none() {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "registrations[{index}] scheduledInputs requires a schedule"
+                    ),
                 ));
             }
             let policy = task_policy.unwrap_or_default();
@@ -1751,6 +3541,12 @@ fn parse_registration(
                     format!("registrations[{index}] service must not carry a schedule"),
                 ));
             }
+            if scheduled_inputs.is_some() {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!("registrations[{index}] service must not carry scheduledInputs"),
+                ));
+            }
             let policy = service_policy.unwrap_or_default();
             policy.validate().map_err(|message| {
                 ConfigError::validation(
@@ -1773,6 +3569,12 @@ fn parse_registration(
                     format!("registrations[{index}] plugin must not carry a schedule"),
                 ));
             }
+            if scheduled_inputs.is_some() {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!("registrations[{index}] plugin must not carry scheduledInputs"),
+                ));
+            }
             (None, None)
         }
     };
@@ -1784,8 +3586,16 @@ fn parse_registration(
         display_name,
         kind,
         schedule: schedule_spec.map(|spec| (spec, enabled_schedule.unwrap_or(true))),
+        scheduled_inputs,
         task_policy,
         service_policy,
+        ai_policy,
+        widget_order,
+        enabled_slots,
+        granted_permissions,
+        authorized_targets,
+        allowed_media_roots,
+        grants,
     })
 }
 
@@ -1910,6 +3720,560 @@ fn export_schedule(spec: &ScheduleSpec) -> Result<Value, ConfigError> {
     }
 }
 
+fn validate_ai_policy(policy: &mut ExportAiPolicy, label: &str) -> Result<(), ConfigError> {
+    let mut allowed_models = Vec::new();
+    for raw in &policy.allowed_models {
+        let model = raw.trim().to_string();
+        if !is_valid_model_alias(&model) {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "{label}.allowedModels entry `{model}` must match ^[a-z][a-z0-9._-]{{0,63}}$"
+                ),
+            ));
+        }
+        if !allowed_models.iter().any(|existing| existing == &model) {
+            allowed_models.push(model);
+        }
+    }
+    policy.allowed_models = allowed_models;
+    policy.default_model = match &policy.default_model {
+        Some(raw) => {
+            let model = raw.trim().to_string();
+            if !is_valid_model_alias(&model) {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "{label}.defaultModel `{model}` must match ^[a-z][a-z0-9._-]{{0,63}}$"
+                    ),
+                ));
+            }
+            if !policy.allowed_models.iter().any(|existing| existing == &model) {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!("{label}.defaultModel must be part of allowedModels"),
+                ));
+            }
+            Some(model)
+        }
+        None => None,
+    };
+    if policy.enabled && policy.allowed_models.is_empty() {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{label} requires at least one allowed model when enabled"),
+        ));
+    }
+    if !(1..=64).contains(&policy.max_concurrent_streams) {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{label}.maxConcurrentStreams must be within 1..=64"),
+        ));
+    }
+    if policy.rpm_limit > 1_000_000 {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{label}.rpmLimit must be within 0..=1000000"),
+        ));
+    }
+    if policy.daily_request_limit > i64::MAX as u64
+        || policy.daily_token_limit > i64::MAX as u64
+    {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{label} daily limits are too large"),
+        ));
+    }
+    if !(1..=1_000_000).contains(&policy.max_tokens_per_request) {
+        return Err(ConfigError::validation(
+            "invalid_export",
+            format!("{label}.maxTokensPerRequest must be within 1..=1000000"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_slot_reference(raw: &str) -> Option<(&'static str, String)> {
+    let (prefix, id) = raw.split_once(':')?;
+    if id.is_empty() || id.len() > 64 {
+        return None;
+    }
+    if !id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return None;
+    }
+    let kind = match prefix {
+        "sidebarPage" => "sidebarPage",
+        "dashboardWidget" => "dashboardWidget",
+        "detailTab" => "detailTab",
+        "detailAction" => "detailAction",
+        "theme" => "theme",
+        _ => return None,
+    };
+    Some((kind, id.to_string()))
+}
+
+fn contribution_declared_ids(contributions: &ContributionsView, slot_kind: &str) -> Vec<String> {
+    match slot_kind {
+        "sidebarPage" => contributions
+            .sidebar_pages
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect(),
+        "dashboardWidget" => contributions
+            .dashboard_widgets
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect(),
+        "detailTab" => contributions
+            .detail_tabs
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect(),
+        "detailAction" => contributions
+            .detail_actions
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect(),
+        "theme" => contributions
+            .themes
+            .iter()
+            .map(|theme| theme.id.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn validate_registration_config(
+    registration: &ParsedRegistration,
+    manifest: &Manifest,
+) -> Result<(), ConfigError> {
+    if let Some(inputs) = &registration.scheduled_inputs {
+        let violations = preset_violations(manifest, inputs);
+        if !violations.is_empty() {
+            return Err(ConfigError::validation(
+                "invalid_scheduled_inputs",
+                violations.join("; "),
+            ));
+        }
+    }
+    if let Some(permissions) = &registration.granted_permissions {
+        for permission in permissions {
+            if !manifest.permissions.iter().any(|entry| entry == permission) {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "registrations[{}] grantedPermissions entry `{permission}` is not declared by the manifest",
+                        registration.index
+                    ),
+                ));
+            }
+        }
+    }
+    let contributions = ContributionsView::from_manifest(manifest);
+    if let Some(slots) = &registration.enabled_slots {
+        for raw in slots {
+            let Some((slot_kind, id)) = parse_slot_reference(raw) else {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "registrations[{}] enabledSlots entry `{raw}` is invalid",
+                        registration.index
+                    ),
+                ));
+            };
+            if !contribution_declared_ids(&contributions, slot_kind).contains(&id) {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "registrations[{}] enabledSlots entry `{raw}` is not declared by the manifest",
+                        registration.index
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(order) = &registration.widget_order {
+        let declared: Vec<String> = contributions
+            .dashboard_widgets
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect();
+        let unique: HashSet<&String> = order.iter().collect();
+        if order.len() != declared.len()
+            || unique.len() != order.len()
+            || !declared.iter().all(|id| unique.contains(id))
+        {
+            return Err(ConfigError::validation(
+                "invalid_export",
+                format!(
+                    "registrations[{}] widgetOrder must be a permutation of the declared dashboardWidgets ids",
+                    registration.index
+                ),
+            ));
+        }
+    }
+    if let Some(targets) = &registration.authorized_targets {
+        for target in targets {
+            let slot = match target.slot_type.as_str() {
+                "detailTab" => contributions
+                    .detail_tabs
+                    .iter()
+                    .find(|slot| slot.id == target.slot_id),
+                "detailAction" => contributions
+                    .detail_actions
+                    .iter()
+                    .find(|slot| slot.id == target.slot_id),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "registrations[{}] authorizedTargets slot `{}` ({}) is not declared by the manifest",
+                        registration.index, target.slot_id, target.slot_type
+                    ),
+                )
+            })?;
+            let declared = slot
+                .target
+                .as_ref()
+                .filter(|declared| {
+                    !declared.manifest_ids.is_empty() || !declared.kinds.is_empty()
+                })
+                .ok_or_else(|| {
+                    ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "registrations[{}] authorizedTargets slot `{}` has no declared target",
+                            registration.index, target.slot_id
+                        ),
+                    )
+                })?;
+            let manifest_ids = target.target.manifest_ids.as_deref().unwrap_or(&[]);
+            let kinds = target.target.kinds.as_deref().unwrap_or(&[]);
+            if manifest_ids.is_empty() && kinds.is_empty() {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "registrations[{}] authorizedTargets target for `{}` must not be empty",
+                        registration.index, target.slot_id
+                    ),
+                ));
+            }
+            for manifest_id in manifest_ids {
+                if !declared.manifest_ids.contains(manifest_id) {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "registrations[{}] authorizedTargets manifestId `{manifest_id}` exceeds the declared target for `{}`",
+                            registration.index, target.slot_id
+                        ),
+                    ));
+                }
+            }
+            for kind in kinds {
+                if !declared.kinds.contains(kind) {
+                    return Err(ConfigError::validation(
+                        "invalid_export",
+                        format!(
+                            "registrations[{}] authorizedTargets kind `{kind}` exceeds the declared target for `{}`",
+                            registration.index, target.slot_id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(roots) = &registration.allowed_media_roots {
+        for root in roots {
+            validate_local_drive_absolute_path(root).map_err(|error| {
+                ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "registrations[{}] allowedMediaRoots entry `{root}` is invalid: {error}",
+                        registration.index
+                    ),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+struct PartialRegistrationColumns {
+    permissions_json: Option<String>,
+    enabled_slots_json: Option<String>,
+    widget_order_json: Option<String>,
+    authorized_targets_json: Option<String>,
+    allowed_media_roots_json: Option<String>,
+}
+
+fn serialize_column<T: Serialize>(value: &T) -> Result<String, ConfigError> {
+    serde_json::to_string(value)
+        .map_err(|error| ConfigError::storage(format!("serialize registration column: {error}")))
+}
+
+fn desired_partial_columns(
+    registration: &ParsedRegistration,
+    manifest: &Manifest,
+) -> Result<PartialRegistrationColumns, ConfigError> {
+    let mut columns = PartialRegistrationColumns::default();
+    if let Some(permissions) = &registration.granted_permissions {
+        let ordered: Vec<String> = manifest
+            .permissions
+            .iter()
+            .filter(|permission| permissions.iter().any(|entry| entry == *permission))
+            .cloned()
+            .collect();
+        columns.permissions_json = Some(serialize_column(&ordered)?);
+    }
+    if let Some(slots) = &registration.enabled_slots {
+        let contributions = ContributionsView::from_manifest(manifest);
+        let mut enabled = EnabledSlots::default();
+        for (slot_kind, prefix, map) in [
+            (
+                "sidebarPage",
+                "sidebarPage",
+                &mut enabled.sidebar_pages as &mut std::collections::BTreeMap<String, bool>,
+            ),
+            (
+                "dashboardWidget",
+                "dashboardWidget",
+                &mut enabled.dashboard_widgets,
+            ),
+            ("detailTab", "detailTab", &mut enabled.detail_tabs),
+            ("detailAction", "detailAction", &mut enabled.detail_actions),
+            ("theme", "theme", &mut enabled.themes),
+        ] {
+            for id in contribution_declared_ids(&contributions, slot_kind) {
+                let key = format!("{prefix}:{id}");
+                map.insert(id, slots.iter().any(|slot| slot == &key));
+            }
+        }
+        columns.enabled_slots_json = Some(serialize_column(&enabled)?);
+    }
+    if let Some(order) = &registration.widget_order {
+        columns.widget_order_json = Some(serialize_column(order)?);
+    }
+    if let Some(targets) = &registration.authorized_targets {
+        let converted: Vec<AuthorizedTarget> = targets
+            .iter()
+            .map(|target| {
+                let mut manifest_ids =
+                    target.target.manifest_ids.clone().unwrap_or_default();
+                manifest_ids.sort();
+                manifest_ids.dedup();
+                let mut kinds = target.target.kinds.clone().unwrap_or_default();
+                kinds.sort();
+                kinds.dedup();
+                AuthorizedTarget {
+                    slot_id: target.slot_id.clone(),
+                    manifest_ids,
+                    kinds,
+                }
+            })
+            .filter(|target| !target.manifest_ids.is_empty() || !target.kinds.is_empty())
+            .collect();
+        let mut converted = converted;
+        converted.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
+        columns.authorized_targets_json = Some(serialize_column(&converted)?);
+    }
+    if let Some(roots) = &registration.allowed_media_roots {
+        columns.allowed_media_roots_json = Some(serialize_column(roots)?);
+    }
+    Ok(columns)
+}
+
+fn new_registration_columns(
+    registration: &ParsedRegistration,
+    manifest: &Manifest,
+) -> Result<crate::application::plugins::InitialPluginColumns, ConfigError> {
+    validate_registration_config(registration, manifest)?;
+    let partial = desired_partial_columns(registration, manifest)?;
+    let mut columns = initial_plugin_columns(manifest);
+    if let Some(value) = partial.permissions_json {
+        columns.permissions_json = Some(value);
+    }
+    if let Some(value) = partial.enabled_slots_json {
+        columns.enabled_slots_json = Some(value);
+    }
+    if let Some(value) = partial.widget_order_json {
+        columns.widget_order_json = Some(value);
+    }
+    if let Some(value) = partial.authorized_targets_json {
+        columns.authorized_targets_json = Some(value);
+    }
+    if let Some(value) = partial.allowed_media_roots_json {
+        columns.allowed_media_roots_json = Some(value);
+    }
+    Ok(columns)
+}
+
+fn push_setting_change(
+    diff: &mut Vec<ConfigSettingChange>,
+    field: &str,
+    current: Value,
+    incoming: Option<Value>,
+) {
+    if let Some(incoming) = incoming {
+        if current != incoming {
+            diff.push(ConfigSettingChange {
+                field: field.to_string(),
+                current,
+                incoming,
+            });
+        }
+    }
+}
+
+fn looks_like_credential_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    forbidden_credential_key(key)
+        || matches!(
+            lower.as_str(),
+            "access_token"
+                | "accesstoken"
+                | "webhook_token"
+                | "webhooktoken"
+                | "device_key"
+                | "devicekey"
+                | "authorization"
+                | "auth"
+                | "bearer"
+                | "dpapi_ciphertext"
+                | "dpapiciphertext"
+                | "encrypted_secret"
+                | "encryptedsecret"
+        )
+        || lower.contains("secret")
+        || lower.ends_with("token")
+        || lower.ends_with("password")
+}
+
+fn sanitize_export_params(value: &Value) -> Value {
+    let Value::Object(map) = value else {
+        return json!({});
+    };
+    let mut out = Map::new();
+    for (key, child) in map {
+        if looks_like_credential_key(key) {
+            continue;
+        }
+        if matches!(
+            child,
+            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null
+        ) {
+            out.insert(key.clone(), child.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn sanitize_scheduled_inputs(map: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (key, value) in map {
+        if looks_like_credential_key(key) {
+            continue;
+        }
+        if matches!(
+            value,
+            Value::String(_) | Value::Number(_) | Value::Bool(_)
+        ) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+fn flatten_enabled_slots(slots: &EnabledSlots) -> Vec<String> {
+    let mut out = Vec::new();
+    for (prefix, map) in [
+        ("sidebarPage", &slots.sidebar_pages),
+        ("dashboardWidget", &slots.dashboard_widgets),
+        ("detailTab", &slots.detail_tabs),
+        ("detailAction", &slots.detail_actions),
+        ("theme", &slots.themes),
+    ] {
+        for (id, enabled) in map {
+            if *enabled {
+                out.push(format!("{prefix}:{id}"));
+            }
+        }
+    }
+    out
+}
+
+fn contributions_from_export_row(row: &Map<String, Value>) -> ContributionsView {
+    if let Some(raw) = row
+        .get("contributions_json")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<ContributionsView>(raw).ok())
+    {
+        return raw;
+    }
+    if let Some(raw) = row.get("manifest_json").and_then(Value::as_str) {
+        if let Ok(manifest) = parse_manifest_bytes(raw.as_bytes()) {
+            return ContributionsView::from_manifest(&manifest);
+        }
+    }
+    ContributionsView::default()
+}
+
+fn export_authorized_target(
+    contributions: &ContributionsView,
+    target: AuthorizedTarget,
+) -> Option<ExportAuthorizedTarget> {
+    let slot_type = if contributions
+        .detail_tabs
+        .iter()
+        .any(|slot| slot.id == target.slot_id)
+    {
+        "detailTab"
+    } else if contributions
+        .detail_actions
+        .iter()
+        .any(|slot| slot.id == target.slot_id)
+    {
+        "detailAction"
+    } else {
+        return None;
+    };
+    let manifest_ids = if target.manifest_ids.is_empty() {
+        None
+    } else {
+        Some(target.manifest_ids)
+    };
+    let kinds = if target.kinds.is_empty() {
+        None
+    } else {
+        Some(target.kinds)
+    };
+    if manifest_ids.is_none() && kinds.is_none() {
+        return None;
+    }
+    Some(ExportAuthorizedTarget {
+        slot_type: slot_type.to_string(),
+        slot_id: target.slot_id,
+        target: ExportTargetSnapshot {
+            manifest_ids,
+            kinds,
+        },
+    })
+}
+
+fn normalize_export_path(raw: &str) -> String {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if stripped.len() >= 3 && stripped.as_bytes()[1] == b':' {
+        stripped.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Effective settings / unsupported detection
 // ---------------------------------------------------------------------------
@@ -2028,6 +4392,22 @@ fn detect_unsupported_modules(root: &Value) -> Vec<ConfigUnsupportedModule> {
                 }
             }
         }
+        if let Some(routes) = settings
+            .get("notificationRoutes")
+            .and_then(Value::as_array)
+        {
+            for (index, route) in routes.iter().enumerate() {
+                if route
+                    .get("eventTypes")
+                    .is_some_and(|value| !is_empty_config_value(value))
+                {
+                    modules.push(ConfigUnsupportedModule {
+                        path: format!("settings.notificationRoutes[{index}].eventTypes"),
+                        reason: "notification route eventTypes filtering is not persisted or enforced by this backend yet".to_string(),
+                    });
+                }
+            }
+        }
     }
     if let Some(registrations) = root.get("registrations").and_then(Value::as_array) {
         for (index, entry) in registrations.iter().enumerate() {
@@ -2059,15 +4439,35 @@ fn apply_plan_tx(
     tx: &Transaction<'_>,
     planned: &[PlannedWrite],
     settings_updates: &[(String, String)],
+    modules: Option<&ParsedSettings>,
 ) -> Result<(), ConfigError> {
     let ts = now_rfc3339();
     for (key, value_json) in settings_updates {
-        tx.execute(
-            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-            params![key, value_json],
-        )
-        .map_err(|error| ConfigError::storage(error.to_string()))?;
+        upsert_setting_tx(tx, key, value_json)?;
+    }
+    if let Some(modules) = modules {
+        if let Some(quiet) = &modules.quiet_hours {
+            let encoded = serde_json::to_string(quiet)
+                .map_err(|error| ConfigError::storage(error.to_string()))?;
+            upsert_setting_tx(tx, "quiet_hours", &encoded)?;
+        }
+        if let Some(gateway) = &modules.gateway {
+            let enabled = tx
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key = 'gateway'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| ConfigError::storage(error.to_string()))?
+                .and_then(|raw| serde_json::from_str::<GatewaySettings>(&raw).ok())
+                .map(|settings| settings.enabled)
+                .unwrap_or(false);
+            let settings = gateway.to_settings(enabled);
+            let encoded = serde_json::to_string(&settings)
+                .map_err(|error| ConfigError::storage(error.to_string()))?;
+            upsert_setting_tx(tx, "gateway", &encoded)?;
+        }
     }
     for write in planned {
         match write {
@@ -2088,10 +4488,18 @@ fn apply_plan_tx(
             }
             PlannedWrite::UpdatePolicy {
                 registration_id,
+                manifest_json,
                 registration,
                 auto_start,
             } => {
-                apply_policy_update_tx(tx, registration_id, registration, *auto_start, &ts)?;
+                apply_policy_update_tx(
+                    tx,
+                    registration_id,
+                    manifest_json,
+                    registration,
+                    *auto_start,
+                    &ts,
+                )?;
             }
             PlannedWrite::RelocateExisting {
                 registration_id,
@@ -2112,7 +4520,75 @@ fn apply_plan_tx(
             }
         }
     }
+    if let Some(modules) = modules {
+        if let Some(channels) = &modules.notification_channels {
+            apply_notification_channels_tx(tx, channels, &ts)?;
+        }
+        if let Some(routes) = &modules.notification_routes {
+            apply_notification_routes_tx(tx, routes, &ts)?;
+        }
+        if let Some(providers) = &modules.ai_providers {
+            apply_ai_providers_tx(tx, providers, &ts)?;
+        }
+        if let Some(routes) = &modules.model_routes {
+            apply_model_routes_tx(tx, routes, &ts)?;
+        }
+        if let Some(callers) = &modules.external_callers {
+            apply_external_callers_tx(tx, callers, &ts)?;
+        }
+    }
+    for write in planned {
+        let target = match write {
+            PlannedWrite::Skip => None,
+            PlannedWrite::Add { registration, .. }
+            | PlannedWrite::RelocateNew { registration, .. } => live_registration_id_tx(
+                tx,
+                &registration.manifest_id,
+            )?
+            .map(|id| (id, registration)),
+            PlannedWrite::UpdatePolicy {
+                registration_id,
+                registration,
+                ..
+            }
+            | PlannedWrite::RelocateExisting {
+                registration_id,
+                registration,
+                ..
+            } => Some((registration_id.clone(), registration)),
+        };
+        if let Some((target_id, registration)) = target {
+            if let Some(grants) = &registration.grants {
+                replace_registration_grants_tx(tx, &target_id, grants, &ts)?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn upsert_setting_tx(tx: &Transaction<'_>, key: &str, value_json: &str) -> Result<(), ConfigError> {
+    tx.execute(
+        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![key, value_json],
+    )
+    .map_err(|error| ConfigError::storage(error.to_string()))?;
+    Ok(())
+}
+
+fn live_registration_id_tx(
+    tx: &Transaction<'_>,
+    manifest_id: &str,
+) -> Result<Option<String>, ConfigError> {
+    tx.query_row(
+        "SELECT id FROM registered_scripts
+         WHERE manifest_id = ?1 AND removed_at IS NULL
+         ORDER BY created_at, id LIMIT 1",
+        params![manifest_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| ConfigError::storage(error.to_string()))
 }
 
 fn insert_registration_tx(
@@ -2140,15 +4616,18 @@ fn insert_registration_tx(
             ),
         ));
     }
+    let columns = new_registration_columns(registration, &package.manifest)?;
     let id = uuid::Uuid::now_v7().to_string();
     tx.execute(
         "INSERT INTO registered_scripts
              (id, path, manifest_id, name, version, kind, protocol_version,
               manifest_json, trusted, auto_start, available, package_generation,
               package_fingerprint, negotiation_summary, authorization_revision,
-              kv_version, removed_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, 1, 1, ?10, ?11, 0, 1,
-                 NULL, ?12, ?12)",
+              kv_version, contributions_json, permissions_json, enabled_slots_json,
+              widget_order_json, authorized_targets_json, allowed_media_roots_json,
+              dev_ui_url, action_concurrency_limit, removed_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, 1, 1, ?10, ?11, 0, ?12,
+                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, NULL, ?20, ?20)",
         params![
             id,
             package.canonical_path,
@@ -2161,18 +4640,28 @@ fn insert_registration_tx(
             bool_i64(auto_start),
             package.package_fingerprint,
             package.negotiation_summary,
+            columns.kv_version,
+            columns.contributions_json,
+            columns.permissions_json,
+            columns.enabled_slots_json,
+            columns.widget_order_json,
+            columns.authorized_targets_json,
+            columns.allowed_media_roots_json,
+            columns.dev_ui_url,
             ts,
         ],
     )
     .map_err(|error| ConfigError::storage(error.to_string()))?;
     write_definition_tx(tx, &id, registration, Some(&registration.display_name), ts)?;
     write_schedule_tx(tx, &id, registration)?;
+    sync_ai_policy_tx(tx, &id, registration.ai_policy.as_ref(), ts)?;
     Ok(())
 }
 
 fn apply_policy_update_tx(
     tx: &Transaction<'_>,
     registration_id: &str,
+    manifest_json: &str,
     registration: &ParsedRegistration,
     auto_start: bool,
     ts: &str,
@@ -2197,12 +4686,133 @@ fn apply_policy_update_tx(
             "registration kind changed before apply",
         ));
     }
+    let manifest = parse_manifest_bytes(manifest_json.as_bytes()).map_err(|error| {
+        ConfigError::storage(format!(
+            "invalid local package manifest snapshot: {}",
+            error.message
+        ))
+    })?;
+    validate_registration_config(registration, &manifest)?;
     write_definition_tx(tx, registration_id, registration, None, ts)?;
     tx.execute(
         "UPDATE registered_scripts SET auto_start = ?1, updated_at = ?2 WHERE id = ?3",
         params![bool_i64(auto_start), ts, registration_id],
     )
     .map_err(|error| ConfigError::storage(error.to_string()))?;
+    let partial = desired_partial_columns(registration, &manifest)?;
+    apply_partial_columns_tx(tx, registration_id, &partial, ts)?;
+    sync_ai_policy_tx(tx, registration_id, registration.ai_policy.as_ref(), ts)?;
+    if registration.schedule.is_some() {
+        write_schedule_tx(tx, registration_id, registration)?;
+    }
+    Ok(())
+}
+
+fn apply_partial_columns_tx(
+    tx: &Transaction<'_>,
+    registration_id: &str,
+    partial: &PartialRegistrationColumns,
+    ts: &str,
+) -> Result<(), ConfigError> {
+    if let Some(value) = &partial.permissions_json {
+        tx.execute(
+            "UPDATE registered_scripts
+             SET permissions_json = ?1,
+                 authorization_revision = authorization_revision + 1,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![value, ts, registration_id],
+        )
+        .map_err(|error| ConfigError::storage(error.to_string()))?;
+    }
+    if let Some(value) = &partial.enabled_slots_json {
+        tx.execute(
+            "UPDATE registered_scripts SET enabled_slots_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![value, ts, registration_id],
+        )
+        .map_err(|error| ConfigError::storage(error.to_string()))?;
+    }
+    if let Some(value) = &partial.widget_order_json {
+        tx.execute(
+            "UPDATE registered_scripts SET widget_order_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![value, ts, registration_id],
+        )
+        .map_err(|error| ConfigError::storage(error.to_string()))?;
+    }
+    if let Some(value) = &partial.authorized_targets_json {
+        tx.execute(
+            "UPDATE registered_scripts
+             SET authorized_targets_json = ?1,
+                 authorization_revision = authorization_revision + 1,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![value, ts, registration_id],
+        )
+        .map_err(|error| ConfigError::storage(error.to_string()))?;
+    }
+    if let Some(value) = &partial.allowed_media_roots_json {
+        tx.execute(
+            "UPDATE registered_scripts
+             SET allowed_media_roots_json = ?1,
+                 authorization_revision = authorization_revision + 1,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![value, ts, registration_id],
+        )
+        .map_err(|error| ConfigError::storage(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn sync_ai_policy_tx(
+    tx: &Transaction<'_>,
+    registration_id: &str,
+    policy: Option<&ExportAiPolicy>,
+    ts: &str,
+) -> Result<(), ConfigError> {
+    match policy {
+        Some(policy) => {
+            let models_json = serde_json::to_string(&policy.allowed_models)
+                .map_err(|error| ConfigError::storage(error.to_string()))?;
+            tx.execute(
+                "INSERT INTO script_ai_policies
+                     (registration_id, enabled, default_model, allowed_models_json,
+                      max_concurrent_streams, rpm_limit, daily_request_limit,
+                      daily_token_limit, max_tokens_per_request, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+                 ON CONFLICT(registration_id) DO UPDATE SET
+                     enabled = excluded.enabled,
+                     default_model = excluded.default_model,
+                     allowed_models_json = excluded.allowed_models_json,
+                     max_concurrent_streams = excluded.max_concurrent_streams,
+                     rpm_limit = excluded.rpm_limit,
+                     daily_request_limit = excluded.daily_request_limit,
+                     daily_token_limit = excluded.daily_token_limit,
+                     max_tokens_per_request = excluded.max_tokens_per_request,
+                     updated_at = excluded.updated_at",
+                params![
+                    registration_id,
+                    bool_i64(policy.enabled),
+                    policy.default_model.as_deref(),
+                    models_json,
+                    policy.max_concurrent_streams as i64,
+                    policy.rpm_limit as i64,
+                    policy.daily_request_limit as i64,
+                    policy.daily_token_limit as i64,
+                    policy.max_tokens_per_request as i64,
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+        None => {
+            tx.execute(
+                "DELETE FROM script_ai_policies WHERE registration_id = ?1",
+                params![registration_id],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
     Ok(())
 }
 
@@ -2238,13 +4848,17 @@ fn relocate_existing_tx(
             ),
         ));
     }
+    let columns = new_registration_columns(registration, &package.manifest)?;
     let generation = package_generation + 1;
     tx.execute(
         "UPDATE registered_scripts
          SET path = ?1, name = ?2, version = ?3, protocol_version = ?4, manifest_json = ?5,
              trusted = 1, auto_start = ?6, available = 1, package_generation = ?7,
-             package_fingerprint = ?8, negotiation_summary = ?9, updated_at = ?10
-         WHERE id = ?11 AND removed_at IS NULL",
+             package_fingerprint = ?8, negotiation_summary = ?9,
+             contributions_json = ?10, permissions_json = ?11, enabled_slots_json = ?12,
+             widget_order_json = ?13, authorized_targets_json = ?14,
+             allowed_media_roots_json = ?15, updated_at = ?16
+         WHERE id = ?17 AND removed_at IS NULL",
         params![
             package.canonical_path,
             registration.display_name,
@@ -2255,6 +4869,12 @@ fn relocate_existing_tx(
             generation,
             package.package_fingerprint,
             package.negotiation_summary,
+            columns.contributions_json,
+            columns.permissions_json,
+            columns.enabled_slots_json,
+            columns.widget_order_json,
+            columns.authorized_targets_json,
+            columns.allowed_media_roots_json,
             ts,
             registration_id,
         ],
@@ -2268,6 +4888,7 @@ fn relocate_existing_tx(
         ts,
     )?;
     write_schedule_tx(tx, registration_id, registration)?;
+    sync_ai_policy_tx(tx, registration_id, registration.ai_policy.as_ref(), ts)?;
     Ok(())
 }
 
@@ -2462,29 +5083,45 @@ fn write_schedule_tx(
     let Some(task_id) = task_id else {
         return Ok(());
     };
+    let scheduled_inputs_json = match &registration.scheduled_inputs {
+        Some(map) => Some(
+            serde_json::to_string(&Value::Object(map.clone()))
+                .map_err(|error| ConfigError::storage(format!("serialize scheduled inputs: {error}")))?,
+        ),
+        None => None,
+    };
     match &registration.schedule {
         Some((spec, enabled)) => {
             let spec_json = serde_json::to_string(spec)
                 .map_err(|error| ConfigError::storage(format!("serialize schedule: {error}")))?;
+            let ts = now_rfc3339();
             let updated = tx
                 .execute(
                     "UPDATE schedules
-                     SET spec_json = ?1, enabled = ?2, next_occurrence_utc = NULL, updated_at = ?3
-                     WHERE task_id = ?4",
-                    params![spec_json, bool_i64(*enabled), now_rfc3339(), task_id],
+                     SET spec_json = ?1, enabled = ?2, scheduled_inputs_json = ?3,
+                         next_occurrence_utc = NULL, updated_at = ?4
+                     WHERE task_id = ?5",
+                    params![
+                        spec_json,
+                        bool_i64(*enabled),
+                        scheduled_inputs_json.as_deref(),
+                        ts,
+                        task_id
+                    ],
                 )
                 .map_err(|error| ConfigError::storage(error.to_string()))?;
             if updated == 0 {
-                let ts = now_rfc3339();
                 tx.execute(
                     "INSERT INTO schedules
-                         (id, task_id, spec_json, enabled, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                         (id, task_id, spec_json, enabled, scheduled_inputs_json,
+                          created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                     params![
                         uuid::Uuid::now_v7().to_string(),
                         task_id,
                         spec_json,
                         bool_i64(*enabled),
+                        scheduled_inputs_json.as_deref(),
                         ts
                     ],
                 )
@@ -2493,6 +5130,575 @@ fn write_schedule_tx(
         }
         None => {
             tx.execute("DELETE FROM schedules WHERE task_id = ?1", params![task_id])
+                .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_registration_grants_tx(
+    tx: &Transaction<'_>,
+    registration_id: &str,
+    grants: &[ExportGrant],
+    ts: &str,
+) -> Result<(), ConfigError> {
+    tx.execute(
+        "DELETE FROM caller_script_permissions WHERE registration_id = ?1",
+        params![registration_id],
+    )
+    .map_err(|error| ConfigError::storage(error.to_string()))?;
+    for grant in grants {
+        let principal_id: Option<String> = match grant.principal_type.as_str() {
+            "external_caller" => {
+                let Some(name) = grant.external_caller_name.as_deref() else {
+                    continue;
+                };
+                tx.query_row(
+                    "SELECT id FROM external_callers WHERE name = ?1
+                     ORDER BY created_at, id LIMIT 1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| ConfigError::storage(error.to_string()))?
+            }
+            "plugin" => {
+                let Some(manifest_id) = grant.principal_manifest_id.as_deref() else {
+                    continue;
+                };
+                tx.query_row(
+                    "SELECT id FROM registered_scripts
+                     WHERE manifest_id = ?1 AND kind = 'plugin' AND removed_at IS NULL
+                     ORDER BY created_at, id LIMIT 1",
+                    params![manifest_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| ConfigError::storage(error.to_string()))?
+            }
+            _ => None,
+        };
+        let Some(principal_id) = principal_id else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO caller_script_permissions
+                 (principal_type, principal_id, registration_id, can_read, can_trigger,
+                  can_stop, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(principal_type, principal_id, registration_id) DO UPDATE SET
+                 can_read = excluded.can_read,
+                 can_trigger = excluded.can_trigger,
+                 can_stop = excluded.can_stop,
+                 updated_at = excluded.updated_at",
+            params![
+                grant.principal_type,
+                principal_id,
+                registration_id,
+                bool_i64(grant.grants.read),
+                bool_i64(grant.grants.trigger),
+                bool_i64(grant.grants.stop),
+                ts,
+            ],
+        )
+        .map_err(|error| ConfigError::storage(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn apply_notification_channels_tx(
+    tx: &Transaction<'_>,
+    channels: &[ExportNotificationChannel],
+    ts: &str,
+) -> Result<(), ConfigError> {
+    let existing: Vec<(String, String, String, bool, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, name, channel_type, built_in, created_at
+                 FROM notification_channels
+                 ORDER BY built_in DESC, created_at, id",
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ConfigError::storage(error.to_string()))?
+    };
+    let mut matched = HashSet::new();
+    for channel in channels {
+        let is_native = channel.channel_type == "windows_native";
+        let existing_row = if is_native {
+            existing
+                .iter()
+                .find(|row| row.2 == "windows_native" && !matched.contains(&row.0))
+        } else {
+            existing
+                .iter()
+                .find(|row| row.1 == channel.name && !matched.contains(&row.0))
+        };
+        let params_json = channel.params.to_string();
+        if let Some(row) = existing_row {
+            matched.insert(row.0.clone());
+            tx.execute(
+                "UPDATE notification_channels
+                 SET name = ?2, channel_type = ?3, enabled = ?4, params_json = ?5,
+                     credential_ciphertext = NULL, timeout_seconds = ?6,
+                     rate_limit_per_minute = ?7, follow_quiet_hours = ?8,
+                     built_in = ?9, updated_at = ?10
+                 WHERE id = ?1",
+                params![
+                    row.0,
+                    channel.name,
+                    channel.channel_type,
+                    bool_i64(channel.enabled),
+                    params_json,
+                    channel.timeout_seconds as i64,
+                    channel.rate_limit_per_minute as i64,
+                    bool_i64(channel.follow_quiet_hours),
+                    bool_i64(is_native),
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        } else {
+            tx.execute(
+                "INSERT INTO notification_channels
+                     (id, name, channel_type, enabled, params_json, credential_ciphertext,
+                      timeout_seconds, rate_limit_per_minute, follow_quiet_hours, built_in,
+                      created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?10)",
+                params![
+                    uuid::Uuid::now_v7().to_string(),
+                    channel.name,
+                    channel.channel_type,
+                    bool_i64(channel.enabled),
+                    params_json,
+                    channel.timeout_seconds as i64,
+                    channel.rate_limit_per_minute as i64,
+                    bool_i64(channel.follow_quiet_hours),
+                    bool_i64(is_native),
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    for row in &existing {
+        if !matched.contains(&row.0) && row.2 != "windows_native" && !row.3 {
+            tx.execute(
+                "DELETE FROM notification_channels WHERE id = ?1",
+                params![row.0],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_notification_routes_tx(
+    tx: &Transaction<'_>,
+    routes: &[ExportNotificationRoute],
+    ts: &str,
+) -> Result<(), ConfigError> {
+    let channel_ids: HashMap<String, String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, name FROM notification_channels
+                 ORDER BY built_in DESC, created_at, id",
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mut map = HashMap::new();
+        for row in mapped {
+            let (id, name) = row.map_err(|error| ConfigError::storage(error.to_string()))?;
+            map.entry(name).or_insert(id);
+        }
+        map
+    };
+    let existing: Vec<(String, String, bool)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, name, built_in FROM notification_routes
+                 ORDER BY sort_order, created_at, id",
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            })
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ConfigError::storage(error.to_string()))?
+    };
+    let mut matched = HashSet::new();
+    for route in routes {
+        let mut target_channel_ids = Vec::new();
+        for name in &route.channel_names {
+            let Some(id) = channel_ids.get(name) else {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "notification route `{}` references unknown channel `{name}`",
+                        route.name
+                    ),
+                ));
+            };
+            if !target_channel_ids.iter().any(|existing| existing == id) {
+                target_channel_ids.push(id.clone());
+            }
+        }
+        let mut source_registration_ids = Vec::new();
+        if route.source_scope == "registrations" {
+            for manifest_id in &route.source_registration_manifest_ids {
+                if let Some(id) = live_registration_id_tx(tx, manifest_id)? {
+                    if !source_registration_ids.iter().any(|existing| existing == &id) {
+                        source_registration_ids.push(id);
+                    }
+                }
+            }
+            if source_registration_ids.is_empty() {
+                continue;
+            }
+        }
+        let source_json = serde_json::to_string(&source_registration_ids)
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let target_json = serde_json::to_string(&target_channel_ids)
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let existing_row = existing
+            .iter()
+            .find(|row| row.1 == route.name && !matched.contains(&row.0));
+        if let Some(row) = existing_row {
+            matched.insert(row.0.clone());
+            tx.execute(
+                "UPDATE notification_routes
+                 SET name = ?2, enabled = ?3, sort_order = ?4, source_scope = ?5,
+                     source_registration_ids_json = ?6, min_level = ?7,
+                     target_channel_ids_json = ?8, updated_at = ?9
+                 WHERE id = ?1",
+                params![
+                    row.0,
+                    route.name,
+                    bool_i64(route.enabled),
+                    route.sort_order,
+                    route.source_scope,
+                    source_json,
+                    route.min_level,
+                    target_json,
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        } else {
+            tx.execute(
+                "INSERT INTO notification_routes
+                     (id, name, enabled, sort_order, source_scope,
+                      source_registration_ids_json, min_level, target_channel_ids_json,
+                      built_in, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
+                params![
+                    uuid::Uuid::now_v7().to_string(),
+                    route.name,
+                    bool_i64(route.enabled),
+                    route.sort_order,
+                    route.source_scope,
+                    source_json,
+                    route.min_level,
+                    target_json,
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    for row in &existing {
+        if !matched.contains(&row.0) && !row.2 {
+            tx.execute("DELETE FROM notification_routes WHERE id = ?1", params![row.0])
+                .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_ai_providers_tx(
+    tx: &Transaction<'_>,
+    providers: &[ExportAiProvider],
+    ts: &str,
+) -> Result<(), ConfigError> {
+    let existing: Vec<(String, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, name, created_at FROM ai_providers ORDER BY created_at, id")
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ConfigError::storage(error.to_string()))?
+    };
+    let mut matched = HashSet::new();
+    for provider in providers {
+        let models_json = serde_json::to_string(&provider.models)
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let existing_row = existing
+            .iter()
+            .find(|row| row.1 == provider.name && !matched.contains(&row.0));
+        if let Some(row) = existing_row {
+            matched.insert(row.0.clone());
+            tx.execute(
+                "UPDATE ai_providers
+                 SET name = ?2, base_url = ?3, api_key_ciphertext = NULL,
+                     timeout_seconds = ?4, enabled = ?5, models_json = ?6, updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    row.0,
+                    provider.name,
+                    provider.base_url,
+                    provider.timeout_seconds as i64,
+                    bool_i64(provider.enabled),
+                    models_json,
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        } else {
+            tx.execute(
+                "INSERT INTO ai_providers
+                     (id, name, base_url, api_key_ciphertext, timeout_seconds,
+                      enabled, models_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    uuid::Uuid::now_v7().to_string(),
+                    provider.name,
+                    provider.base_url,
+                    provider.timeout_seconds as i64,
+                    bool_i64(provider.enabled),
+                    models_json,
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    for row in &existing {
+        if !matched.contains(&row.0) {
+            tx.execute("DELETE FROM ai_providers WHERE id = ?1", params![row.0])
+                .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_model_routes_tx(
+    tx: &Transaction<'_>,
+    routes: &[ExportModelRoute],
+    ts: &str,
+) -> Result<(), ConfigError> {
+    let provider_ids: HashMap<String, String> = {
+        let mut stmt = tx
+            .prepare("SELECT id, name FROM ai_providers ORDER BY created_at, id")
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mut map = HashMap::new();
+        for row in mapped {
+            let (id, name) = row.map_err(|error| ConfigError::storage(error.to_string()))?;
+            map.entry(name).or_insert(id);
+        }
+        map
+    };
+    let existing: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, alias FROM ai_model_routes ORDER BY created_at, id")
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ConfigError::storage(error.to_string()))?
+    };
+    let mut matched = HashSet::new();
+    for route in routes {
+        let mut targets = Vec::new();
+        for target in &route.targets {
+            let Some(provider_id) = provider_ids.get(&target.provider_name) else {
+                return Err(ConfigError::validation(
+                    "invalid_export",
+                    format!(
+                        "model route `{}` references unknown provider `{}`",
+                        route.alias, target.provider_name
+                    ),
+                ));
+            };
+            targets.push(json!({
+                "providerId": provider_id,
+                "model": target.model,
+            }));
+        }
+        let targets_json = serde_json::to_string(&targets)
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let existing_row = existing
+            .iter()
+            .find(|row| row.1 == route.alias && !matched.contains(&row.0));
+        if let Some(row) = existing_row {
+            matched.insert(row.0.clone());
+            tx.execute(
+                "UPDATE ai_model_routes
+                 SET alias = ?2, targets_json = ?3, enabled = ?4, updated_at = ?5
+                 WHERE id = ?1",
+                params![
+                    row.0,
+                    route.alias,
+                    targets_json,
+                    bool_i64(route.enabled),
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        } else {
+            tx.execute(
+                "INSERT INTO ai_model_routes
+                     (id, alias, targets_json, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    uuid::Uuid::now_v7().to_string(),
+                    route.alias,
+                    targets_json,
+                    bool_i64(route.enabled),
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    for row in &existing {
+        if !matched.contains(&row.0) {
+            tx.execute("DELETE FROM ai_model_routes WHERE id = ?1", params![row.0])
+                .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_external_callers_tx(
+    tx: &Transaction<'_>,
+    callers: &[ExportExternalCaller],
+    ts: &str,
+) -> Result<(), ConfigError> {
+    let existing: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, name FROM external_callers ORDER BY created_at, id")
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ConfigError::storage(error.to_string()))?
+    };
+    let mut matched = HashSet::new();
+    for caller in callers {
+        let allowed_models_json = serde_json::to_string(&caller.allowed_models)
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        let token_prefix = caller.token_prefix.clone().unwrap_or_default();
+        let existing_row = existing
+            .iter()
+            .find(|row| row.1 == caller.name && !matched.contains(&row.0));
+        if let Some(row) = existing_row {
+            matched.insert(row.0.clone());
+            tx.execute(
+                "UPDATE external_callers
+                 SET name = ?2, enabled = ?3, token_hash = NULL, token_prefix = ?4,
+                     control_rpm_limit = ?5, default_model = ?6, allowed_models_json = ?7,
+                     max_concurrent_streams = ?8, rpm_limit = ?9, daily_request_limit = ?10,
+                     daily_token_limit = ?11, max_tokens_per_request = ?12, updated_at = ?13
+                 WHERE id = ?1",
+                params![
+                    row.0,
+                    caller.name,
+                    bool_i64(caller.enabled),
+                    token_prefix,
+                    caller.control_rpm_limit as i64,
+                    caller.default_model.as_deref(),
+                    allowed_models_json,
+                    caller.max_concurrent_streams as i64,
+                    caller.rpm_limit as i64,
+                    caller.daily_request_limit as i64,
+                    caller.daily_token_limit as i64,
+                    caller.max_tokens_per_request as i64,
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        } else {
+            tx.execute(
+                "INSERT INTO external_callers
+                     (id, name, enabled, token_hash, token_prefix, control_rpm_limit,
+                      default_model, allowed_models_json, max_concurrent_streams,
+                      rpm_limit, daily_request_limit, daily_token_limit,
+                      max_tokens_per_request, last_active_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                         NULL, ?13, ?13)",
+                params![
+                    uuid::Uuid::now_v7().to_string(),
+                    caller.name,
+                    bool_i64(caller.enabled),
+                    token_prefix,
+                    caller.control_rpm_limit as i64,
+                    caller.default_model.as_deref(),
+                    allowed_models_json,
+                    caller.max_concurrent_streams as i64,
+                    caller.rpm_limit as i64,
+                    caller.daily_request_limit as i64,
+                    caller.daily_token_limit as i64,
+                    caller.max_tokens_per_request as i64,
+                    ts,
+                ],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+        }
+    }
+    for row in &existing {
+        if !matched.contains(&row.0) {
+            tx.execute(
+                "DELETE FROM caller_script_permissions
+                 WHERE principal_type = 'external_caller' AND principal_id = ?1",
+                params![row.0],
+            )
+            .map_err(|error| ConfigError::storage(error.to_string()))?;
+            tx.execute("DELETE FROM external_callers WHERE id = ?1", params![row.0])
                 .map_err(|error| ConfigError::storage(error.to_string()))?;
         }
     }
@@ -2745,6 +5951,90 @@ mod tests {
     fn plugin_package(root: &TempRoot, label: &str, id: &str, name: &str) -> PathBuf {
         let dir = root.dir(label);
         write_package(&dir, &plugin_manifest(id, name, "1.0.0"));
+        dir
+    }
+
+    fn input_task_manifest(id: &str, name: &str, version: &str) -> Value {
+        json!({
+            "manifestVersion": 1,
+            "protocolVersion": "1.1",
+            "id": id,
+            "name": name,
+            "version": version,
+            "kind": "task",
+            "entry": {
+                "executable": "./run.exe",
+                "args": ["--fixture"],
+                "workingDirectory": "."
+            },
+            "inputs": [
+                { "key": "query", "label": "Query", "type": "string", "required": true },
+                { "key": "count", "label": "Count", "type": "number", "min": 1, "max": 5 },
+                { "key": "secretToken", "label": "Secret", "type": "string", "secret": true }
+            ]
+        })
+    }
+
+    fn input_task_package(root: &TempRoot, label: &str, id: &str, name: &str) -> PathBuf {
+        let dir = root.dir(label);
+        write_package(&dir, &input_task_manifest(id, name, "1.0.0"));
+        dir
+    }
+
+    fn config_plugin_manifest(id: &str, name: &str, version: &str) -> Value {
+        json!({
+            "manifestVersion": 1,
+            "protocolVersion": "1.2",
+            "id": id,
+            "name": name,
+            "version": version,
+            "kind": "plugin",
+            "permissions": ["actions", "storage", "notify", "media.read"],
+            "actions": [{
+                "id": "act",
+                "label": "Act",
+                "executable": "./run.exe",
+                "args": ["--fixture"],
+                "workingDirectory": "."
+            }],
+            "contributions": {
+                "sidebarPages": [{
+                    "id": "main",
+                    "title": "Main",
+                    "renderer": "declarative",
+                    "actionId": "act"
+                }],
+                "dashboardWidgets": [{
+                    "id": "w1",
+                    "title": "Widget",
+                    "size": "sm",
+                    "renderer": "declarative",
+                    "actionId": "act"
+                }],
+                "detailTabs": [{
+                    "id": "tab1",
+                    "title": "Tab",
+                    "renderer": "iframe",
+                    "source": "package",
+                    "entry": "index.html",
+                    "target": { "manifestIds": ["home.example.cfg"] }
+                }],
+                "detailActions": [{
+                    "id": "analyze",
+                    "label": "Analyze",
+                    "kind": "invoke_action",
+                    "actionId": "act",
+                    "target": { "manifestIds": ["home.example.cfg"] }
+                }]
+            }
+        })
+    }
+
+    fn config_plugin_package(root: &TempRoot, label: &str, id: &str, name: &str) -> PathBuf {
+        let dir = root.dir(label);
+        write_package(&dir, &config_plugin_manifest(id, name, "1.0.0"));
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("ui").join("index.html"), "<!doctype html><html></html>").unwrap();
         dir
     }
 
@@ -3225,6 +6515,7 @@ mod tests {
                     "name": "Webhook",
                     "type": "webhook",
                     "enabled": false,
+                    "params": { "url": "https://hooks.example.test/x" },
                     "credentialsRedacted": true
                 }],
                 "gateway": { "port": 17890, "autoStart": true, "listenHost": "127.0.0.1" }
@@ -3235,6 +6526,7 @@ mod tests {
                 "displayName": "Settings Task",
                 "kind": "task",
                 "allowedInputRoots": ["D:\\Downloads"],
+                "notificationRouteRefs": ["Ops"],
                 "grants": [{ "principalType": "external_caller", "externalCallerName": "Bot", "grants": { "read": true, "trigger": false, "stop": false } }]
             }]
         });
@@ -3247,17 +6539,30 @@ mod tests {
             .collect();
         for expected in [
             "settings.logRetentionDays",
-            "settings.notificationChannels",
-            "settings.gateway",
             "registrations[0].allowedInputRoots",
-            "registrations[0].grants",
+            "registrations[0].notificationRouteRefs",
         ] {
             assert!(paths.contains(&expected), "missing {expected} in {paths:?}");
         }
-        assert_eq!(preview.settings_diff.len(), 1);
-        assert_eq!(preview.settings_diff[0].field, "theme");
-        assert_eq!(preview.settings_diff[0].current, json!("system"));
-        assert_eq!(preview.settings_diff[0].incoming, json!("notion-linear"));
+        for supported in [
+            "settings.notificationChannels",
+            "settings.gateway",
+            "registrations[0].grants",
+        ] {
+            assert!(!paths.contains(&supported), "unexpected {supported} in {paths:?}");
+        }
+        let theme_diff = preview
+            .settings_diff
+            .iter()
+            .find(|change| change.field == "theme")
+            .unwrap();
+        assert_eq!(theme_diff.current, json!("system"));
+        assert_eq!(theme_diff.incoming, json!("notion-linear"));
+        assert!(preview.settings_diff.iter().any(|change| change.field == "gateway"));
+        assert!(preview
+            .settings_diff
+            .iter()
+            .any(|change| change.field == "notificationChannels"));
 
         let before_scripts = count(&db, "registered_scripts");
         let before_rev = db.current_revision().unwrap();
@@ -3953,5 +7258,854 @@ mod tests {
         let after = RegistrationService::new(&db).get(&record.id).unwrap().unwrap();
         assert_eq!(after.path, canonical(&dir_a));
         assert_eq!(after.name, "Active Local");
+    }
+
+    #[test]
+    fn export_covers_notifications_gateway_plugins_and_scheduled_inputs_without_credentials() {
+        let root = TempRoot::new("export-extended");
+        let db = db();
+        let task_dir = input_task_package(&root, "task", "home.example.cfg", "Config Task");
+        let task = register_task(&db, &task_dir, "Config Task", TaskPolicy::default());
+        insert_daily_schedule(&db, task.task_definition_id.as_deref().unwrap(), true);
+        let plugin_dir = config_plugin_package(&root, "plugin", "work.example.cfg", "Config Plugin");
+        let plugin = RegistrationService::new(&db)
+            .register(
+                RegisterRequest::new(&plugin_dir)
+                    .with_trust_confirmed(true)
+                    .with_display_name("Config Plugin"),
+            )
+            .unwrap();
+        let ts = "2026-01-01T00:00:00.000Z";
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "UPDATE schedules SET scheduled_inputs_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![
+                    r#"{"query":"backup","count":2}"#,
+                    task.task_definition_id.as_deref().unwrap()
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO notification_channels
+                     (id, name, channel_type, enabled, params_json, credential_ciphertext,
+                      timeout_seconds, rate_limit_per_minute, follow_quiet_hours, built_in,
+                      created_at, updated_at)
+                 VALUES ('ch-web', 'Webhook', 'webhook', 1, ?1, ?2, 15, 7, 0, 0, ?3, ?3)",
+                rusqlite::params![
+                    r#"{"url":"https://hooks.example.test/x"}"#,
+                    vec![0xDEu8, 0xAD, 0xBE, 0xEF],
+                    ts
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO notification_routes
+                     (id, name, enabled, sort_order, source_scope, source_registration_ids_json,
+                      min_level, target_channel_ids_json, built_in, created_at, updated_at)
+                 VALUES ('route-err', 'Errors', 1, 5, 'registrations', ?1, 'error', ?2, 0, ?3, ?3)",
+                rusqlite::params![
+                    json!([task.id]).to_string(),
+                    json!(["windows_native", "ch-web"]).to_string(),
+                    ts
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO ai_providers
+                     (id, name, base_url, api_key_ciphertext, timeout_seconds, enabled,
+                      models_json, created_at, updated_at)
+                 VALUES ('prov-1', 'Local Ollama', 'http://127.0.0.1:11434/v1', ?1, 45, 1, ?2, ?3, ?3)",
+                rusqlite::params![
+                    vec![1u8, 2, 3, 4],
+                    json!(["qwen2.5:7b"]).to_string(),
+                    ts
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO ai_model_routes (id, alias, targets_json, enabled, created_at, updated_at)
+                 VALUES ('route-fast', 'fast', ?1, 1, ?2, ?2)",
+                rusqlite::params![
+                    json!([{ "providerId": "prov-1", "model": "qwen2.5:7b" }]).to_string(),
+                    ts
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO external_callers
+                     (id, name, enabled, token_hash, token_prefix, control_rpm_limit,
+                      default_model, allowed_models_json, max_concurrent_streams, rpm_limit,
+                      daily_request_limit, daily_token_limit, max_tokens_per_request,
+                      last_active_at, created_at, updated_at)
+                 VALUES ('caller-1', 'QQ Bot', 1, 'hash-secret-value', 'pmx_test', 120,
+                         'fast', ?1, 2, 10, 100, 500, 1024, NULL, ?2, ?2)",
+                rusqlite::params![json!(["fast"]).to_string(), ts],
+            )?;
+            tx.execute(
+                "INSERT INTO script_ai_policies
+                     (registration_id, enabled, default_model, allowed_models_json,
+                      max_concurrent_streams, rpm_limit, daily_request_limit,
+                      daily_token_limit, max_tokens_per_request, created_at, updated_at)
+                 VALUES (?1, 1, 'fast', ?2, 2, 30, 200, 1000, 2048, ?3, ?3)",
+                rusqlite::params![task.id, json!(["fast"]).to_string(), ts],
+            )?;
+            tx.execute(
+                "INSERT INTO caller_script_permissions
+                     (principal_type, principal_id, registration_id, can_read, can_trigger,
+                      can_stop, created_at, updated_at)
+                 VALUES ('external_caller', 'caller-1', ?1, 1, 1, 0, ?2, ?2)",
+                rusqlite::params![task.id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO caller_script_permissions
+                     (principal_type, principal_id, registration_id, can_read, can_trigger,
+                      can_stop, created_at, updated_at)
+                 VALUES ('plugin', ?1, ?2, 1, 0, 1, ?3, ?3)",
+                rusqlite::params![plugin.id, task.id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('quiet_hours', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                rusqlite::params![
+                    json!({
+                        "enabled": true,
+                        "start": "22:00",
+                        "end": "07:00",
+                        "allowError": true
+                    })
+                    .to_string()
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('gateway', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                rusqlite::params![
+                    json!({
+                        "enabled": true,
+                        "autoStart": true,
+                        "port": 18080,
+                        "listenHost": "127.0.0.1"
+                    })
+                    .to_string()
+                ],
+            )?;
+            tx.execute(
+                "UPDATE registered_scripts
+                 SET permissions_json = ?1, enabled_slots_json = ?2, widget_order_json = ?3,
+                     authorized_targets_json = ?4, allowed_media_roots_json = ?5
+                 WHERE id = ?6",
+                rusqlite::params![
+                    json!(["actions", "notify"]).to_string(),
+                    json!({
+                        "sidebarPages": { "main": true },
+                        "dashboardWidgets": { "w1": false },
+                        "detailTabs": {},
+                        "detailActions": {},
+                        "themes": {}
+                    })
+                    .to_string(),
+                    json!(["w1"]).to_string(),
+                    json!([{
+                        "slotId": "tab1",
+                        "manifestIds": ["home.example.cfg"],
+                        "kinds": []
+                    }])
+                    .to_string(),
+                    json!(["\\\\?\\D:\\Outputs"]).to_string(),
+                    plugin.id,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let doc = ConfigService::new(&db).export_config().unwrap();
+        validate_v3(&doc).expect("extended export must satisfy v3 schema");
+        assert_eq!(doc["settings"]["quietHours"]["enabled"], true);
+        assert_eq!(doc["settings"]["quietHours"]["start"], "22:00");
+        assert_eq!(doc["settings"]["gateway"]["port"], 18080);
+        assert_eq!(doc["settings"]["gateway"]["autoStart"], true);
+        assert_eq!(doc["settings"]["gateway"]["listenHost"], "127.0.0.1");
+
+        let channels = doc["settings"]["notificationChannels"].as_array().unwrap();
+        let webhook = channels.iter().find(|item| item["name"] == "Webhook").unwrap();
+        assert_eq!(webhook["type"], "webhook");
+        assert_eq!(webhook["enabled"], true);
+        assert_eq!(webhook["params"]["url"], "https://hooks.example.test/x");
+        assert_eq!(webhook["timeoutSeconds"], 15);
+        assert_eq!(webhook["rateLimitPerMinute"], 7);
+        assert_eq!(webhook["followQuietHours"], false);
+        assert_eq!(webhook["credentialsRedacted"], true);
+        assert!(webhook.get("credential_ciphertext").is_none());
+        assert!(webhook.get("hasCredentials").is_none());
+
+        let routes = doc["settings"]["notificationRoutes"].as_array().unwrap();
+        let route = routes.iter().find(|item| item["name"] == "Errors").unwrap();
+        assert_eq!(route["enabled"], true);
+        assert_eq!(route["sortOrder"], 5);
+        assert_eq!(route["sourceScope"], "registrations");
+        assert_eq!(
+            route["sourceRegistrationManifestIds"],
+            json!(["home.example.cfg"])
+        );
+        assert_eq!(route["minLevel"], "error");
+        let channel_names = route["channelNames"].as_array().unwrap();
+        assert!(channel_names.contains(&json!("Windows desktop notifications")));
+        assert!(channel_names.contains(&json!("Webhook")));
+
+        let providers = doc["settings"]["aiProviders"].as_array().unwrap();
+        let provider = providers
+            .iter()
+            .find(|item| item["name"] == "Local Ollama")
+            .unwrap();
+        assert_eq!(provider["baseUrl"], "http://127.0.0.1:11434/v1");
+        assert_eq!(provider["timeoutSeconds"], 45);
+        assert_eq!(provider["enabled"], true);
+        assert_eq!(provider["models"], json!(["qwen2.5:7b"]));
+        assert_eq!(provider["credentialsRedacted"], true);
+        assert!(provider.get("apiKey").is_none());
+
+        let model_routes = doc["settings"]["modelRoutes"].as_array().unwrap();
+        let model_route = model_routes.iter().find(|item| item["alias"] == "fast").unwrap();
+        assert_eq!(model_route["enabled"], true);
+        assert_eq!(
+            model_route["targets"],
+            json!([{ "providerName": "Local Ollama", "model": "qwen2.5:7b" }])
+        );
+
+        let callers = doc["settings"]["externalCallers"].as_array().unwrap();
+        let caller = callers.iter().find(|item| item["name"] == "QQ Bot").unwrap();
+        assert_eq!(caller["enabled"], true);
+        assert_eq!(caller["controlRpmLimit"], 120);
+        assert_eq!(caller["tokenPrefix"], "pmx_test");
+        assert_eq!(caller["defaultModel"], "fast");
+        assert_eq!(caller["allowedModels"], json!(["fast"]));
+        assert_eq!(caller["maxConcurrentStreams"], 2);
+        assert_eq!(caller["rpmLimit"], 10);
+        assert_eq!(caller["dailyRequestLimit"], 100);
+        assert_eq!(caller["dailyTokenLimit"], 500);
+        assert_eq!(caller["maxTokensPerRequest"], 1024);
+        assert_eq!(caller["credentialsRedacted"], true);
+        assert!(caller.get("token_hash").is_none());
+
+        let registrations = doc["registrations"].as_array().unwrap();
+        let exported_task = registrations
+            .iter()
+            .find(|entry| entry["manifestId"] == "home.example.cfg")
+            .unwrap();
+        assert_eq!(
+            exported_task["scheduledInputs"],
+            json!({ "query": "backup", "count": 2 })
+        );
+        assert_eq!(exported_task["aiPolicy"]["enabled"], true);
+        assert_eq!(exported_task["aiPolicy"]["defaultModel"], "fast");
+        assert_eq!(exported_task["aiPolicy"]["allowedModels"], json!(["fast"]));
+        assert_eq!(exported_task["aiPolicy"]["maxConcurrentStreams"], 2);
+        assert_eq!(exported_task["aiPolicy"]["maxTokensPerRequest"], 2048);
+        let grants = exported_task["grants"].as_array().unwrap();
+        assert!(grants.iter().any(|grant| {
+            grant["principalType"] == "external_caller"
+                && grant["externalCallerName"] == "QQ Bot"
+                && grant["grants"] == json!({ "read": true, "trigger": true, "stop": false })
+        }));
+        assert!(grants.iter().any(|grant| {
+            grant["principalType"] == "plugin"
+                && grant["principalManifestId"] == "work.example.cfg"
+                && grant["grants"] == json!({ "read": true, "trigger": false, "stop": true })
+        }));
+
+        let exported_plugin = registrations
+            .iter()
+            .find(|entry| entry["manifestId"] == "work.example.cfg")
+            .unwrap();
+        assert_eq!(exported_plugin["enabledSlots"], json!(["sidebarPage:main"]));
+        assert_eq!(
+            exported_plugin["grantedPermissions"],
+            json!(["actions", "notify"])
+        );
+        assert_eq!(exported_plugin["widgetOrder"], json!(["w1"]));
+        assert_eq!(
+            exported_plugin["authorizedTargets"],
+            json!([{
+                "slotType": "detailTab",
+                "slotId": "tab1",
+                "target": { "manifestIds": ["home.example.cfg"] }
+            }])
+        );
+        assert_eq!(exported_plugin["allowedMediaRoots"], json!(["D:\\Outputs"]));
+
+        let serialized = doc.to_string();
+        for forbidden in [
+            "hash-secret-value",
+            "\"token_hash\"",
+            "\"tokenHash\"",
+            "\"api_key_ciphertext\"",
+            "\"credential_ciphertext\"",
+            "\"apiKey\"",
+            "\"hasCredentials\"",
+            "\"secret\"",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "extended export must exclude `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn import_previews_applies_and_redacts_extended_modules_atomically() {
+        let root = TempRoot::new("import-extended");
+        let db = db();
+        let service = ConfigService::new(&db);
+        let task_dir = input_task_package(&root, "task", "home.example.cfg", "Config Task");
+        let plugin_dir = config_plugin_package(&root, "plugin", "work.example.cfg", "Config Plugin");
+        let doc = json!({
+            "formatVersion": 3,
+            "exportedAt": "2026-12-24T08:00:00Z",
+            "settings": {
+                "quietHours": {
+                    "enabled": true,
+                    "start": "21:00",
+                    "end": "06:00",
+                    "allowError": true
+                },
+                "gateway": {
+                    "enabled": true,
+                    "autoStart": true,
+                    "port": 18081,
+                    "listenHost": "127.0.0.1"
+                },
+                "notificationChannels": [
+                    {
+                        "name": "Windows desktop notifications",
+                        "type": "windows_native",
+                        "enabled": true,
+                        "params": {},
+                        "timeoutSeconds": 10,
+                        "rateLimitPerMinute": 20,
+                        "followQuietHours": true,
+                        "credentialsRedacted": true
+                    },
+                    {
+                        "name": "Ops Webhook",
+                        "type": "webhook",
+                        "enabled": true,
+                        "params": { "url": "https://hooks.example.test/ops" },
+                        "timeoutSeconds": 15,
+                        "rateLimitPerMinute": 7,
+                        "followQuietHours": false,
+                        "credentialsRedacted": true
+                    }
+                ],
+                "notificationRoutes": [
+                    {
+                        "name": "Default desktop notifications",
+                        "enabled": true,
+                        "sortOrder": 0,
+                        "sourceScope": "all",
+                        "minLevel": "info",
+                        "channelNames": ["Windows desktop notifications"]
+                    },
+                    {
+                        "name": "Ops errors",
+                        "enabled": true,
+                        "sortOrder": 5,
+                        "sourceScope": "tasks",
+                        "minLevel": "error",
+                        "channelNames": ["Ops Webhook", "Windows desktop notifications"]
+                    }
+                ],
+                "aiProviders": [{
+                    "name": "Local Ollama",
+                    "baseUrl": "http://127.0.0.1:11434/v1",
+                    "enabled": true,
+                    "timeoutSeconds": 30,
+                    "models": ["qwen2.5:7b"],
+                    "credentialsRedacted": true
+                }],
+                "modelRoutes": [{
+                    "alias": "fast",
+                    "enabled": true,
+                    "targets": [{ "providerName": "Local Ollama", "model": "qwen2.5:7b" }]
+                }],
+                "externalCallers": [{
+                    "name": "QQ Bot",
+                    "enabled": true,
+                    "controlRpmLimit": 90,
+                    "tokenPrefix": "pmx_imported",
+                    "defaultModel": "fast",
+                    "allowedModels": ["fast"],
+                    "maxConcurrentStreams": 2,
+                    "rpmLimit": 10,
+                    "dailyRequestLimit": 100,
+                    "dailyTokenLimit": 500,
+                    "maxTokensPerRequest": 1024,
+                    "credentialsRedacted": true
+                }]
+            },
+            "registrations": [
+                {
+                    "manifestId": "home.example.cfg",
+                    "directory": task_dir.to_string_lossy(),
+                    "displayName": "Cfg Task",
+                    "kind": "task",
+                    "enabledSchedule": true,
+                    "schedule": { "type": "daily", "time": "04:00", "timeZone": "Asia/Shanghai" },
+                    "scheduledInputs": { "query": "backup", "count": 3 },
+                    "taskPolicy": { "maxRetries": 2 },
+                    "aiPolicy": {
+                        "enabled": true,
+                        "defaultModel": "fast",
+                        "allowedModels": ["fast"],
+                        "maxConcurrentStreams": 2,
+                        "rpmLimit": 30,
+                        "dailyRequestLimit": 200,
+                        "dailyTokenLimit": 1000,
+                        "maxTokensPerRequest": 2048
+                    },
+                    "grants": [
+                        {
+                            "principalType": "external_caller",
+                            "externalCallerName": "QQ Bot",
+                            "grants": { "read": true, "trigger": true, "stop": false }
+                        },
+                        {
+                            "principalType": "plugin",
+                            "principalManifestId": "work.example.cfg",
+                            "grants": { "read": true, "trigger": false, "stop": true }
+                        }
+                    ]
+                },
+                {
+                    "manifestId": "work.example.cfg",
+                    "directory": plugin_dir.to_string_lossy(),
+                    "displayName": "Cfg Plugin",
+                    "kind": "plugin",
+                    "widgetOrder": ["w1"],
+                    "enabledSlots": ["sidebarPage:main"],
+                    "grantedPermissions": ["actions", "notify"],
+                    "authorizedTargets": [{
+                        "slotType": "detailTab",
+                        "slotId": "tab1",
+                        "target": { "manifestIds": ["home.example.cfg"] }
+                    }],
+                    "allowedMediaRoots": ["D:\\Outputs"],
+                    "grants": []
+                }
+            ]
+        })
+        .to_string();
+        let preview = service.preview_import(&doc).unwrap();
+        assert!(preview.unsupported_modules.is_empty(), "{preview:?}");
+        assert!(preview.can_apply);
+        let diff_fields: Vec<&str> = preview
+            .settings_diff
+            .iter()
+            .map(|change| change.field.as_str())
+            .collect();
+        for expected in [
+            "quietHours",
+            "gateway",
+            "notificationChannels",
+            "notificationRoutes",
+            "aiProviders",
+            "modelRoutes",
+            "externalCallers",
+        ] {
+            assert!(diff_fields.contains(&expected), "missing {expected} in {diff_fields:?}");
+        }
+        let preview_webhook = preview.settings_diff
+            .iter()
+            .find(|change| change.field == "notificationChannels")
+            .and_then(|change| change.incoming.as_array())
+            .and_then(|items| items.iter().find(|item| item["name"] == "Ops Webhook"))
+            .unwrap();
+        assert_eq!(preview_webhook["enabled"], false);
+        let preview_provider = preview.settings_diff
+            .iter()
+            .find(|change| change.field == "aiProviders")
+            .and_then(|change| change.incoming.as_array())
+            .and_then(|items| items.iter().find(|item| item["name"] == "Local Ollama"))
+            .unwrap();
+        assert_eq!(preview_provider["enabled"], false);
+        let preview_caller = preview.settings_diff
+            .iter()
+            .find(|change| change.field == "externalCallers")
+            .and_then(|change| change.incoming.as_array())
+            .and_then(|items| items.iter().find(|item| item["name"] == "QQ Bot"))
+            .unwrap();
+        assert_eq!(preview_caller["enabled"], false);
+        assert_eq!(
+            preview.registrations[0].scheduled_inputs,
+            Some(json!({ "query": "backup", "count": 3 }))
+        );
+        assert!(preview.registrations[0].ai_policy.is_some());
+        assert_eq!(
+            preview.registrations[1].enabled_slots,
+            Some(vec!["sidebarPage:main".to_string()])
+        );
+
+        // Local module state participates in the preview fingerprint.
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('quiet_hours', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                rusqlite::params![json!({
+                    "enabled": true,
+                    "start": "23:30",
+                    "end": "05:15",
+                    "allowError": false
+                })
+                .to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let stale = service
+            .apply_import(&ConfigImportApplyRequest {
+                content: doc.clone(),
+                preview_token: preview.preview_token.clone(),
+                apply_settings: true,
+                decisions: vec![
+                    decision(0, ConfigImportAction::Add, None, true, false),
+                    decision(1, ConfigImportAction::Add, None, true, false),
+                ],
+            })
+            .unwrap_err();
+        assert_eq!(stale.code, ConfigErrorCode::Conflict);
+        assert_eq!(stale.detail.as_deref(), Some("preview_stale"));
+
+        let fresh = service.preview_import(&doc).unwrap();
+        let applied = service
+            .apply_import(&ConfigImportApplyRequest {
+                content: doc.clone(),
+                preview_token: fresh.preview_token,
+                apply_settings: true,
+                decisions: vec![
+                    decision(0, ConfigImportAction::Add, None, true, false),
+                    decision(1, ConfigImportAction::Add, None, true, false),
+                ],
+            })
+            .unwrap();
+        assert!(applied.applied_settings);
+        assert_eq!(applied.registrations.len(), 2);
+
+        let settings_rows = |key: &str| -> Value {
+            let rows = db
+                .read_json("SELECT value_json FROM settings WHERE key = ?1", &[&key])
+                .unwrap();
+            serde_json::from_str(rows[0]["value_json"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            settings_rows("quiet_hours"),
+            json!({ "enabled": true, "start": "21:00", "end": "06:00", "allowError": true })
+        );
+        assert_eq!(
+            settings_rows("gateway"),
+            json!({ "enabled": false, "autoStart": true, "port": 18081, "listenHost": "127.0.0.1" })
+        );
+
+        let channels = db
+            .read_json(
+                "SELECT id, name, channel_type, enabled, params_json,
+                        credential_ciphertext IS NULL AS no_credential,
+                        timeout_seconds, rate_limit_per_minute, follow_quiet_hours, built_in
+                 FROM notification_channels ORDER BY name",
+                &[],
+            )
+            .unwrap();
+        let ops = channels.iter().find(|row| row["name"] == "Ops Webhook").unwrap();
+        assert_eq!(ops["channel_type"], "webhook");
+        assert_eq!(ops["enabled"], 0, "redacted channel is forced disabled");
+        assert_eq!(ops["no_credential"], 1);
+        assert_eq!(ops["timeout_seconds"], 15);
+        assert_eq!(ops["rate_limit_per_minute"], 7);
+        assert_eq!(ops["follow_quiet_hours"], 0);
+        let native = channels
+            .iter()
+            .find(|row| row["channel_type"] == "windows_native")
+            .unwrap();
+        assert_eq!(native["id"], "windows_native");
+        assert_eq!(native["enabled"], 1);
+
+        let routes = db
+            .read_json(
+                "SELECT id, name, enabled, sort_order, source_scope, min_level,
+                        target_channel_ids_json, built_in
+                 FROM notification_routes ORDER BY sort_order, id",
+                &[],
+            )
+            .unwrap();
+        let ops_route = routes.iter().find(|row| row["name"] == "Ops errors").unwrap();
+        assert_eq!(ops_route["enabled"], 1);
+        assert_eq!(ops_route["sort_order"], 5);
+        assert_eq!(ops_route["source_scope"], "tasks");
+        assert_eq!(ops_route["min_level"], "error");
+        let route_targets: Value =
+            serde_json::from_str(ops_route["target_channel_ids_json"].as_str().unwrap()).unwrap();
+        let route_targets = route_targets.as_array().unwrap();
+        assert_eq!(route_targets.len(), 2);
+        assert!(route_targets.contains(&json!(ops["id"].as_str().unwrap())));
+        assert!(route_targets.contains(&json!("windows_native")));
+
+        let providers = db
+            .read_json(
+                "SELECT id, name, enabled, api_key_ciphertext IS NULL AS no_key,
+                        timeout_seconds, models_json, base_url
+                 FROM ai_providers",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[0];
+        assert_eq!(provider["name"], "Local Ollama");
+        assert_eq!(provider["enabled"], 0, "redacted provider is forced disabled");
+        assert_eq!(provider["no_key"], 1);
+        assert_eq!(provider["timeout_seconds"], 30);
+        assert_eq!(provider["base_url"], "http://127.0.0.1:11434/v1");
+
+        let model_routes = db
+            .read_json("SELECT alias, enabled, targets_json FROM ai_model_routes", &[])
+            .unwrap();
+        assert_eq!(model_routes.len(), 1);
+        assert_eq!(model_routes[0]["alias"], "fast");
+        assert_eq!(model_routes[0]["enabled"], 1);
+        let targets: Value =
+            serde_json::from_str(model_routes[0]["targets_json"].as_str().unwrap()).unwrap();
+        assert_eq!(targets[0]["providerId"], provider["id"]);
+        assert_eq!(targets[0]["model"], "qwen2.5:7b");
+
+        let callers = db
+            .read_json(
+                "SELECT id, name, enabled, token_hash IS NULL AS no_hash, token_prefix,
+                        control_rpm_limit, default_model, allowed_models_json,
+                        max_concurrent_streams, rpm_limit, daily_request_limit,
+                        daily_token_limit, max_tokens_per_request
+                 FROM external_callers",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(callers.len(), 1);
+        let caller = &callers[0];
+        assert_eq!(caller["name"], "QQ Bot");
+        assert_eq!(caller["enabled"], 0, "redacted caller is forced disabled");
+        assert_eq!(caller["no_hash"], 1);
+        assert_eq!(caller["token_prefix"], "pmx_imported");
+        assert_eq!(caller["control_rpm_limit"], 90);
+        assert_eq!(caller["default_model"], "fast");
+        assert_eq!(caller["max_concurrent_streams"], 2);
+        assert_eq!(caller["rpm_limit"], 10);
+        assert_eq!(caller["daily_request_limit"], 100);
+        assert_eq!(caller["daily_token_limit"], 500);
+        assert_eq!(caller["max_tokens_per_request"], 1024);
+
+        let task_row = db
+            .read_json(
+                "SELECT id, kind, trusted, permissions_json, enabled_slots_json
+                 FROM registered_scripts WHERE manifest_id = 'home.example.cfg'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(task_row[0]["kind"], "task");
+        assert_eq!(task_row[0]["trusted"], 1);
+        let task_id = task_row[0]["id"].as_str().unwrap();
+        let schedule_rows = db
+            .read_json(
+                "SELECT scheduled_inputs_json, enabled FROM schedules
+                 WHERE task_id = (SELECT id FROM task_definitions WHERE registration_id = ?1)",
+                &[&task_id],
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                schedule_rows[0]["scheduled_inputs_json"].as_str().unwrap()
+            )
+            .unwrap(),
+            json!({ "query": "backup", "count": 3 })
+        );
+        let policies = db
+            .read_json(
+                "SELECT enabled, default_model, allowed_models_json, max_concurrent_streams,
+                        rpm_limit, daily_request_limit, daily_token_limit, max_tokens_per_request
+                 FROM script_ai_policies WHERE registration_id = ?1",
+                &[&task_id],
+            )
+            .unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0]["enabled"], 1);
+        assert_eq!(policies[0]["default_model"], "fast");
+        assert_eq!(policies[0]["max_tokens_per_request"], 2048);
+
+        let plugin_row = db
+            .read_json(
+                "SELECT id, permissions_json, enabled_slots_json, widget_order_json,
+                        authorized_targets_json, allowed_media_roots_json
+                 FROM registered_scripts WHERE manifest_id = 'work.example.cfg'",
+                &[],
+            )
+            .unwrap();
+        let plugin_id = plugin_row[0]["id"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(plugin_row[0]["permissions_json"].as_str().unwrap())
+                .unwrap(),
+            json!(["actions", "notify"])
+        );
+        let enabled_slots: Value = serde_json::from_str(
+            plugin_row[0]["enabled_slots_json"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(enabled_slots["sidebarPages"]["main"], true);
+        assert_eq!(enabled_slots["dashboardWidgets"]["w1"], false);
+        assert_eq!(
+            serde_json::from_str::<Value>(plugin_row[0]["widget_order_json"].as_str().unwrap())
+                .unwrap(),
+            json!(["w1"])
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                plugin_row[0]["authorized_targets_json"].as_str().unwrap()
+            )
+            .unwrap(),
+            json!([{
+                "slotId": "tab1",
+                "manifestIds": ["home.example.cfg"],
+                "kinds": []
+            }])
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                plugin_row[0]["allowed_media_roots_json"].as_str().unwrap()
+            )
+            .unwrap(),
+            json!(["D:\\Outputs"])
+        );
+
+        let grants = db
+            .read_json(
+                "SELECT principal_type, principal_id, can_read, can_trigger, can_stop
+                 FROM caller_script_permissions WHERE registration_id = ?1
+                 ORDER BY principal_type",
+                &[&task_id],
+            )
+            .unwrap();
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0]["principal_type"], "external_caller");
+        assert_eq!(grants[0]["principal_id"], caller["id"]);
+        assert_eq!(grants[0]["can_read"], 1);
+        assert_eq!(grants[0]["can_trigger"], 1);
+        assert_eq!(grants[0]["can_stop"], 0);
+        assert_eq!(grants[1]["principal_type"], "plugin");
+        assert_eq!(grants[1]["principal_id"], plugin_id);
+        assert_eq!(grants[1]["can_read"], 1);
+        assert_eq!(grants[1]["can_trigger"], 0);
+        assert_eq!(grants[1]["can_stop"], 1);
+        assert_eq!(count(&db, "executions"), 0);
+        assert_eq!(count(&db, "service_sessions"), 0);
+
+        let exported = service.export_config().unwrap();
+        validate_v3(&exported).expect("re-export after import must stay schema-valid");
+        assert!(!exported.to_string().contains("pmx_imported_token"));
+    }
+
+    #[test]
+    fn import_validates_scheduled_inputs_presets_and_extended_module_references() {
+        let root = TempRoot::new("import-validation");
+        let db = db();
+        let service = ConfigService::new(&db);
+        let task_dir = input_task_package(&root, "task", "home.example.cfg", "Config Task");
+        let base = json!({
+            "formatVersion": 3,
+            "exportedAt": "2026-12-24T08:00:00Z",
+            "settings": {},
+            "registrations": [{
+                "manifestId": "home.example.cfg",
+                "directory": task_dir.to_string_lossy(),
+                "displayName": "Config Task",
+                "kind": "task",
+                "enabledSchedule": true,
+                "schedule": { "type": "daily", "time": "04:00", "timeZone": "Asia/Shanghai" },
+                "scheduledInputs": { "query": "backup", "count": 3 }
+            }]
+        });
+        let preview = service.preview_import(&base.to_string()).unwrap();
+        assert!(preview.unsupported_modules.is_empty());
+        for bad_inputs in [
+            json!({ "query": "backup", "count": 9 }),
+            json!({ "query": "backup", "secretToken": "leak" }),
+            json!({ "query": "backup", "unknown": "x" }),
+        ] {
+            let mut doc = base.clone();
+            doc["registrations"][0]["scheduledInputs"] = bad_inputs;
+            let error = service.preview_import(&doc.to_string()).unwrap_err();
+            assert_eq!(error.code, ConfigErrorCode::Validation);
+            assert_eq!(error.detail.as_deref(), Some("invalid_scheduled_inputs"));
+        }
+
+        let valid = json!({
+            "formatVersion": 3,
+            "exportedAt": "2026-12-24T08:00:00Z",
+            "settings": {
+                "theme": "system",
+                "notificationChannels": [{
+                    "name": "Hook",
+                    "type": "webhook",
+                    "enabled": false,
+                    "params": { "url": "https://hooks.example.test/x" },
+                    "credentialsRedacted": true
+                }],
+                "notificationRoutes": [{
+                    "name": "Hook route",
+                    "channelNames": ["Hook"]
+                }],
+                "aiProviders": [{
+                    "name": "Provider",
+                    "baseUrl": "https://provider.example.test/v1",
+                    "credentialsRedacted": true
+                }],
+                "modelRoutes": [{
+                    "alias": "fast",
+                    "targets": [{ "providerName": "Provider", "model": "m" }]
+                }],
+                "externalCallers": [{
+                    "name": "Bot",
+                    "credentialsRedacted": true
+                }]
+            },
+            "registrations": []
+        });
+        let valid_preview = service.preview_import(&valid.to_string()).unwrap();
+        assert!(valid_preview.unsupported_modules.is_empty());
+        assert!(valid_preview.can_apply);
+
+        let mut bad_channel = valid.clone();
+        bad_channel["settings"]["notificationChannels"][0]["params"]["token"] = json!("plain");
+        let error = service.preview_import(&bad_channel.to_string()).unwrap_err();
+        assert_eq!(error.code, ConfigErrorCode::Validation);
+        assert_eq!(error.detail.as_deref(), Some("credentials_forbidden"));
+
+        let mut bad_provider = valid.clone();
+        bad_provider["settings"]["aiProviders"][0]["apiKey"] = json!("sk-test");
+        let error = service.preview_import(&bad_provider.to_string()).unwrap_err();
+        assert_eq!(error.code, ConfigErrorCode::Validation);
+        assert_eq!(error.detail.as_deref(), Some("credentials_forbidden"));
+
+        for key in ["token", "secret", "token_hash", "tokenHash"] {
+            let mut bad_caller = valid.clone();
+            bad_caller["settings"]["externalCallers"][0][key] = json!("credential");
+            let error = service.preview_import(&bad_caller.to_string()).unwrap_err();
+            assert_eq!(error.code, ConfigErrorCode::Validation, "key {key}");
+            assert_eq!(error.detail.as_deref(), Some("credentials_forbidden"), "key {key}");
+        }
+
+        let mut missing_channel = valid.clone();
+        missing_channel["settings"]["notificationRoutes"][0]["channelNames"] = json!(["Missing"]);
+        let error = service.preview_import(&missing_channel.to_string()).unwrap_err();
+        assert_eq!(error.code, ConfigErrorCode::Validation);
+
+        let mut missing_provider = valid.clone();
+        missing_provider["settings"]["modelRoutes"][0]["targets"][0]["providerName"] =
+            json!("Missing");
+        let error = service.preview_import(&missing_provider.to_string()).unwrap_err();
+        assert_eq!(error.code, ConfigErrorCode::Validation);
+
+        let mut plugin_fields = base.clone();
+        plugin_fields["registrations"][0]["grantedPermissions"] = json!(["actions"]);
+        let error = service.preview_import(&plugin_fields.to_string()).unwrap_err();
+        assert_eq!(error.code, ConfigErrorCode::Validation);
     }
 }

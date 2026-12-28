@@ -44,7 +44,19 @@
           { "required": ["dpapiCiphertext"] },
           { "required": ["encryptedSecret"] },
           { "required": ["credential"] },
-          { "required": ["credentials"] }
+          { "required": ["credentials"] },
+          { "required": ["credential_ciphertext"] },
+          { "required": ["credentialCiphertext"] },
+          { "required": ["api_key_ciphertext"] },
+          { "required": ["apiKeyCiphertext"] },
+          { "required": ["deviceKey"] },
+          { "required": ["device_key"] },
+          { "required": ["access_token"] },
+          { "required": ["webhook_token"] },
+          { "required": ["authorization"] },
+          { "required": ["bearer"] },
+          { "required": ["privateKey"] },
+          { "required": ["private_key"] }
         ]
       }
     },
@@ -238,10 +250,19 @@
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 100 },
         "enabled": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "sourceScope": {
+          "enum": ["all", "tasks", "services", "gateway_system", "registrations"]
+        },
+        "sourceRegistrationManifestIds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/manifestId" }
+        },
         "minLevel": { "enum": ["info", "warning", "error"] },
         "eventTypes": {
           "type": "array",
-          "items": { "type": "string", "minLength": 1, "maxLength": 100 }
+          "items": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "description": "Legacy event-type filter (not persisted; non-empty lists are reported as unsupported modules)."
         },
         "channelNames": {
           "type": "array",
@@ -259,6 +280,7 @@
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 100 },
         "baseUrl": { "type": "string", "minLength": 1, "maxLength": 2048, "format": "uri" },
+        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 300 },
         "enabled": { "type": "boolean" },
         "models": {
           "type": "array",
@@ -278,6 +300,7 @@
           "maxLength": 64,
           "pattern": "^[a-z][a-z0-9._-]{0,63}$"
         },
+        "enabled": { "type": "boolean" },
         "targets": {
           "type": "array",
           "minItems": 1,
@@ -304,9 +327,29 @@
         "enabled": { "type": "boolean" },
         "controlRpmLimit": { "type": "integer", "minimum": 1, "maximum": 1000000 },
         "tokenPrefix": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "defaultModel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9._-]{0,63}$"
+        },
+        "allowedModels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9._-]{0,63}$"
+          }
+        },
+        "maxConcurrentStreams": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "rpmLimit": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "dailyRequestLimit": { "type": "integer", "minimum": 0 },
+        "dailyTokenLimit": { "type": "integer", "minimum": 0 },
+        "maxTokensPerRequest": { "type": "integer", "minimum": 1, "maximum": 1000000 },
         "credentialsRedacted": { "const": true }
       },
-      "description": "External caller skeleton without Bearer token hash; forced disabled and pending credential re-issuance after import."
+      "description": "External caller skeleton without Bearer token hash or token material; forced disabled and pending credential re-issuance after import."
     },
     "aiPolicy": {
       "type": "object",
