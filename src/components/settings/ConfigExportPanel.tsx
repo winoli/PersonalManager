@@ -11,7 +11,7 @@ import type { PagesPort } from '@/components/pages/port'
 import { ActionButton, CopyButton, InlineNotice } from '@/components/pages/ui'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
-import { configExportFileName, downloadJsonFile } from './configFormat'
+import { configExportFileName, describeExportModules, downloadJsonFile } from './configFormat'
 
 export interface ConfigExportPanelProps {
   port: PagesPort
@@ -95,6 +95,11 @@ export function ConfigExportPanel({ port }: ConfigExportPanelProps) {
               {t('config.export.exportedAt', { time: formatDateTime(document.exportedAt) })}
             </span>
           </div>
+          <p className="pm-meta">
+            {t('config.export.modules', {
+              modules: describeExportModules(document.settings).join('、'),
+            })}
+          </p>
           <div className="pm-page__actions">
             <button
               type="button"

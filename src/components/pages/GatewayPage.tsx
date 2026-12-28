@@ -37,7 +37,7 @@ import {
   gatewayBaseUrl,
   gatewayMcpUrl,
   gatewaySettingsToForm,
-  gatewayStateLabel,
+  gatewayStatusBadge,
   gatewayToggleSettings,
   validateGatewaySettingsForm,
   type GatewaySettingsErrors,
@@ -115,7 +115,7 @@ export interface GatewayPageProps {
   onGatewayChanged?: () => void
 }
 
-export function GatewayPage({ port, nav, onGatewayChanged }: GatewayPageProps) {
+export function GatewayPage({ port, nav, refreshToken, onGatewayChanged }: GatewayPageProps) {
   const [tab, setTab] = useState<GatewayTab>('overview')
   const [notice, setNotice] = useState<{
     tone: 'success' | 'warning' | 'error'
@@ -157,6 +157,14 @@ export function GatewayPage({ port, nav, onGatewayChanged }: GatewayPageProps) {
       setSettingsErrors({})
     }
   }, [savedSettings])
+
+  // 外部刷新（外壳导航失效信号递增 refreshToken）时重新拉取整个 bundle。
+  const refreshTokenRef = useRef(refreshToken)
+  useEffect(() => {
+    if (refreshTokenRef.current === refreshToken) return
+    refreshTokenRef.current = refreshToken
+    void bundle.reload()
+  }, [refreshToken, bundle.reload])
 
   const registrations = useMemo<RegistrationOption[]>(
     () =>
@@ -213,6 +221,8 @@ export function GatewayPage({ port, nav, onGatewayChanged }: GatewayPageProps) {
           message: describeFailure(cause).message,
         }),
       })
+      // 失败分支重新拉取整个 bundle（设置+状态），不继续展示陈旧缓存。
+      await bundle.reload()
     } finally {
       toggleRef.current = false
       setToggling(false)
@@ -251,6 +261,8 @@ export function GatewayPage({ port, nav, onGatewayChanged }: GatewayPageProps) {
         tone: 'error',
         message: t('gateway.saveError', { message: describeFailure(cause).message }),
       })
+      // 失败分支重新拉取整个 bundle（设置+状态），不继续展示陈旧缓存。
+      await bundle.reload()
     } finally {
       saveRef.current = false
       setSaving(false)
@@ -263,6 +275,7 @@ export function GatewayPage({ port, nav, onGatewayChanged }: GatewayPageProps) {
   }
 
   const circuitBroken = status?.circuitBroken === true
+  const statusBadge = gatewayStatusBadge(savedSettings, status)
   const busy = toggling || saving
 
   const renderOverview = () => {
@@ -396,10 +409,12 @@ export function GatewayPage({ port, nav, onGatewayChanged }: GatewayPageProps) {
         <div className="pm-row pm-row--wrap">
           {headerReady && status ? (
             <>
-              <StatusBadge
-                label={gatewayStateLabel(savedSettings)}
-                tone={savedSettings?.enabled === true ? 'success' : 'neutral'}
-              />
+              <StatusBadge label={statusBadge.label} tone={statusBadge.tone} />
+              {statusBadge.bindError ? (
+                <span className="pm-meta" role="alert">
+                  {t('gateway.bindErrorHint', { message: statusBadge.bindError })}
+                </span>
+              ) : null}
               <span className="pm-meta">{t('gateway.listenAddress', { address: status.listenAddress })}</span>
             </>
           ) : null}
@@ -421,11 +436,13 @@ export function GatewayPage({ port, nav, onGatewayChanged }: GatewayPageProps) {
             <CopyButton
               value={gatewayBaseUrl(status.listenAddress)}
               label={t('gateway.copyBaseUrl')}
+              visibleLabel={t('gateway.copyBaseUrl')}
               size="md"
             />
             <CopyButton
               value={gatewayMcpUrl(status.listenAddress)}
               label={t('gateway.copyMcpUrl')}
+              visibleLabel={t('gateway.copyMcpUrl')}
               size="md"
             />
           </div>

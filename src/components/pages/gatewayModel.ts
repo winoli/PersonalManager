@@ -17,6 +17,7 @@ import type {
   GatewayAuditRecord,
   GatewayEntryType,
   GatewaySettings,
+  GatewayStatus,
   ModelRouteInput,
   ModelRouteView,
   ModelTarget,
@@ -92,6 +93,37 @@ export function auditStatusTone(statusCode: number): BadgeTone {
 
 export function gatewayStateLabel(settings: GatewaySettings | null | undefined): string {
   return settings?.enabled === true ? t('gateway.status.listening') : t('gateway.status.stopped')
+}
+
+export interface GatewayStatusBadge {
+  label: string
+  tone: BadgeTone
+  /** 后端报告的端口绑定失败原因；无则为 null。 */
+  bindError: string | null
+}
+
+/**
+ * 页头状态徽标以真实监听状态为准（GatewayStatus.listening / bindError）：
+ * `savedSettings.enabled` 只表示配置开关，不等于端口已绑定。
+ */
+export function gatewayStatusBadge(
+  settings: GatewaySettings | null | undefined,
+  status: GatewayStatus | null | undefined,
+): GatewayStatusBadge {
+  if (status?.listening === true) {
+    return { label: t('gateway.status.listening'), tone: 'success', bindError: null }
+  }
+  if (settings?.enabled !== true) {
+    return { label: t('gateway.status.stopped'), tone: 'neutral', bindError: null }
+  }
+  const bindError =
+    typeof status?.bindError === 'string' && status.bindError.trim().length > 0
+      ? status.bindError
+      : null
+  if (bindError) {
+    return { label: t('gateway.status.bindError'), tone: 'error', bindError }
+  }
+  return { label: t('gateway.status.enabledNotListening'), tone: 'warning', bindError: null }
 }
 
 export function gatewayBaseUrl(listenAddress: string): string {

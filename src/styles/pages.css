@@ -1338,3 +1338,22 @@
   color: var(--text-secondary);
   font-size: var(--font-caption-size);
 }
+
+/* 服务页日志定位：点击「查看日志」后平滑滚动到日志区并短暂高亮标题。 */
+.pm-section[data-highlight='log'] {
+  scroll-margin-top: var(--space-4);
+}
+
+.pm-section[data-highlight='log'] .pm-page__sectionTitle {
+  animation: pm-log-highlight 1.5s ease-out;
+}
+
+@keyframes pm-log-highlight {
+  0%,
+  55% {
+    color: var(--accent-primary);
+  }
+  100% {
+    color: inherit;
+  }
+}

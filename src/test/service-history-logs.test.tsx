@@ -16,6 +16,66 @@ import {
   serviceSessionHistoryPage,
 } from './helpers'
 
+describe('服务日志定位与高亮', () => {
+  it('点击“查看日志”后滚动到页底日志区并短暂高亮，焦点移到日志标题', async () => {
+    const scrollIntoView = vi.fn()
+    Element.prototype.scrollIntoView = scrollIntoView
+    const port = pagesPort({
+      getServiceDetail: vi.fn().mockResolvedValue(readyDetail()),
+      getServiceLogPage: vi.fn().mockResolvedValue(
+        logPage({
+          entries: [logEntry({ seq: 1, offset: 1, stream: 'stdout', text: 'session line' })],
+          byteCursor: 1,
+          nextCursor: 1,
+          eof: false,
+          totalBytes: 20,
+          byteLimit: 1024,
+        }),
+      ),
+    })
+    renderService(port)
+
+    const current = await screen.findByRole('region', { name: '当前会话' })
+    fireEvent.click(within(current).getByRole('button', { name: '查看日志' }))
+
+    const logSection = screen.getByRole('region', { name: '日志' })
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled())
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
+    expect(logSection).toHaveAttribute('data-highlight', 'log')
+    const heading = within(logSection).getByRole('heading', { name: '日志' })
+    expect(heading).toHaveAttribute('tabindex', '-1')
+    expect(heading).toHaveFocus()
+
+    // 高亮是短暂提示，随后自动移除。
+    await waitFor(() => expect(logSection).not.toHaveAttribute('data-highlight'), {
+      timeout: 4000,
+    })
+  })
+
+  it('历史会话行点击“查看日志”同样定位到日志区并高亮', async () => {
+    const scrollIntoView = vi.fn()
+    Element.prototype.scrollIntoView = scrollIntoView
+    const sess2 = serviceSessionHistoryItem({ sessionId: 'sess-2', logAvailable: true })
+    const port = pagesPort({
+      getServiceDetail: vi.fn().mockResolvedValue(readyDetail()),
+      getServiceSessionHistory: vi
+        .fn()
+        .mockResolvedValue(serviceSessionHistoryPage([sess2])),
+      getServiceLogPage: vi.fn().mockResolvedValue(logPage()),
+    })
+    renderService(port)
+
+    const section = await screen.findByRole('region', { name: '历史会话' })
+    const row = await within(section).findByRole('listitem', { name: '会话 sess-2' })
+    fireEvent.click(within(row).getByRole('button', { name: '查看日志' }))
+
+    const logSection = screen.getByRole('region', { name: '日志' })
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled())
+    expect(within(logSection).getByText('正在查看会话 sess-2 的日志')).toBeInTheDocument()
+    expect(logSection).toHaveAttribute('data-highlight', 'log')
+  })
+})
+
 function basePort(overrides: Partial<ShellPort> = {}): ShellPort {
   return {
     loadNavigation: vi.fn().mockResolvedValue(navSnapshot()),

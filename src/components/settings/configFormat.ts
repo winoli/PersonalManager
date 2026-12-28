@@ -3,11 +3,14 @@
  * 所有面向用户的文案都来自 `t()`；未知后端值原样展示，不猜测含义。
  */
 import type {
+  ConfigExportSettings,
   ConfigImportAction,
   ConfigServicePolicyDto,
   TaskPolicyDto,
 } from '@/api/client'
 import { t } from '@/i18n'
+
+import { channelTypeLabel, notificationLevelLabel, routeScopeLabel } from './notificationModel'
 
 function pad(value: number, length = 2): string {
   return String(value).padStart(length, '0')
@@ -37,9 +40,133 @@ export function formatSettingField(field: string): string {
       return t('config.preview.settingField.preferredDarkTheme')
     case 'density':
       return t('config.preview.settingField.density')
+    case 'quietHours':
+      return t('config.preview.settingField.quietHours')
+    case 'gateway':
+      return t('config.preview.settingField.gateway')
+    case 'notificationChannels':
+      return t('config.preview.settingField.notificationChannels')
+    case 'notificationRoutes':
+      return t('config.preview.settingField.notificationRoutes')
+    case 'aiProviders':
+      return t('config.preview.settingField.aiProviders')
+    case 'modelRoutes':
+      return t('config.preview.settingField.modelRoutes')
+    case 'externalCallers':
+      return t('config.preview.settingField.externalCallers')
     default:
       return field
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function stringField(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key]
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function numberField(record: Record<string, unknown>, key: string): number | null {
+  const value = record[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function formatList(values: unknown, describe: (item: unknown) => string): string {
+  if (!Array.isArray(values)) return formatSettingScalar(values)
+  if (values.length === 0) return t('config.preview.valueNone')
+  return values.map(describe).join('、')
+}
+
+function describeQuietHours(value: unknown): string {
+  if (!isRecord(value)) return formatSettingScalar(value)
+  if (value.enabled !== true) return t('config.preview.quietHours.disabled')
+  const start = stringField(value, 'start')
+  const end = stringField(value, 'end')
+  if (!start || !end) return t('config.preview.valueNone')
+  return t('config.preview.quietHours.summary', {
+    start,
+    end,
+    errorPolicy:
+      value.allowError === true
+        ? t('config.preview.quietHours.allowError')
+        : t('config.preview.quietHours.blockError'),
+  })
+}
+
+function describeGateway(value: unknown): string {
+  if (!isRecord(value)) return formatSettingScalar(value)
+  const parts: string[] = [
+    value.enabled === true
+      ? t('config.preview.gateway.enabled')
+      : t('config.preview.gateway.disabled'),
+  ]
+  const port = numberField(value, 'port')
+  if (port !== null) parts.push(t('config.preview.gateway.port', { port }))
+  const host = stringField(value, 'listenHost')
+  if (host) parts.push(t('config.preview.gateway.host', { host }))
+  if (value.autoStart === true) parts.push(t('config.preview.gateway.autoStart'))
+  return parts.join(' · ')
+}
+
+function describeNotificationChannel(value: unknown): string {
+  if (!isRecord(value)) return formatSettingScalar(value)
+  const name = stringField(value, 'name') ?? t('config.preview.valueNone')
+  const type = channelTypeLabel(String(value.type ?? ''))
+  const state =
+    value.enabled === true
+      ? t('config.preview.notificationChannel.enabled')
+      : t('config.preview.notificationChannel.disabled')
+  return t('config.preview.notificationChannel.item', { name, type, state })
+}
+
+function describeNotificationRoute(value: unknown): string {
+  if (!isRecord(value)) return formatSettingScalar(value)
+  const name = stringField(value, 'name') ?? t('config.preview.valueNone')
+  const channels = Array.isArray(value.channelNames)
+    ? value.channelNames.map(String).join('、') || t('config.preview.notificationRoute.noChannels')
+    : t('config.preview.notificationRoute.noChannels')
+  const parts: string[] = []
+  const scope = stringField(value, 'sourceScope')
+  if (scope) parts.push(routeScopeLabel(scope))
+  const level = stringField(value, 'minLevel')
+  if (level) parts.push(notificationLevelLabel(level))
+  const suffix = parts.length > 0 ? `（${parts.join(' · ')}）` : ''
+  return `${name} → ${channels}${suffix}`
+}
+
+function describeAiProvider(value: unknown): string {
+  if (!isRecord(value)) return formatSettingScalar(value)
+  const name = stringField(value, 'name') ?? t('config.preview.valueNone')
+  const models = Array.isArray(value.models)
+    ? value.models.map(String).join('、') || t('config.preview.aiProvider.noModels')
+    : t('config.preview.aiProvider.noModels')
+  return t('config.preview.aiProvider.item', { name, models })
+}
+
+function describeModelRoute(value: unknown): string {
+  if (!isRecord(value)) return formatSettingScalar(value)
+  const alias = stringField(value, 'alias') ?? t('config.preview.valueNone')
+  const targets = Array.isArray(value.targets)
+    ? value.targets
+        .map((target) => {
+          if (!isRecord(target)) return formatSettingScalar(target)
+          const providerName = stringField(target, 'providerName') ?? t('config.preview.valueNone')
+          const model = stringField(target, 'model') ?? t('config.preview.valueNone')
+          return `${providerName} / ${model}`
+        })
+        .join(' → ') || t('config.preview.modelRoute.noTargets')
+    : t('config.preview.modelRoute.noTargets')
+  return t('config.preview.modelRoute.item', { alias, targets })
+}
+
+function describeExternalCaller(value: unknown): string {
+  if (!isRecord(value)) return formatSettingScalar(value)
+  const name = stringField(value, 'name') ?? t('config.preview.valueNone')
+  const rpm = numberField(value, 'controlRpmLimit')
+  if (rpm === null) return name
+  return t('config.preview.externalCaller.item', { name, rpm })
 }
 
 function formatSettingScalar(value: unknown): string {
@@ -69,16 +196,77 @@ function formatThemeValue(value: unknown): string {
   }
 }
 
-/** 设置差异的值：已知枚举译为中文，其他标量原样展示。 */
+/** 设置差异的值：已知枚举译为中文，对象/数组模块渲染为可读摘要而非原始 JSON。 */
 export function formatSettingValue(field: string, value: unknown): string {
-  if (field === 'theme' || field === 'preferredLightTheme' || field === 'preferredDarkTheme') {
-    return formatThemeValue(value)
-  }
-  if (field === 'density') {
-    if (value === 'comfortable') return t('config.preview.density.comfortable')
-    if (value === 'compact') return t('config.preview.density.compact')
+  switch (field) {
+    case 'theme':
+    case 'preferredLightTheme':
+    case 'preferredDarkTheme':
+      return formatThemeValue(value)
+    case 'density':
+      if (value === 'comfortable') return t('config.preview.density.comfortable')
+      if (value === 'compact') return t('config.preview.density.compact')
+      break
+    case 'quietHours':
+      return describeQuietHours(value)
+    case 'gateway':
+      return describeGateway(value)
+    case 'notificationChannels':
+      return formatList(value, describeNotificationChannel)
+    case 'notificationRoutes':
+      return formatList(value, describeNotificationRoute)
+    case 'aiProviders':
+      return formatList(value, describeAiProvider)
+    case 'modelRoutes':
+      return formatList(value, describeModelRoute)
+    case 'externalCallers':
+      return formatList(value, describeExternalCaller)
+    default:
+      break
   }
   return formatSettingScalar(value)
+}
+
+// ---------------------------------------------------------------------------
+// 导出摘要模块
+// ---------------------------------------------------------------------------
+
+/**
+ * 汇总导出文档包含的设置模块（外观 / 通知 / 网关 / AI / 调用方），
+ * 登记项数量由调用方单独展示；未包含的模块不出现。
+ */
+export function describeExportModules(settings: ConfigExportSettings): string[] {
+  const modules: string[] = [t('config.export.module.appearance')]
+  if (settings.quietHours !== undefined) {
+    modules.push(t('config.export.module.quietHours'))
+  }
+  if (settings.notificationChannels?.length) {
+    modules.push(
+      t('config.export.module.notificationChannels', {
+        count: settings.notificationChannels.length,
+      }),
+    )
+  }
+  if (settings.notificationRoutes?.length) {
+    modules.push(
+      t('config.export.module.notificationRoutes', { count: settings.notificationRoutes.length }),
+    )
+  }
+  if (settings.gateway !== undefined) modules.push(t('config.export.module.gateway'))
+  if (settings.aiProviders?.length) {
+    modules.push(
+      t('config.export.module.aiProviders', { count: settings.aiProviders.length }),
+    )
+  }
+  if (settings.modelRoutes?.length) {
+    modules.push(t('config.export.module.modelRoutes', { count: settings.modelRoutes.length }))
+  }
+  if (settings.externalCallers?.length) {
+    modules.push(
+      t('config.export.module.externalCallers', { count: settings.externalCallers.length }),
+    )
+  }
+  return modules
 }
 
 export function configActionLabel(action: ConfigImportAction): string {

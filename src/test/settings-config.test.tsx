@@ -109,6 +109,71 @@ describe('设置页 · 配置导出', () => {
     }
   })
 
+  it('导出摘要列出包含的模块：外观、通知、网关、AI 与登记项数量', async () => {
+    const doc = configExportDocument({
+      settings: {
+        theme: 'system',
+        preferredLightTheme: 'notion-linear',
+        preferredDarkTheme: 'cyberpunk-2077',
+        density: 'comfortable',
+        quietHours: { enabled: true, start: '22:00', end: '07:00', allowError: false },
+        gateway: { enabled: true, autoStart: false, port: 17890, listenHost: '127.0.0.1' },
+        notificationChannels: [
+          {
+            name: '桌面前哨',
+            type: 'windows_native',
+            enabled: true,
+            credentialsRedacted: true,
+          },
+          {
+            name: '运维群机器人',
+            type: 'feishu_bot',
+            enabled: false,
+            credentialsRedacted: true,
+          },
+        ],
+        notificationRoutes: [
+          {
+            name: '错误直达运维',
+            minLevel: 'error',
+            sourceScope: 'gateway_system',
+            channelNames: ['桌面前哨'],
+          },
+        ],
+        aiProviders: [
+          {
+            name: 'Main',
+            baseUrl: 'https://api.example.test/v1',
+            credentialsRedacted: true,
+          },
+        ],
+        modelRoutes: [
+          {
+            alias: 'fast',
+            targets: [{ providerName: 'Main', model: 'gpt-4o-mini' }],
+          },
+        ],
+        externalCallers: [
+          {
+            name: '桌面小组件',
+            controlRpmLimit: 30,
+            credentialsRedacted: true,
+          },
+        ],
+      },
+    })
+    const exportConfig = vi.fn().mockResolvedValue(doc)
+    const port = pagesPort({ exportConfig })
+    renderSettings(port)
+
+    fireEvent.click(await screen.findByRole('button', { name: '导出配置' }))
+    expect(
+      await screen.findByText(
+        '包含模块：外观、免打扰时段、通知渠道 2 项、通知路由 1 项、AI 网关、AI 提供方 1 项、模型路由 1 项、外部调用方 1 项',
+      ),
+    ).toBeInTheDocument()
+  })
+
   it('支持 Blob 下载导出文件；导出失败后展示错误并可重试', async () => {
     const createObjectURL = vi.fn(() => 'blob:mock-export')
     const revokeObjectURL = vi.fn()
@@ -169,6 +234,25 @@ describe('设置页 · 配置导入', () => {
       settingsDiff: [
         { field: 'theme', current: 'notion-linear', incoming: 'cyberpunk-2077' },
         { field: 'density', current: 'comfortable', incoming: 'compact' },
+        {
+          field: 'gateway',
+          current: null,
+          incoming: { enabled: true, autoStart: false, port: 17890, listenHost: '127.0.0.1' },
+        },
+        {
+          field: 'notificationChannels',
+          current: [],
+          incoming: [
+            { name: '桌面前哨', type: 'windows_native', enabled: true, credentialsRedacted: true },
+          ],
+        },
+        {
+          field: 'modelRoutes',
+          current: [],
+          incoming: [
+            { alias: 'fast', targets: [{ providerName: 'Main', model: 'gpt-4o-mini' }] },
+          ],
+        },
       ],
       themeFallbacks: [
         { field: 'theme', requested: 'plugin:demo.ocean:ocean', applied: 'system' },
@@ -222,6 +306,17 @@ describe('设置页 · 配置导入', () => {
     expect(within(settingsCard).getByText('界面密度')).toBeInTheDocument()
     expect(within(settingsCard).getByText('标准')).toBeInTheDocument()
     expect(within(settingsCard).getByText('紧凑')).toBeInTheDocument()
+
+    // 新模块字段有中文标签，对象值渲染为可读摘要而非原始 JSON
+    expect(within(settingsCard).getByText('AI 网关')).toBeInTheDocument()
+    expect(within(settingsCard).getByText('已启用 · 端口 17890 · 监听 127.0.0.1')).toBeInTheDocument()
+    expect(within(settingsCard).getByText('通知渠道')).toBeInTheDocument()
+    expect(
+      within(settingsCard).getByText('桌面前哨（Windows 桌面通知 · 已启用）'),
+    ).toBeInTheDocument()
+    expect(within(settingsCard).getByText('模型路由')).toBeInTheDocument()
+    expect(within(settingsCard).getByText('fast → Main / gpt-4o-mini')).toBeInTheDocument()
+    expect(within(settingsCard).queryByText(/\{"/)).toBeNull()
 
     const fallback = screen.getByRole('status', { name: '插件主题回退' })
     expect(fallback).toHaveTextContent(

@@ -12,7 +12,7 @@
  *   启动或重启服务（自启在下次打开客户端）时生效。
  * - AI 网关访问策略、协议诊断、取消自动恢复等尚未接入，页面明确说明。
  */
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink, Play, RotateCw, Square } from 'lucide-react'
 
 import type { ServiceDetail } from '@/api/client'
@@ -74,6 +74,30 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
 
   const [logSessionId, setLogSessionId] = useState<string | null>(null)
   const [historyNonce, setHistoryNonce] = useState(0)
+
+  // 点击「查看日志」后：平滑滚动定位到页底日志区，短暂高亮日志面板标题，
+  // 并把焦点移到日志区标题，方便键盘与读屏用户感知定位结果。
+  const logSectionRef = useRef<HTMLElement | null>(null)
+  const logHeadingRef = useRef<HTMLHeadingElement | null>(null)
+  const pendingLogScrollRef = useRef(false)
+  const [logHighlight, setLogHighlight] = useState(false)
+
+  const handleSelectLog = useCallback((sessionId: string) => {
+    pendingLogScrollRef.current = true
+    setLogSessionId(sessionId)
+  }, [])
+
+  useEffect(() => {
+    if (logSessionId === null || !pendingLogScrollRef.current) return undefined
+    pendingLogScrollRef.current = false
+    logSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    setLogHighlight(true)
+    logHeadingRef.current?.focus()
+    const timer = window.setTimeout(() => setLogHighlight(false), 1500)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [logSessionId])
 
   if (resource.status === 'loading' && !detail) {
     return (
@@ -295,7 +319,7 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
           <div className="pm-stack">
             <KeyValueList items={serviceSessionItems(currentSession)} />
             <div className="pm-page__actions">
-              <ActionButton size="sm" onClick={() => setLogSessionId(currentSession.sessionId)}>
+              <ActionButton size="sm" onClick={() => handleSelectLog(currentSession.sessionId)}>
                 {t('history.viewLog')}
               </ActionButton>
             </div>
@@ -345,10 +369,24 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
         registrationId={registrationId}
         reloadToken={refreshToken + historyNonce}
         fallbackSession={fallbackSession}
-        onSelectLog={setLogSessionId}
+        onSelectLog={handleSelectLog}
       />
 
-      <Section title={t('service.logTitle')}>
+      <section
+        ref={logSectionRef}
+        className="pm-section"
+        aria-label={t('service.logTitle')}
+        data-highlight={logHighlight ? 'log' : undefined}
+      >
+        <div className="pm-section__head">
+          <h2
+            ref={logHeadingRef}
+            className="pm-page__sectionTitle"
+            tabIndex={-1}
+          >
+            {t('service.logTitle')}
+          </h2>
+        </div>
         {logSessionId ? (
           <div className="pm-stack">
             <p className="pm-meta">{t('logPanel.currentSession', { sessionId: logSessionId })}</p>
@@ -363,7 +401,7 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
             <p className="pm-page__text">{t('logPanel.noSelectionService')}</p>
           </div>
         )}
-      </Section>
+      </section>
 
       {!detail.available || !detail.trusted ? (
         <InlineNotice tone="warning">{t('service.policy.lockedHint')}</InlineNotice>

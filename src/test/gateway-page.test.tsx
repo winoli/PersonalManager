@@ -1,4 +1,5 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { App } from '@/App'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -219,20 +220,82 @@ describe('AI 网关 · 概览与设置', () => {
       'false',
     )
 
-    fireEvent.click(screen.getByRole('button', { name: '复制入口地址' }))
+    const copyV1 = screen.getByRole('button', { name: '复制 /v1 入口' })
+    expect(copyV1).toHaveTextContent('复制 /v1 入口')
+    fireEvent.click(copyV1)
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('http://127.0.0.1:17890/v1'))
-    fireEvent.click(screen.getByRole('button', { name: '复制 MCP 端点地址' }))
+    const copyMcp = screen.getByRole('button', { name: '复制 /mcp 端点' })
+    expect(copyMcp).toHaveTextContent('复制 /mcp 端点')
+    fireEvent.click(copyMcp)
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('http://127.0.0.1:17890/mcp'))
+  })
+
+  it('页头状态以 listening/bindError 为准：端口绑定失败时展示原因', async () => {
+    const settings = { ...DEFAULT_SETTINGS, enabled: true }
+    const status = statusFor(settings, {
+      listening: false,
+      bindError: '端口 17890 已被其他进程占用',
+    })
+    const getGatewaySettings = vi.fn().mockResolvedValue(settings)
+    const getGatewayStatus = vi.fn().mockResolvedValue(status)
+    renderGateway({ getGatewaySettings, getGatewayStatus })
+
+    expect(await screen.findByRole('button', { name: '停止网关' })).toBeEnabled()
+    const header = screen.getByRole('banner', { name: 'AI 网关概览' })
+    expect(within(header).getByText('端口绑定失败')).toBeInTheDocument()
+    expect(
+      within(header).getByText('端口绑定失败：端口 17890 已被其他进程占用'),
+    ).toBeInTheDocument()
+  })
+
+  it('已启用但未监听时明确提示，不再把 savedSettings.enabled 当作监听状态', async () => {
+    const settings = { ...DEFAULT_SETTINGS, enabled: true }
+    const status = statusFor(settings, { listening: false, bindError: null })
+    const getGatewaySettings = vi.fn().mockResolvedValue(settings)
+    const getGatewayStatus = vi.fn().mockResolvedValue(status)
+    renderGateway({ getGatewaySettings, getGatewayStatus })
+
+    expect(await screen.findByRole('button', { name: '停止网关' })).toBeEnabled()
+    const header = screen.getByRole('banner', { name: 'AI 网关概览' })
+    expect(within(header).getByText('已启用但未监听')).toBeInTheDocument()
+    expect(within(header).queryByText('监听中')).toBeNull()
+  })
+
+  it('外壳导航刷新（refreshToken 变化）时重新拉取网关设置与状态', async () => {
+    const listenerRef: { current: ((event: { topic: string }) => void) | null } = { current: null }
+    const subscribe = vi.fn((cb: (event: { topic: string }) => void) => {
+      listenerRef.current = cb
+      return () => {
+        listenerRef.current = null
+      }
+    })
+    const getGatewaySettings = vi.fn().mockResolvedValue(DEFAULT_SETTINGS)
+    const getGatewayStatus = vi.fn().mockResolvedValue(statusFor(DEFAULT_SETTINGS))
+    const port = pagesPort({ getGatewaySettings, getGatewayStatus })
+    const loadNavigation = vi.fn().mockResolvedValue(navSnapshot())
+    const shell: ShellPort = {
+      loadNavigation: loadNavigation as unknown as ShellPort['loadNavigation'],
+      subscribe: subscribe as unknown as ShellPort['subscribe'],
+    }
+    window.history.replaceState(null, '', '/gateway')
+    render(<App port={shell} pagesPort={port} navigateEvents={null} />)
+
+    expect(await screen.findByRole('button', { name: '开启网关' })).toBeEnabled()
+    expect(getGatewayStatus).toHaveBeenCalledTimes(1)
+
+    listenerRef.current?.({ topic: 'navigation' })
+    await waitFor(() => expect(getGatewayStatus).toHaveBeenCalledTimes(2))
+    expect(getGatewaySettings).toHaveBeenCalledTimes(2)
   })
 
   it('启停与端口设置走真实 IPC、回读状态、刷新外壳并提示需重启的常驻服务', async () => {
     let saved: GatewaySettings = { ...DEFAULT_SETTINGS }
-    let status = statusFor(saved)
+    let status = statusFor(saved, { listening: false })
     const getGatewaySettings = vi.fn(async () => saved)
     const getGatewayStatus = vi.fn(async () => status)
     const updateGatewaySettings = vi.fn(async (next: GatewaySettings) => {
       saved = next
-      status = statusFor(next)
+      status = { ...statusFor(next), listening: next.enabled === true }
       return next
     })
     const { loadNavigation } = renderGateway(
@@ -294,7 +357,7 @@ describe('AI 网关 · 概览与设置', () => {
     ).toHaveTextContent(/后台服务/)
     await waitFor(() => expect(loadNavigation).toHaveBeenCalledTimes(3))
 
-    // 停止网关失败原样回显，不伪造已停止状态。
+    // 停止网关失败原样回显，不伪造已停止状态；失败分支重新拉取整个 bundle（设置+状态）。
     updateGatewaySettings.mockRejectedValueOnce(
       Object.assign(new Error('gateway port must be within 1024..=65535'), {
         code: 'validation',
@@ -308,7 +371,8 @@ describe('AI 网关 · 概览与设置', () => {
     ).toBeInTheDocument()
     expect(screen.getByText('监听中')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '停止网关' })).toBeInTheDocument()
-    expect(getGatewayStatus).toHaveBeenCalledTimes(3)
+    await waitFor(() => expect(getGatewayStatus).toHaveBeenCalledTimes(4))
+    expect(getGatewaySettings).toHaveBeenCalledTimes(4)
   })
 
   it('读取网关状态失败时显示错误并可重试', async () => {
