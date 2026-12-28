@@ -749,6 +749,27 @@ export interface GatewayAuditRecord {
   errorCode: string | null
 }
 
+export interface GatewayPrincipalUsage {
+  principalId: string
+  principalName: string | null
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  /** `null` when unlimited or no quota policy is configured. */
+  dailyRequestLimit: number | null
+  dailyTokenLimit: number | null
+}
+
+export interface GatewayUsageSummary {
+  /** Local natural day in `YYYY-MM-DD` form. */
+  date: string
+  totalRequests: number
+  errorRequests: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  principals: GatewayPrincipalUsage[]
+}
+
 export type ShellSearchCategory =
   | 'registration'
   | 'pluginPage'
@@ -1913,6 +1934,7 @@ export const IPC_COMMANDS = {
   getGatewaySettings: 'get_gateway_settings',
   updateGatewaySettings: 'update_gateway_settings',
   getGatewayStatus: 'get_gateway_status',
+  getGatewayUsageSummary: 'get_gateway_usage_summary',
   startGateway: 'start_gateway',
   stopGateway: 'stop_gateway',
   listAiProviders: 'list_ai_providers',
@@ -2120,6 +2142,10 @@ export function updateGatewaySettings(settings: GatewaySettings): Promise<Gatewa
 
 export function getGatewayStatus(): Promise<GatewayStatus> {
   return call<GatewayStatus>(IPC_COMMANDS.getGatewayStatus)
+}
+
+export function getGatewayUsageSummary(): Promise<GatewayUsageSummary> {
+  return call<GatewayUsageSummary>(IPC_COMMANDS.getGatewayUsageSummary)
 }
 
 export function startGateway(): Promise<GatewayStatus> {

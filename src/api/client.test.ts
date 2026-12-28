@@ -36,6 +36,7 @@ import {
   getGatewayAudit,
   getGatewaySettings,
   getGatewayStatus,
+  getGatewayUsageSummary,
   getNotificationDeliveries,
   getNotificationPage,
   getPluginContributions,
@@ -346,6 +347,27 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('update_gateway_settings', { settings })
     await getGatewayStatus()
     expect(invokeMock).toHaveBeenLastCalledWith('get_gateway_status', undefined)
+    invokeMock.mockResolvedValueOnce({
+      date: '2026-01-01',
+      totalRequests: 3,
+      errorRequests: 1,
+      totalInputTokens: 15,
+      totalOutputTokens: 20,
+      principals: [
+        {
+          principalId: 'reg-1',
+          principalName: 'Daily Backup',
+          requests: 2,
+          inputTokens: 10,
+          outputTokens: 15,
+          dailyRequestLimit: 100,
+          dailyTokenLimit: null,
+        },
+      ],
+    })
+    const usage = await getGatewayUsageSummary()
+    expect(invokeMock).toHaveBeenLastCalledWith('get_gateway_usage_summary', undefined)
+    expect(usage.principals[0].dailyTokenLimit).toBeNull()
     await startGateway()
     expect(invokeMock).toHaveBeenLastCalledWith('start_gateway', undefined)
     await stopGateway()

@@ -14,8 +14,8 @@
 use crate::application::ai_gateway::{
     AiGatewayError, AiGatewayErrorCode, AiProviderInput, AiProviderView, CallerScriptPermission,
     CallerScriptPermissionInput, CreatedExternalCaller, ExternalCallerInput, ExternalCallerView,
-    GatewayAuditQuery, GatewayAuditRecord, GatewaySettings, GatewayStatus, ModelRouteInput,
-    ModelRouteView, PrincipalType, ProviderTestResult, ScriptAiPolicy,
+    GatewayAuditQuery, GatewayAuditRecord, GatewaySettings, GatewayStatus, GatewayUsageSummary,
+    ModelRouteInput, ModelRouteView, PrincipalType, ProviderTestResult, ScriptAiPolicy,
 };
 use crate::application::config_service::{
     ConfigError, ConfigErrorCode, ConfigImportApplyRequest, ConfigImportPreview, ConfigImportResult,
@@ -762,7 +762,23 @@ impl AppState {
     // -- Reads --------------------------------------------------------------
 
     pub fn get_shell_navigation(&self) -> Result<ShellNavigationSnapshot, IpcError> {
-        self.read_models.shell_navigation().map_err(Into::into)
+        use crate::application::read_models::{GatewayNavStatus, GatewayNavSummary};
+
+        let status = self.get_gateway_status()?;
+        let nav_status = if status.listening {
+            GatewayNavStatus::Ready
+        } else if status.bind_error.is_some() {
+            GatewayNavStatus::Error
+        } else {
+            GatewayNavStatus::Idle
+        };
+        let gateway_nav = GatewayNavSummary {
+            status: nav_status,
+            active_alerts: status.circuit_principals.len() as u32,
+        };
+        self.read_models
+            .shell_navigation_with_gateway(gateway_nav)
+            .map_err(Into::into)
     }
 
     pub fn get_dashboard(&self) -> Result<DashboardSnapshot, IpcError> {
@@ -1031,6 +1047,10 @@ impl AppState {
             status.listen_address = addr.to_string();
         }
         Ok(status)
+    }
+
+    pub fn get_gateway_usage_summary(&self) -> Result<GatewayUsageSummary, IpcError> {
+        self.ai_gateway().usage_summary().map_err(Into::into)
     }
 
     pub fn list_ai_providers(&self) -> Result<Vec<AiProviderView>, IpcError> {
@@ -2107,6 +2127,13 @@ pub async fn update_gateway_settings(
 #[tauri::command]
 pub async fn get_gateway_status(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
     run_blocking(state, |app| app.get_gateway_status()).await
+}
+
+#[tauri::command]
+pub async fn get_gateway_usage_summary(
+    state: tauri::State<'_, AppState>,
+) -> Result<GatewayUsageSummary, IpcError> {
+    run_blocking(state, |app| app.get_gateway_usage_summary()).await
 }
 
 #[tauri::command]
@@ -5555,6 +5582,223 @@ mod tests {
         let started = env.app.start_gateway().unwrap();
         assert!(started.listening);
         assert!(started.bind_error.is_none());
+    }
+
+    #[test]
+    fn shell_navigation_gateway_nav_reflects_listener_and_circuit_state() {
+        use crate::application::read_models::GatewayNavStatus;
+
+        let env = TestEnv::new("nav-gateway");
+        let nav = env.app.get_shell_navigation().unwrap();
+        assert_eq!(nav.gateway_nav.status, GatewayNavStatus::Idle);
+        assert_eq!(nav.gateway_nav.active_alerts, 0);
+
+        let port = free_loopback_port();
+        env.app
+            .update_gateway_settings(GatewaySettings {
+                enabled: true,
+                auto_start: false,
+                port,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap();
+        let nav = env.app.get_shell_navigation().unwrap();
+        assert_eq!(nav.gateway_nav.status, GatewayNavStatus::Ready);
+        assert_eq!(nav.gateway_nav.active_alerts, 0);
+
+        // Trigger a daily quota circuit breaker through the real proxy path.
+        insert_ai_registration(&env, "reg-nav", "task");
+        let provider = env
+            .app
+            .create_ai_provider(AiProviderInput::new(
+                "Primary",
+                "https://primary.example.test/v1",
+            ))
+            .unwrap();
+        env.app
+            .create_ai_model_route(ModelRouteInput {
+                alias: "fast".into(),
+                enabled: true,
+                targets: vec![ModelTarget {
+                    provider_id: provider.id.clone(),
+                    model: "gpt-4o-mini".into(),
+                }],
+            })
+            .unwrap();
+        let mut policy = ScriptAiPolicy::disabled("reg-nav");
+        policy.enabled = true;
+        policy.default_model = Some("fast".into());
+        policy.allowed_models = vec!["fast".into()];
+        policy.daily_request_limit = 1;
+        env.app.save_script_ai_policy(policy).unwrap();
+        let token = env
+            .app
+            .ai_gateway()
+            .issue_run_token("reg-nav", "run-nav")
+            .unwrap()
+            .token;
+        let request = json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "nav circuit"}]
+        });
+        env.transport.push(Ok(ai_ok_reply("first")));
+        assert_eq!(
+            env.app
+                .ai_gateway()
+                .proxy_chat_completion(&token, request.clone())
+                .status_code,
+            200
+        );
+        assert_eq!(
+            env.app
+                .ai_gateway()
+                .proxy_chat_completion(&token, request)
+                .status_code,
+            429
+        );
+        let nav = env.app.get_shell_navigation().unwrap();
+        assert_eq!(nav.gateway_nav.status, GatewayNavStatus::Ready);
+        assert_eq!(nav.gateway_nav.active_alerts, 1);
+
+        // Bind failure reports the error status without pretending to listen.
+        env.app.stop_gateway().unwrap();
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let error = env
+            .app
+            .update_gateway_settings(GatewaySettings {
+                enabled: true,
+                auto_start: false,
+                port,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap_err();
+        assert_eq!(error.detail.as_deref(), Some("gateway_bind_failed"));
+        let nav = env.app.get_shell_navigation().unwrap();
+        assert_eq!(nav.gateway_nav.status, GatewayNavStatus::Error);
+        assert_eq!(nav.gateway_nav.active_alerts, 1);
+        drop(occupied);
+    }
+
+    #[test]
+    fn get_gateway_usage_summary_aggregates_today_and_quota_limits() {
+        let env = TestEnv::new("gateway-usage-cmd");
+        insert_ai_registration(&env, "reg-usage", "task");
+        let provider = env
+            .app
+            .create_ai_provider(AiProviderInput::new(
+                "Primary",
+                "https://primary.example.test/v1",
+            ))
+            .unwrap();
+        env.app
+            .create_ai_model_route(ModelRouteInput {
+                alias: "fast".into(),
+                enabled: true,
+                targets: vec![ModelTarget {
+                    provider_id: provider.id.clone(),
+                    model: "gpt-4o-mini".into(),
+                }],
+            })
+            .unwrap();
+        let mut policy = ScriptAiPolicy::disabled("reg-usage");
+        policy.enabled = true;
+        policy.default_model = Some("fast".into());
+        policy.allowed_models = vec!["fast".into()];
+        policy.daily_request_limit = 4;
+        policy.daily_token_limit = 10_000;
+        policy.max_tokens_per_request = 128;
+        env.app.save_script_ai_policy(policy).unwrap();
+        let mut caller_input = ExternalCallerInput::new("QQ Bot");
+        caller_input.allowed_models = vec!["fast".into()];
+        caller_input.default_model = Some("fast".into());
+        caller_input.daily_request_limit = 9;
+        caller_input.daily_token_limit = 0;
+        let caller = env.app.create_external_caller(caller_input).unwrap();
+
+        let run_token = env
+            .app
+            .ai_gateway()
+            .issue_run_token("reg-usage", "run-usage")
+            .unwrap()
+            .token;
+        let request = json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "usage test"}]
+        });
+        env.transport.push(Ok(ai_ok_reply("ok")));
+        assert_eq!(
+            env.app
+                .ai_gateway()
+                .proxy_chat_completion(&run_token, request.clone())
+                .status_code,
+            200
+        );
+        // Forwarded upstream error still counts as a request and an error.
+        env.transport.push(Ok(crate::infrastructure::channels::HttpResponse {
+            status: 400,
+            body: json!({"error": {"message": "bad upstream"}}).to_string(),
+        }));
+        assert_eq!(
+            env.app
+                .ai_gateway()
+                .proxy_chat_completion(&run_token, request.clone())
+                .status_code,
+            400
+        );
+        env.transport.push(Ok(ai_ok_reply("caller ok")));
+        assert_eq!(
+            env.app
+                .ai_gateway()
+                .proxy_chat_completion(&caller.token, request)
+                .status_code,
+            200
+        );
+
+        let summary = env.app.get_gateway_usage_summary().unwrap();
+        assert_eq!(
+            summary.date,
+            t0().with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()
+        );
+        assert_eq!(summary.total_requests, 3);
+        assert_eq!(summary.error_requests, 1);
+        assert_eq!(summary.total_input_tokens, 6);
+        assert_eq!(summary.total_output_tokens, 8);
+        assert_eq!(summary.principals.len(), 2);
+        let task = summary
+            .principals
+            .iter()
+            .find(|principal| principal.principal_id == "reg-usage")
+            .unwrap();
+        assert_eq!(task.principal_name.as_deref(), Some("reg-usage"));
+        assert_eq!(task.requests, 2);
+        assert_eq!(task.input_tokens, 3);
+        assert_eq!(task.output_tokens, 4);
+        assert_eq!(task.daily_request_limit, Some(4));
+        assert_eq!(task.daily_token_limit, Some(10_000));
+        let caller_usage = summary
+            .principals
+            .iter()
+            .find(|principal| principal.principal_id == caller.caller.id)
+            .unwrap();
+        assert_eq!(caller_usage.principal_name.as_deref(), Some("QQ Bot"));
+        assert_eq!(caller_usage.requests, 1);
+        assert_eq!(caller_usage.input_tokens, 3);
+        assert_eq!(caller_usage.output_tokens, 4);
+        assert_eq!(caller_usage.daily_request_limit, Some(9));
+        assert_eq!(caller_usage.daily_token_limit, None);
+
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["totalRequests"], 3);
+        assert_eq!(json["errorRequests"], 1);
+        assert_eq!(json["totalInputTokens"], 6);
+        let task_json = json["principals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|principal| principal["principalId"] == "reg-usage")
+            .unwrap();
+        assert_eq!(task_json["dailyRequestLimit"], 4);
+        assert_eq!(task_json["dailyTokenLimit"], 10_000);
     }
 
     #[test]

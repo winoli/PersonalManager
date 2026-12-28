@@ -424,6 +424,32 @@ pub struct GatewayStatus {
     pub bind_error: Option<String>,
 }
 
+/// Per-principal usage for the current local natural day (doc/04 §4.10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayPrincipalUsage {
+    pub principal_id: String,
+    pub principal_name: Option<String>,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// `None` when unlimited or no quota policy is configured.
+    pub daily_request_limit: Option<u64>,
+    pub daily_token_limit: Option<u64>,
+}
+
+/// Today's forwarded request and token totals plus per-principal quota usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayUsageSummary {
+    pub date: String,
+    pub total_requests: u64,
+    pub error_requests: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub principals: Vec<GatewayPrincipalUsage>,
+}
+
 // ---------------------------------------------------------------------------
 // Providers / routes / policies
 // ---------------------------------------------------------------------------
@@ -3491,6 +3517,121 @@ impl AiGateway {
         rows.iter().map(audit_from_row).collect()
     }
 
+    // -- Usage summary -----------------------------------------------------
+
+    /// Aggregates the current local natural day's forwarded requests
+    /// (`entry_type = 'ai_proxy'` with an upstream provider; both successful
+    /// and upstream-failed forwards are counted) from `gateway_audit_ledger`.
+    /// Quota limits come from `script_ai_policies` / `external_callers`; a
+    /// configured limit of `0` means unlimited and maps to `None`.
+    pub fn usage_summary(&self) -> Result<GatewayUsageSummary, AiGatewayError> {
+        let now = self.inner.clock.now();
+        let (date, day_start, day_end) = local_day_info(now);
+        let rows = self.inner.db.read_json(
+            "SELECT principal_type AS principal_type, principal_id AS principal_id,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0)
+                        AS error_requests,
+                    COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
+                    COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens
+             FROM gateway_audit_ledger
+             WHERE entry_type = 'ai_proxy' AND upstream_provider IS NOT NULL
+               AND created_at >= ?1 AND created_at < ?2
+             GROUP BY principal_type, principal_id
+             ORDER BY principal_id",
+            &[&day_start, &day_end],
+        )?;
+
+        let caller_rows = self.inner.db.read_json(
+            "SELECT id, name, daily_request_limit, daily_token_limit
+             FROM external_callers",
+            &[],
+        )?;
+        let mut callers: HashMap<String, (String, Option<u64>, Option<u64>)> = HashMap::new();
+        for row in &caller_rows {
+            callers.insert(
+                row_text(row, "id"),
+                (
+                    row_text(row, "name"),
+                    positive_limit(row_i64(row, "daily_request_limit")),
+                    positive_limit(row_i64(row, "daily_token_limit")),
+                ),
+            );
+        }
+        let script_rows = self.inner.db.read_json(
+            "SELECT r.id AS id, r.name AS name,
+                    p.daily_request_limit AS daily_request_limit,
+                    p.daily_token_limit AS daily_token_limit
+             FROM registered_scripts r
+             LEFT JOIN script_ai_policies p ON p.registration_id = r.id",
+            &[],
+        )?;
+        let mut scripts: HashMap<String, (String, Option<u64>, Option<u64>)> = HashMap::new();
+        for row in &script_rows {
+            scripts.insert(
+                row_text(row, "id"),
+                (
+                    row_text(row, "name"),
+                    positive_limit(row_i64(row, "daily_request_limit")),
+                    positive_limit(row_i64(row, "daily_token_limit")),
+                ),
+            );
+        }
+
+        let mut principals = Vec::with_capacity(rows.len());
+        let mut total_requests = 0u64;
+        let mut error_requests = 0u64;
+        let mut total_input_tokens = 0u64;
+        let mut total_output_tokens = 0u64;
+        for row in &rows {
+            let principal_type = row_text(row, "principal_type");
+            let principal_id = row_text(row, "principal_id");
+            let requests = row_i64(row, "requests").max(0) as u64;
+            let errors = row_i64(row, "error_requests").max(0) as u64;
+            let input_tokens = row_i64(row, "input_tokens").max(0) as u64;
+            let output_tokens = row_i64(row, "output_tokens").max(0) as u64;
+            let (principal_name, daily_request_limit, daily_token_limit) = match principal_type
+                .as_str()
+            {
+                "external_caller" => callers
+                    .get(&principal_id)
+                    .map(|(name, request_limit, token_limit)| {
+                        (Some(name.clone()), *request_limit, *token_limit)
+                    })
+                    .unwrap_or((None, None, None)),
+                "run_scoped_script" | "plugin" => scripts
+                    .get(&principal_id)
+                    .map(|(name, request_limit, token_limit)| {
+                        (Some(name.clone()), *request_limit, *token_limit)
+                    })
+                    .unwrap_or((None, None, None)),
+                _ => (None, None, None),
+            };
+            total_requests = total_requests.saturating_add(requests);
+            error_requests = error_requests.saturating_add(errors);
+            total_input_tokens = total_input_tokens.saturating_add(input_tokens);
+            total_output_tokens = total_output_tokens.saturating_add(output_tokens);
+            principals.push(GatewayPrincipalUsage {
+                principal_id,
+                principal_name,
+                requests,
+                input_tokens,
+                output_tokens,
+                daily_request_limit,
+                daily_token_limit,
+            });
+        }
+        principals.sort_by(|left, right| left.principal_id.cmp(&right.principal_id));
+        Ok(GatewayUsageSummary {
+            date,
+            total_requests,
+            error_requests,
+            total_input_tokens,
+            total_output_tokens,
+            principals,
+        })
+    }
+
     // -- Circuit state -----------------------------------------------------
 
     fn load_circuit_state(&self) -> Result<HashMap<String, CircuitEntry>, AiGatewayError> {
@@ -3687,6 +3828,10 @@ impl Drop for ConcurrencyGuard {
 
 fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn positive_limit(value: i64) -> Option<u64> {
+    (value > 0).then_some(value as u64)
 }
 
 fn daily_usage(
@@ -5540,5 +5685,193 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["fast", "smart"]);
         assert_eq!(gateway.list_models("bad").status_code, 401);
+    }
+
+    #[test]
+    fn usage_summary_aggregates_current_local_day_forwarded_requests_and_limits() {
+        let transport = ScriptedTransport::new();
+        let (gateway, clock, db) = setup(transport);
+        insert_registration(&db, "reg-task", "task");
+        insert_registration(&db, "reg-plugin", "plugin");
+        let mut task_policy = enable_policy(&gateway, "reg-task", vec!["fast"], 100);
+        task_policy.daily_request_limit = 5;
+        task_policy.daily_token_limit = 1000;
+        gateway.save_script_ai_policy(task_policy).unwrap();
+        let mut plugin_policy = ScriptAiPolicy::disabled("reg-plugin");
+        plugin_policy.enabled = true;
+        plugin_policy.allowed_models = vec!["fast".into()];
+        plugin_policy.default_model = Some("fast".into());
+        plugin_policy.daily_request_limit = 2;
+        plugin_policy.daily_token_limit = 0;
+        gateway.save_script_ai_policy(plugin_policy).unwrap();
+        let mut caller_input = ExternalCallerInput::new("QQ Bot");
+        caller_input.allowed_models = vec!["fast".into()];
+        caller_input.default_model = Some("fast".into());
+        caller_input.daily_request_limit = 7;
+        caller_input.daily_token_limit = 0;
+        let caller = gateway.create_external_caller(caller_input).unwrap();
+        let caller_id = caller.caller.id.clone();
+
+        let now = clock.now();
+        let (date, day_start, day_end) = local_day_info(now);
+        let day_start_dt = DateTime::parse_from_rfc3339(&day_start)
+            .unwrap()
+            .with_timezone(&Utc);
+        let day_end_dt = DateTime::parse_from_rfc3339(&day_end)
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = format_ts(day_start_dt + ChronoDuration::minutes(30));
+        let yesterday = format_ts(day_start_dt - ChronoDuration::minutes(30));
+        let tomorrow = format_ts(day_end_dt + ChronoDuration::minutes(30));
+
+        #[allow(clippy::too_many_arguments)]
+        let insert = |principal_type: AuditPrincipalType,
+                      principal_id: &str,
+                      entry_type: GatewayEntryType,
+                      upstream_provider: Option<&str>,
+                      input_tokens: Option<u64>,
+                      output_tokens: Option<u64>,
+                      status_code: u16,
+                      created_at: &str| {
+            insert_audit(
+                &db,
+                &AuditInsert {
+                    principal_type,
+                    principal_id,
+                    entry_type,
+                    action: "chat.completions",
+                    target_model: Some("fast"),
+                    target_registration_id: None,
+                    upstream_provider,
+                    upstream_model: None,
+                    duration_ms: Some(5),
+                    input_tokens,
+                    output_tokens,
+                    status_code,
+                    error_code: (status_code >= 400).then_some("upstream_error"),
+                    created_at,
+                },
+            )
+            .unwrap();
+        };
+
+        // Today: two forwarded task calls (one success, one upstream error),
+        // one plugin call and one external caller call all count as requests.
+        insert(
+            AuditPrincipalType::RunScopedScript,
+            "reg-task",
+            GatewayEntryType::AiProxy,
+            Some("Primary"),
+            Some(10),
+            Some(20),
+            200,
+            &today,
+        );
+        insert(
+            AuditPrincipalType::RunScopedScript,
+            "reg-task",
+            GatewayEntryType::AiProxy,
+            Some("Primary"),
+            Some(5),
+            Some(0),
+            502,
+            &today,
+        );
+        insert(
+            AuditPrincipalType::Plugin,
+            "reg-plugin",
+            GatewayEntryType::AiProxy,
+            Some("Primary"),
+            Some(7),
+            Some(8),
+            200,
+            &today,
+        );
+        insert(
+            AuditPrincipalType::ExternalCaller,
+            &caller_id,
+            GatewayEntryType::AiProxy,
+            Some("Primary"),
+            Some(3),
+            Some(4),
+            200,
+            &today,
+        );
+        // Rejected before forwarding and non-AI-proxy entries are excluded.
+        insert(
+            AuditPrincipalType::RunScopedScript,
+            "reg-task",
+            GatewayEntryType::AiProxy,
+            None,
+            Some(99),
+            Some(99),
+            403,
+            &today,
+        );
+        insert(
+            AuditPrincipalType::RunScopedScript,
+            "reg-task",
+            GatewayEntryType::HttpApi,
+            None,
+            Some(50),
+            Some(50),
+            200,
+            &today,
+        );
+        // Adjacent local days must not leak into today's totals.
+        insert(
+            AuditPrincipalType::RunScopedScript,
+            "reg-task",
+            GatewayEntryType::AiProxy,
+            Some("Primary"),
+            Some(100),
+            Some(100),
+            200,
+            &yesterday,
+        );
+        insert(
+            AuditPrincipalType::RunScopedScript,
+            "reg-task",
+            GatewayEntryType::AiProxy,
+            Some("Primary"),
+            Some(100),
+            Some(100),
+            200,
+            &tomorrow,
+        );
+
+        let summary = gateway.usage_summary().unwrap();
+        assert_eq!(summary.date, date);
+        assert_eq!(summary.total_requests, 4);
+        assert_eq!(summary.error_requests, 1);
+        assert_eq!(summary.total_input_tokens, 25);
+        assert_eq!(summary.total_output_tokens, 32);
+        assert_eq!(summary.principals.len(), 3);
+
+        let by_id = |id: &str| {
+            summary
+                .principals
+                .iter()
+                .find(|principal| principal.principal_id == id)
+                .unwrap_or_else(|| panic!("missing principal {id}"))
+        };
+        let task = by_id("reg-task");
+        assert_eq!(task.principal_name.as_deref(), Some("reg-task"));
+        assert_eq!(task.requests, 2);
+        assert_eq!(task.input_tokens, 15);
+        assert_eq!(task.output_tokens, 20);
+        assert_eq!(task.daily_request_limit, Some(5));
+        assert_eq!(task.daily_token_limit, Some(1000));
+        let plugin = by_id("reg-plugin");
+        assert_eq!(plugin.requests, 1);
+        assert_eq!(plugin.daily_request_limit, Some(2));
+        assert_eq!(plugin.daily_token_limit, None);
+        let caller_usage = by_id(&caller_id);
+        assert_eq!(caller_usage.principal_name.as_deref(), Some("QQ Bot"));
+        assert_eq!(caller_usage.requests, 1);
+        assert_eq!(caller_usage.input_tokens, 3);
+        assert_eq!(caller_usage.output_tokens, 4);
+        assert_eq!(caller_usage.daily_request_limit, Some(7));
+        assert_eq!(caller_usage.daily_token_limit, None);
     }
 }
