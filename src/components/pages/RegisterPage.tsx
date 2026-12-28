@@ -45,6 +45,14 @@ function readKindQuery(): string | null {
   return null
 }
 
+/** 从已移除记录页跳入时预填原扩展包目录（doc/04 §4.9）。 */
+function readDirectoryQuery(): string | null {
+  if (typeof window === 'undefined') return null
+  const value = new URLSearchParams(window.location.search).get('directory') ?? ''
+  const trimmed = value.trim()
+  return trimmed.length > 0 && trimmed.length <= 1024 ? trimmed : null
+}
+
 function precheckItems(precheck: PrecheckResult): KeyValueItem[] {
   return [
     { label: t('register.name'), value: precheck.name },
@@ -121,7 +129,7 @@ function receiptItems(receipt: RegisterPackageResult): KeyValueItem[] {
 }
 
 export function RegisterPage({ port, navigate, onRegistered }: RegisterPageProps) {
-  const [directory, setDirectory] = useState('')
+  const [directory, setDirectory] = useState(() => readDirectoryQuery() ?? '')
   const [displayName, setDisplayName] = useState('')
   const [directoryError, setDirectoryError] = useState<string | null>(null)
   const [checking, setChecking] = useState(false)

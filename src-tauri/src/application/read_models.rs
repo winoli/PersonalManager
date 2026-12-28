@@ -11,6 +11,9 @@
 
 #![allow(dead_code)]
 
+use crate::application::plugins::{
+    ContributionSlotView, ContributionsView, EnabledSlots, PluginSlotKind,
+};
 use crate::application::task_service::{ProgressInfo, StageInfo};
 use crate::domain::schedule::ScheduleSpec;
 use crate::domain::service_state::ServiceState;
@@ -763,15 +766,15 @@ impl ReadModels {
 
     pub fn shell_navigation(&self) -> Result<ShellNavigationSnapshot, ReadModelError> {
         let items = self.navigation_items()?;
+        let plugin_sidebar_entries = self.plugin_sidebar_entries()?;
         let (unread, latest) = self.notification_stats()?;
         let revision = self.db.current_revision()?;
         Ok(ShellNavigationSnapshot {
             revision,
             items,
-            // Plugin sidebar pages need manifest contributions storage + host
-            // (phase 4.2+); none exist yet.
-            plugin_sidebar_entries: Vec::new(),
-            // Local gateway is not implemented yet: honest idle placeholder.
+            plugin_sidebar_entries,
+            // Local gateway listener state is projected by the Tauri layer;
+            // the read model keeps an honest idle placeholder.
             gateway_nav: GatewayNavSummary {
                 status: GatewayNavStatus::Idle,
                 active_alerts: 0,
@@ -779,6 +782,118 @@ impl ReadModels {
             unread_notification_count: u32_from(unread),
             latest_notification_id: latest,
         })
+    }
+
+    fn plugin_contribution_rows(&self) -> Result<Vec<ReadRow>, ReadModelError> {
+        Ok(self.db.read_json(
+            "SELECT id, manifest_id, name, trusted, available, contributions_json,
+                    enabled_slots_json, widget_order_json
+             FROM registered_scripts
+             WHERE removed_at IS NULL AND contributions_json IS NOT NULL
+             ORDER BY name COLLATE NOCASE, id",
+            &[],
+        )?)
+    }
+
+    fn plugin_sidebar_entries(&self) -> Result<Vec<PluginSidebarEntry>, ReadModelError> {
+        let mut entries: Vec<(i64, String, String, usize, PluginSidebarEntry)> = Vec::new();
+        for row in self.plugin_contribution_rows()? {
+            let registration_id = text_or(&row, "id");
+            let name = text_or(&row, "name");
+            let trusted = flag(&row, "trusted");
+            let available = flag(&row, "available");
+            let Some(contributions) = opt_text(&row, "contributions_json")
+                .and_then(|raw| serde_json::from_str::<ContributionsView>(&raw).ok())
+            else {
+                continue;
+            };
+            let enabled = opt_text(&row, "enabled_slots_json")
+                .and_then(|raw| serde_json::from_str::<EnabledSlots>(&raw).ok());
+            for (index, slot) in contributions.sidebar_pages.iter().enumerate() {
+                if !slot_enabled(&enabled, PluginSlotKind::SidebarPages, &slot.id) {
+                    continue;
+                }
+                let title = slot
+                    .title
+                    .clone()
+                    .or_else(|| slot.label.clone())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| slot.id.clone());
+                let order = slot.order.map(i64::from);
+                entries.push((
+                    order.unwrap_or(0),
+                    name.to_lowercase(),
+                    registration_id.clone(),
+                    index,
+                    PluginSidebarEntry {
+                        registration_id: registration_id.clone(),
+                        view_id: slot.id.clone(),
+                        title,
+                        icon: slot.icon.clone(),
+                        order,
+                        available: trusted && available,
+                    },
+                ));
+            }
+        }
+        entries.sort_by(|left, right| {
+            (left.0, &left.1, &left.2, left.3).cmp(&(right.0, &right.1, &right.2, right.3))
+        });
+        Ok(entries.into_iter().map(|(_, _, _, _, entry)| entry).collect())
+    }
+
+    fn dashboard_widgets(&self) -> Result<Vec<Value>, ReadModelError> {
+        let mut widgets = Vec::new();
+        for row in self.plugin_contribution_rows()? {
+            if !flag(&row, "trusted") || !flag(&row, "available") {
+                continue;
+            }
+            let registration_id = text_or(&row, "id");
+            let manifest_id = text_or(&row, "manifest_id");
+            let plugin_name = text_or(&row, "name");
+            let Some(contributions) = opt_text(&row, "contributions_json")
+                .and_then(|raw| serde_json::from_str::<ContributionsView>(&raw).ok())
+            else {
+                continue;
+            };
+            let enabled = opt_text(&row, "enabled_slots_json")
+                .and_then(|raw| serde_json::from_str::<EnabledSlots>(&raw).ok());
+            let declared: Vec<&ContributionSlotView> =
+                contributions.dashboard_widgets.iter().collect();
+            let declared_ids: Vec<String> = declared.iter().map(|slot| slot.id.clone()).collect();
+            let mut ordered_ids = opt_text(&row, "widget_order_json")
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default();
+            ordered_ids.retain(|id| declared_ids.iter().any(|declared| declared == id));
+            for id in &declared_ids {
+                if !ordered_ids.contains(id) {
+                    ordered_ids.push(id.clone());
+                }
+            }
+            for id in ordered_ids {
+                let Some(slot) = declared.iter().find(|slot| slot.id == id) else {
+                    continue;
+                };
+                if !slot_enabled(&enabled, PluginSlotKind::DashboardWidgets, &slot.id) {
+                    continue;
+                }
+                widgets.push(serde_json::json!({
+                    "registrationId": registration_id,
+                    "manifestId": manifest_id,
+                    "pluginName": plugin_name,
+                    "slotId": slot.id,
+                    "title": slot.title.clone().or_else(|| slot.label.clone()).unwrap_or_else(|| slot.id.clone()),
+                    "size": slot.size,
+                    "renderer": slot.renderer,
+                    "source": slot.source,
+                    "entry": slot.entry,
+                    "actionId": slot.action_id,
+                    "refreshSeconds": slot.refresh_seconds,
+                    "available": true,
+                }));
+            }
+        }
+        Ok(widgets)
     }
 
     fn navigation_items(&self) -> Result<Vec<NavigationItem>, ReadModelError> {
@@ -951,6 +1066,7 @@ impl ReadModels {
         let services = self.dashboard_services()?;
         let next_scheduled = self.upcoming_schedules(10)?;
         let recent_activity = self.recent_activities(10, true)?;
+        let dashboard_widgets = self.dashboard_widgets()?;
         let revision = self.db.current_revision()?;
 
         let mut active_tasks = std::collections::HashSet::new();
@@ -982,7 +1098,7 @@ impl ReadModels {
             services,
             next_scheduled,
             recent_activity,
-            dashboard_widgets: Vec::new(),
+            dashboard_widgets,
         })
     }
 
@@ -2302,6 +2418,15 @@ fn upsert_setting_tx(
     Ok(())
 }
 
+fn slot_enabled(enabled: &Option<EnabledSlots>, kind: PluginSlotKind, slot_id: &str) -> bool {
+    match enabled {
+        Some(slots) => slots.is_enabled(kind, slot_id),
+        // Legacy rows without an enabled_slots_json snapshot follow the
+        // declared contribution list (same fallback as package_detail).
+        None => true,
+    }
+}
+
 fn manifest_inputs(manifest_json: Option<&str>) -> Vec<Value> {
     manifest_json
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -3340,5 +3465,192 @@ mod tests {
             models.execution_detail("missing").unwrap_err().code,
             ReadModelErrorCode::NotFound
         );
+    }
+
+    fn insert_plugin_row(
+        db: &Database,
+        id: &str,
+        manifest_id: &str,
+        name: &str,
+        contributions: Value,
+        enabled_slots: Value,
+        widget_order: Value,
+    ) {
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO registered_scripts
+                    (id, path, manifest_id, name, version, kind, manifest_json,
+                     trusted, available, contributions_json, permissions_json,
+                     enabled_slots_json, widget_order_json, authorized_targets_json,
+                     created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '1.0.0', 'plugin', NULL,
+                         1, 1, ?5, '[\"actions\"]', ?6, ?7, '[]',
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                params![
+                    id,
+                    format!("C:\\Plugins\\{id}"),
+                    manifest_id,
+                    name,
+                    contributions.to_string(),
+                    enabled_slots.to_string(),
+                    widget_order.to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn plugin_sidebar_entries_and_dashboard_widgets_resolve_enabled_slots_and_order() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let models = ReadModels::new(db.clone());
+        insert_plugin_row(
+            &db,
+            "p-alpha",
+            "home.example.alpha",
+            "Alpha",
+            json!({
+                "uiRoot": "ui",
+                "sidebarPages": [
+                    {"id": "a1", "title": "Alpha One", "icon": "sparkles", "order": 20,
+                     "renderer": "declarative", "actionId": "act"},
+                    {"id": "a2", "title": "Alpha Two", "order": 10,
+                     "renderer": "declarative", "actionId": "act"}
+                ],
+                "dashboardWidgets": [
+                    {"id": "w1", "title": "Widget One", "size": "sm",
+                     "renderer": "declarative", "actionId": "act", "refreshSeconds": 60},
+                    {"id": "w2", "title": "Widget Two", "size": "md",
+                     "renderer": "declarative", "actionId": "act"}
+                ]
+            }),
+            json!({
+                "sidebarPages": {"a1": true, "a2": true},
+                "dashboardWidgets": {"w1": true, "w2": true},
+                "detailTabs": {}, "detailActions": {}, "themes": {}
+            }),
+            json!(["w2", "w1"]),
+        );
+        insert_plugin_row(
+            &db,
+            "p-beta",
+            "home.example.beta",
+            "Beta",
+            json!({
+                "sidebarPages": [
+                    {"id": "b1", "title": "Beta One", "order": 15,
+                     "renderer": "declarative", "actionId": "act"},
+                    {"id": "b2", "title": "Beta Disabled", "order": 1,
+                     "renderer": "declarative", "actionId": "act"}
+                ],
+                "dashboardWidgets": [
+                    {"id": "bw1", "title": "Beta Widget", "size": "lg",
+                     "renderer": "declarative", "actionId": "act"},
+                    {"id": "bw2", "title": "Beta Disabled Widget", "size": "sm",
+                     "renderer": "declarative", "actionId": "act"}
+                ]
+            }),
+            json!({
+                "sidebarPages": {"b1": true, "b2": false},
+                "dashboardWidgets": {"bw1": true, "bw2": false},
+                "detailTabs": {}, "detailActions": {}, "themes": {}
+            }),
+            json!(["bw1", "bw2"]),
+        );
+        insert_plugin_row(
+            &db,
+            "p-removed",
+            "home.example.removed",
+            "Removed Plugin",
+            json!({"sidebarPages": [{"id": "r1", "title": "Removed", "renderer": "declarative", "actionId": "act"}]}),
+            json!({
+                "sidebarPages": {"r1": true},
+                "dashboardWidgets": {}, "detailTabs": {}, "detailActions": {}, "themes": {}
+            }),
+            json!([]),
+        );
+        insert_plugin_row(
+            &db,
+            "p-unavailable",
+            "home.example.unavailable",
+            "Unavailable Plugin",
+            json!({
+                "sidebarPages": [{"id": "u1", "title": "Unavailable Page", "order": 30,
+                                  "renderer": "declarative", "actionId": "act"}],
+                "dashboardWidgets": [{"id": "uw1", "title": "Unavailable Widget", "size": "sm",
+                                      "renderer": "declarative", "actionId": "act"}]
+            }),
+            json!({
+                "sidebarPages": {"u1": true},
+                "dashboardWidgets": {"uw1": true},
+                "detailTabs": {}, "detailActions": {}, "themes": {}
+            }),
+            json!(["uw1"]),
+        );
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "UPDATE registered_scripts SET removed_at = '2026-01-02T00:00:00.000Z'
+                 WHERE id = 'p-removed'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE registered_scripts SET available = 0 WHERE id = 'p-unavailable'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let navigation = models.shell_navigation().unwrap();
+        let entries = &navigation.plugin_sidebar_entries;
+        // Enabled pages from live registrations, sorted by order ascending.
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.registration_id.as_str(), entry.view_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("p-alpha", "a2"),
+                ("p-beta", "b1"),
+                ("p-alpha", "a1"),
+                ("p-unavailable", "u1"),
+            ]
+        );
+        assert_eq!(entries[0].title, "Alpha Two");
+        assert_eq!(entries[0].icon, None);
+        assert!(entries[0].available);
+        assert_eq!(entries[1].title, "Beta One");
+        assert_eq!(entries[2].icon.as_deref(), Some("sparkles"));
+        assert!(!entries[3].available);
+
+        let dashboard = models.dashboard().unwrap();
+        let widgets = &dashboard.dashboard_widgets;
+        assert_eq!(widgets.len(), 3);
+        let slots: Vec<(&str, &str)> = widgets
+            .iter()
+            .map(|widget| {
+                (
+                    widget["registrationId"].as_str().unwrap(),
+                    widget["slotId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        // Widget order follows widgetOrder per plugin; unavailable/disabled excluded.
+        assert_eq!(
+            slots,
+            vec![
+                ("p-alpha", "w2"),
+                ("p-alpha", "w1"),
+                ("p-beta", "bw1"),
+            ]
+        );
+        assert_eq!(widgets[0]["title"], "Widget Two");
+        assert_eq!(widgets[0]["size"], "md");
+        assert_eq!(widgets[0]["manifestId"], "home.example.alpha");
+        assert_eq!(widgets[0]["pluginName"], "Alpha");
+        assert_eq!(widgets[0]["available"], json!(true));
+        assert_eq!(widgets[1]["refreshSeconds"], 60);
+        assert_eq!(widgets[2]["size"], "lg");
     }
 }

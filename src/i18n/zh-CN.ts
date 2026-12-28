@@ -561,7 +561,7 @@ export const zhCN = {
   'task.resultsTruncated': '结果因额度限制未完整保留',
   'task.eventsTruncated': '仅显示前 {shown} 条事件（共 {total} 条）。',
   'task.notWiredTitle': '尚未接入的内容',
-  'task.notWiredBody': 'AI 网关访问策略、协议诊断、插件扩展标签与声明式结果区尚未接入；这里不会显示示例数据。',
+  'task.notWiredBody': 'AI 网关访问策略、插件扩展标签与声明式结果区尚未接入；协议警告字段已按后端返回接线，但后端暂未持久化，接入后自动显示。这里不会显示示例数据。',
   'task.policyTitle': '任务策略',
   'task.settingsLockedHint': '任务当前不可用或未确认信任，保存计划与策略会被后端拒绝。',
   'task.scheduleTitle': '计划',
@@ -620,7 +620,7 @@ export const zhCN = {
   'service.sessionExitCode': '退出码',
   'service.logTitle': '日志',
   'service.notWiredTitle': '尚未接入的内容',
-  'service.notWiredBody': 'AI 网关访问策略编辑、协议诊断、取消自动恢复、插件扩展标签与声明式结果区尚未接入；这里不会显示示例数据。',
+  'service.notWiredBody': 'AI 网关访问策略编辑、取消自动恢复、插件扩展标签与声明式结果区尚未接入；服务会话的协议警告数据通道见「协议诊断」区说明。这里不会显示示例数据。',
 
   // 概览
   'dashboard.loading': '正在读取概览…',
@@ -1598,6 +1598,7 @@ export const zhCN = {
   'plugin.manage.slot.detailActions': '详情动作',
   'plugin.manage.slot.themes': '配色主题',
   'plugin.manage.widgetOrder': '小组件排序',
+  'plugin.manage.runRowLabel': '动作运行 {runId}',
   'plugin.manage.moveUp': '上移',
   'plugin.manage.moveDown': '下移',
   'plugin.manage.permissions': '权限与挂载目标',
@@ -1650,6 +1651,49 @@ export const zhCN = {
   'appearance.pluginWarning': '插件主题提示：{message}',
   'appearance.fallback': '所选插件主题不可用，已回退到 {theme}；重新选择主题不会丢失当前页面或运行状态。',
   'appearance.contrastWarning': '此主题包含未通过 WCAG AA 的配色组合，仍可预览，但建议调整后再长期使用。',
+
+  // 协议诊断（doc/03 §21、doc/04 §15.3）
+  'protocol.title': '协议诊断',
+  'protocol.count': '{count} 条协议警告',
+  'protocol.emptyNotWired':
+    '当前没有协议警告记录。协议警告的持久化尚未在后端接入（doc/03 §21），接入后这里会自动显示真实警告，不会显示示例数据。',
+  'protocol.groupRun': '运行 {runId}',
+  'protocol.groupRunAttempt': '运行 {runId} · 尝试 {attempt}',
+  'protocol.groupUnknown': '未归属运行',
+  'protocol.expandRaw': '展开原始诊断载荷',
+  'protocol.collapseRaw': '收起原始诊断载荷',
+  'protocol.rawNote': '原始载荷来自后端诊断通道，不含脚本输入等敏感内容。',
+  'protocol.serviceNotWiredBody':
+    '服务会话暂未提供协议警告数据通道；后端接入后会在此显示真实警告（doc/03 §21），这里不会显示示例数据。',
+  'protocol.pluginNotWired': '插件动作运行列表尚未接入，无法展示协议警告。',
+  'protocol.pluginNoRuns': '此插件还没有动作运行记录，协议警告会随动作运行一并展示。',
+  'protocol.pluginEmpty': '登记的动作运行没有协议警告记录。',
+
+  // /history/removed/:registrationId 只读归档页（doc/04 §4.9、doc/01 §6.14）
+  'removed.loading': '正在读取归档记录…',
+  'removed.loadErrorTitle': '归档记录读取失败',
+  'removed.loadErrorBody': '无法读取登记项 {id} 的归档记录：{message}',
+  'removed.notFoundTitle': '没有找到归档记录',
+  'removed.notFoundBody':
+    '全局活动中没有登记项 {id} 的归档或历史记录。归档记录可能尚未生成，或登记项 ID 有误。',
+  'removed.snapshotTitle': '归档快照',
+  'removed.snapshotName': '显示名',
+  'removed.snapshotKind': '类型',
+  'removed.snapshotManifestId': 'Manifest ID',
+  'removed.snapshotArchivedAt': '归档时间',
+  'removed.snapshotClearKv': '归档时清理插件 KV',
+  'removed.snapshotMissing': '版本、扩展包路径等完整元数据需要归档快照读取命令，后端尚未提供；这里不显示推测数据。',
+  'removed.noArchiveActivity': '未找到归档事件，仅按登记项 ID 展示可读到的历史与活动。',
+  'removed.historyTitle': '历史摘要',
+  'removed.activityTitle': '归档原因与活动',
+  'removed.activityEmpty': '此登记项没有可展示的活动记录。',
+  'removed.registerTitle': '重新登记',
+  'removed.registerLead': '归档记录只读；如需恢复，请在登记向导重新登记原扩展包目录。',
+  'removed.registerAction': '去重新登记',
+  'removed.registerNote': '后端暂未提供归档目录读取，需在登记向导手动填写原扩展包目录。',
+  'removed.registerPrefilled': '已按归档记录预填目录，请在登记向导确认后重新预检。',
+  'removed.actionRunsTitle': '插件动作运行',
+  'removed.runWarnings': '{count} 条协议警告',
 } as const
 
 export type MessageKey = keyof typeof zhCN

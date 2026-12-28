@@ -12,6 +12,7 @@ import { ActivityPage } from '@/components/pages/ActivityPage'
 import { DashboardPage } from '@/components/pages/DashboardPage'
 import { GatewayPage } from '@/components/pages/GatewayPage'
 import { RegisterPage } from '@/components/pages/RegisterPage'
+import { RemovedArchivePage } from '@/components/pages/RemovedArchivePage'
 import { ServicePage } from '@/components/pages/ServicePage'
 import { TaskPage } from '@/components/pages/TaskPage'
 import type { PagesPort } from '@/components/pages/port'
@@ -338,6 +339,16 @@ export function App({ port = null, pagesPort = null, navigateEvents = null }: Ap
     )
   } else if (pagesPort && route.name === 'activity') {
     content = <ActivityPage port={pagesPort} navigate={navigate} refreshToken={pageRevision} />
+  } else if (pagesPort && route.name === 'removed') {
+    content = (
+      <RemovedArchivePage
+        key={route.registrationId}
+        port={pagesPort}
+        registrationId={route.registrationId}
+        navigate={navigate}
+        refreshToken={pageRevision}
+      />
+    )
   } else if (pagesPort && route.name === 'gateway') {
     content = (
       <GatewayPage

@@ -60,7 +60,7 @@ describe('4.4 服务详情页', () => {
     ).toBeInTheDocument()
     expect(screen.getByRole('heading', { level: 2, name: '策略' })).toBeInTheDocument()
     expect((screen.getByLabelText('重启退避（秒）') as HTMLInputElement).value).toBe('1, 2, 4')
-    expect(screen.getByText(/AI 网关访问策略编辑、协议诊断、取消自动恢复/)).toBeInTheDocument()
+    expect(screen.getByText(/AI 网关访问策略编辑、取消自动恢复/)).toBeInTheDocument()
     expect(port.getServiceDetail).toHaveBeenCalledWith('s1')
   })
 

@@ -2,11 +2,13 @@
 
 use crate::application::plugins::PluginHostService;
 use crate::infrastructure::db::Database;
+use crate::protocol::manifest_loader::{parse_manifest_bytes, HostSupport};
 use crate::protocol::path_resolver::{resolve_package_path, validate_local_drive_absolute_path};
 use crate::runtime::media_token::{
     MediaFileIdentity, MediaKind, MediaTokenSpec, MediaTokenStore, MEDIA_PROBE_BYTES,
     MEDIA_TOKEN_HEX_LEN,
 };
+use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +19,7 @@ pub const PM_MEDIA_SCHEME: &str = "pm-media";
 pub const PM_PLUGIN_HOST: &str = "pm-plugin.localhost";
 pub const PM_MEDIA_HOST: &str = "pm-media.localhost";
 pub const HOST_BRIDGE_PATH: &str = "/_host/pm-bridge.js";
-pub const HOST_BRIDGE_JS_PLACEHOLDER: &str = "/* pm-bridge.js placeholder (task 8.2) */\n";
+pub const HOST_BRIDGE_JS: &str = include_str!("../../../resources/pm-bridge.js");
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,19 +114,16 @@ impl MediaProtocol {
         let raw_path = Path::new(local_path);
         let canonical = match std::fs::canonicalize(raw_path) {
             Ok(path) => {
-                if !is_within_any(&path, &package_root, &allowed_roots) {
+                let inside_roots = is_within_any(&path, &package_root, &allowed_roots);
+                let owned_artifact = if inside_roots {
+                    true
+                } else {
+                    self.path_is_owned_artifact(registration_id, &path)?
+                };
+                if !owned_artifact {
                     return Err(media_error(
                         MediaResolveErrorCode::Forbidden,
                         "path is outside the allowed media roots",
-                    ));
-                }
-                let metadata = std::fs::metadata(&path).map_err(|_| {
-                    media_error(MediaResolveErrorCode::NotFound, "media file was not found")
-                })?;
-                if !metadata.is_file() {
-                    return Err(media_error(
-                        MediaResolveErrorCode::InvalidArgument,
-                        "media path must reference a file",
                     ));
                 }
                 path
@@ -142,7 +141,200 @@ impl MediaProtocol {
                 ));
             }
         };
-        let metadata = std::fs::metadata(&canonical).map_err(|_| {
+        self.issue_media_resolution(registration_id, &canonical)
+    }
+
+    /// `pm.media.resolveArtifact` (doc/03 §28.4): only the last attempt's
+    /// recorded single media file of an execution the caller may query, and
+    /// only inside the caller's explicit `allowedMediaRoots`.
+    pub fn resolve_artifact(
+        &self,
+        registration_id: &str,
+        execution_id: &str,
+        artifact_id: &str,
+    ) -> Result<MediaResolution, MediaResolveError> {
+        if execution_id.trim().is_empty() || artifact_id.trim().is_empty() {
+            return Err(media_error(
+                MediaResolveErrorCode::InvalidArgument,
+                "executionId and artifactId must be non-empty",
+            ));
+        }
+        let detail = PluginHostService::new(&self.db)
+            .package_detail(registration_id)
+            .map_err(|_| {
+                media_error(
+                    MediaResolveErrorCode::Forbidden,
+                    "registration is not an available plugin",
+                )
+            })?;
+        if detail.kind != "plugin" || !detail.trusted || !detail.available {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "registration is not an available plugin",
+            ));
+        }
+        if !detail
+            .permissions
+            .iter()
+            .any(|permission| permission == "media.read")
+        {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "media.read permission is required",
+            ));
+        }
+        if !detail
+            .permissions
+            .iter()
+            .any(|permission| permission == "capabilities")
+        {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "capabilities permission is required",
+            ));
+        }
+        if !self.plugin_has_bridge_preview(registration_id)? {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "bridge.preview capability is required",
+            ));
+        }
+
+        let execution_rows = self
+            .db
+            .read_json(
+                "SELECT t.registration_id AS target_registration_id,
+                        r.principal_type AS principal_type,
+                        r.principal_id AS principal_id
+                 FROM executions e
+                 JOIN task_definitions t ON t.id = e.task_id
+                 JOIN task_requests r ON r.id = e.request_id
+                 WHERE e.id = ?1",
+                &[&execution_id],
+            )
+            .map_err(|error| media_error(MediaResolveErrorCode::Internal, &error.to_string()))?;
+        let Some(execution) = execution_rows.first() else {
+            return Err(media_error(
+                MediaResolveErrorCode::NotFound,
+                "execution was not found",
+            ));
+        };
+        let target_registration_id = row_str(execution, "target_registration_id");
+        let principal_type = row_str(execution, "principal_type");
+        let principal_id = row_str(execution, "principal_id");
+
+        let grant_rows = self
+            .db
+            .read_json(
+                "SELECT can_read, can_trigger
+                 FROM caller_script_permissions
+                 WHERE principal_type = 'plugin' AND principal_id = ?1
+                   AND registration_id = ?2",
+                &[&registration_id, &target_registration_id],
+            )
+            .map_err(|error| media_error(MediaResolveErrorCode::Internal, &error.to_string()))?;
+        let (can_read, can_trigger) = grant_rows.first().map_or((false, false), |row| {
+            (
+                row.get("can_read").and_then(Value::as_i64).unwrap_or(0) != 0,
+                row.get("can_trigger").and_then(Value::as_i64).unwrap_or(0) != 0,
+            )
+        });
+        let own_run = principal_type == "plugin" && principal_id == registration_id;
+        if !can_read && !(can_trigger && own_run) {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "caller has no permission to query this execution",
+            ));
+        }
+
+        let artifact_rows = self
+            .db
+            .read_json(
+                "SELECT id, run_id, kind, path, available
+                 FROM artifacts
+                 WHERE id = ?1 AND execution_id = ?2",
+                &[&artifact_id, &execution_id],
+            )
+            .map_err(|error| media_error(MediaResolveErrorCode::Internal, &error.to_string()))?;
+        let Some(artifact) = artifact_rows.first() else {
+            return Err(media_error(
+                MediaResolveErrorCode::NotFound,
+                "artifact was not found",
+            ));
+        };
+        if row_str(artifact, "kind") != "file" {
+            return Err(media_error(
+                MediaResolveErrorCode::InvalidArgument,
+                "artifact must reference a file",
+            ));
+        }
+        if artifact.get("available").and_then(Value::as_i64).unwrap_or(0) == 0 {
+            return Err(media_error(
+                MediaResolveErrorCode::NotFound,
+                "artifact file is not available",
+            ));
+        }
+        let attempt_rows = self
+            .db
+            .read_json(
+                "SELECT id FROM attempts
+                 WHERE execution_id = ?1
+                 ORDER BY attempt_no DESC, id DESC LIMIT 1",
+                &[&execution_id],
+            )
+            .map_err(|error| media_error(MediaResolveErrorCode::Internal, &error.to_string()))?;
+        let last_attempt_id = attempt_rows
+            .first()
+            .map(|row| row_str(row, "id"))
+            .filter(|id| !id.is_empty());
+        let run_id = artifact
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(run_id) = run_id {
+            if last_attempt_id.as_deref() != Some(run_id.as_str()) {
+                return Err(media_error(
+                    MediaResolveErrorCode::NotFound,
+                    "artifact is not recorded for the last attempt",
+                ));
+            }
+        }
+
+        let raw_path = row_str(artifact, "path");
+        if validate_local_drive_absolute_path(&raw_path).is_err() {
+            return Err(media_error(
+                MediaResolveErrorCode::InvalidArgument,
+                "artifact path must be a local drive absolute path",
+            ));
+        }
+        let allowed = allowed_roots(&detail.allowed_media_roots);
+        if allowed.is_empty() {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "path is outside the allowed media roots",
+            ));
+        }
+        let canonical = std::fs::canonicalize(&raw_path).map_err(|_| {
+            media_error(MediaResolveErrorCode::NotFound, "media file was not found")
+        })?;
+        if !allowed
+            .iter()
+            .any(|root| path_is_within(root, &canonical))
+        {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "path is outside the allowed media roots",
+            ));
+        }
+        self.issue_media_resolution(registration_id, &canonical)
+    }
+
+    fn issue_media_resolution(
+        &self,
+        registration_id: &str,
+        canonical: &Path,
+    ) -> Result<MediaResolution, MediaResolveError> {
+        let metadata = std::fs::metadata(canonical).map_err(|_| {
             media_error(MediaResolveErrorCode::NotFound, "media file was not found")
         })?;
         if !metadata.is_file() {
@@ -151,13 +343,13 @@ impl MediaProtocol {
                 "media path must reference a file",
             ));
         }
-        let kind = MediaKind::from_extension(&canonical).ok_or_else(|| {
+        let kind = MediaKind::from_extension(canonical).ok_or_else(|| {
             media_error(
                 MediaResolveErrorCode::InvalidArgument,
                 "unsupported media extension",
             )
         })?;
-        let probe = read_probe(&canonical).map_err(|_| {
+        let probe = read_probe(canonical).map_err(|_| {
             media_error(MediaResolveErrorCode::NotFound, "media file cannot be read")
         })?;
         if !kind.matches_magic(&probe) {
@@ -170,7 +362,7 @@ impl MediaProtocol {
         let identity = MediaFileIdentity::from_metadata(&metadata);
         let issued = self.tokens.issue(MediaTokenSpec {
             registration_id: registration_id.to_string(),
-            path: canonical,
+            path: canonical.to_path_buf(),
             kind,
             size_bytes,
             identity,
@@ -180,6 +372,69 @@ impl MediaProtocol {
             mime_type: kind.mime_type().to_string(),
             size_bytes,
         })
+    }
+
+    fn plugin_has_bridge_preview(&self, registration_id: &str) -> Result<bool, MediaResolveError> {
+        let rows = self
+            .db
+            .read_json(
+                "SELECT manifest_json FROM registered_scripts WHERE id = ?1 AND removed_at IS NULL",
+                &[&registration_id],
+            )
+            .map_err(|error| media_error(MediaResolveErrorCode::Internal, &error.to_string()))?;
+        let Some(raw) = rows
+            .first()
+            .and_then(|row| row.get("manifest_json"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(false);
+        };
+        let manifest = parse_manifest_bytes(raw.as_bytes()).map_err(|_| {
+            media_error(MediaResolveErrorCode::Forbidden, "manifest snapshot is invalid")
+        })?;
+        let negotiated = manifest
+            .negotiate(&HostSupport::v1_3_default())
+            .map_err(|_| media_error(MediaResolveErrorCode::Forbidden, "manifest cannot be negotiated"))?;
+        Ok(negotiated.capabilities.iter().any(|capability| {
+            capability.name == "bridge.preview"
+                && capability.version.major == 1
+                && capability.version.minor >= 1
+        }))
+    }
+
+    fn path_is_owned_artifact(
+        &self,
+        registration_id: &str,
+        canonical: &Path,
+    ) -> Result<bool, MediaResolveError> {
+        let rows = self
+            .db
+            .read_json(
+                "SELECT a.path AS path
+                 FROM artifacts a
+                 JOIN executions e ON e.id = a.execution_id
+                 JOIN task_requests r ON r.id = e.request_id
+                 WHERE a.kind = 'file' AND a.available = 1
+                   AND r.principal_type = 'plugin' AND r.principal_id = ?1",
+                &[&registration_id],
+            )
+            .map_err(|error| media_error(MediaResolveErrorCode::Internal, &error.to_string()))?;
+        let target = path_components_lower(canonical);
+        for row in rows {
+            let Some(raw) = row.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_local_drive_absolute_path(raw).is_err() {
+                continue;
+            }
+            let Ok(candidate) = std::fs::canonicalize(raw) else {
+                continue;
+            };
+            if path_components_lower(&candidate) == target {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn handle_plugin(&self, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
@@ -317,7 +572,16 @@ impl MediaProtocol {
                 return empty_response(StatusCode::NOT_FOUND);
             }
         };
-        if !is_within_any(&canonical, &package_root, &allowed) {
+        let within_roots = is_within_any(&canonical, &package_root, &allowed);
+        let owned_artifact = if within_roots {
+            true
+        } else {
+            matches!(
+                self.path_is_owned_artifact(&entry.registration_id, &canonical),
+                Ok(true)
+            )
+        };
+        if !within_roots && !owned_artifact {
             self.tokens.revoke_token(token);
             return empty_response(StatusCode::FORBIDDEN);
         }
@@ -423,6 +687,13 @@ fn media_error(code: MediaResolveErrorCode, message: &str) -> MediaResolveError 
         code,
         message: message.to_string(),
     }
+}
+
+fn row_str(row: &crate::infrastructure::db::ReadRow, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn empty_response(status: StatusCode) -> Response<Vec<u8>> {
@@ -580,11 +851,11 @@ fn plugin_content_type(path: &Path) -> &'static str {
 }
 
 fn bridge_response(is_head: bool) -> Response<Vec<u8>> {
-    let content_length = HOST_BRIDGE_JS_PLACEHOLDER.len();
+    let content_length = HOST_BRIDGE_JS.len();
     let body = if is_head {
         Vec::new()
     } else {
-        HOST_BRIDGE_JS_PLACEHOLDER.as_bytes().to_vec()
+        HOST_BRIDGE_JS.as_bytes().to_vec()
     };
     Response::builder()
         .status(StatusCode::OK)
@@ -1109,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn host_bridge_route_is_served_without_registration_and_keeps_injection_point() {
+    fn host_bridge_route_serves_real_offline_bridge_script_within_limit() {
         let fx = Fixture::new();
         let response = fx.protocol.handle_plugin(&fx.plugin_request(HOST_BRIDGE_PATH));
         assert_eq!(response.status(), StatusCode::OK);
@@ -1117,12 +1388,34 @@ mod tests {
             header_str(&response, "content-type"),
             "text/javascript; charset=utf-8"
         );
-        assert_eq!(response.body().as_slice(), HOST_BRIDGE_JS_PLACEHOLDER.as_bytes());
+        assert_eq!(response.body().as_slice(), HOST_BRIDGE_JS.as_bytes());
         assert_eq!(header_str(&response, "access-control-allow-origin"), "*");
         assert_eq!(
             header_str(&response, "cross-origin-resource-policy"),
             "cross-origin"
         );
+        assert!(HOST_BRIDGE_JS.len() <= 128 * 1024);
+        assert!(!HOST_BRIDGE_JS.contains("placeholder"));
+        for needle in [
+            "window.pm",
+            "pm:host:init",
+            "pm:ready",
+            "pm:theme",
+            "pm:rpc",
+            "pm:rpc:result",
+            "pm:action.done",
+            "pm:action.error",
+            "PmBridgeError",
+            "data-theme-id",
+            "setProperty",
+            "media.resolveArtifact",
+        ] {
+            assert!(
+                HOST_BRIDGE_JS.contains(needle),
+                "pm-bridge.js must implement `{needle}`"
+            );
+        }
+        assert!(!HOST_BRIDGE_JS.contains("https://"));
         let head = fx.protocol.handle_plugin(&request(
             "HEAD",
             &format!("http://{PM_PLUGIN_HOST}{HOST_BRIDGE_PATH}"),
@@ -1130,6 +1423,8 @@ mod tests {
         ));
         assert_eq!(head.status(), StatusCode::OK);
         assert!(head.body().is_empty());
+        let declared: usize = header_str(&head, "content-length").parse().unwrap();
+        assert_eq!(declared, HOST_BRIDGE_JS.len());
     }
 
     #[cfg(windows)]
@@ -1719,5 +2014,528 @@ mod tests {
             .tokens()
             .lookup(&issued.token, &fx.registration_id)
             .is_err());
+    }
+
+    fn artifact_plugin_manifest(
+        id: &str,
+        permissions: &[&str],
+        optional_capabilities: &[&str],
+    ) -> Value {
+        let mut manifest = json!({
+            "manifestVersion": 2,
+            "protocolVersion": "1.2",
+            "id": id,
+            "name": format!("Plugin {id}"),
+            "version": "1.0.0",
+            "kind": "plugin",
+            "permissions": permissions,
+            "contributions": {
+                "uiRoot": "ui",
+                "sidebarPages": [{
+                    "id": "studio",
+                    "title": "Studio",
+                    "renderer": "iframe",
+                    "source": "package",
+                    "entry": "index.html"
+                }]
+            }
+        });
+        if !optional_capabilities.is_empty() {
+            manifest["optionalCapabilities"] = json!(optional_capabilities);
+        }
+        manifest
+    }
+
+    fn register_plugin_manifest(
+        db: &Arc<Database>,
+        label: &str,
+        manifest: Value,
+    ) -> (TempDir, String) {
+        let package = TempDir::new(label);
+        write_file(
+            &package.root,
+            "ui/index.html",
+            b"<!doctype html><html><body><script src=\"/_host/pm-bridge.js\"></script></body></html>",
+        );
+        write_file(
+            &package.root,
+            "manifest.json",
+            serde_json::to_string(&manifest).unwrap().as_bytes(),
+        );
+        let record = RegistrationService::new(db)
+            .register(RegisterRequest::new(&package.root).with_trust_confirmed(true))
+            .unwrap();
+        (package, record.id)
+    }
+
+    fn register_task_fixture(
+        db: &Arc<Database>,
+        label: &str,
+        manifest_id: &str,
+    ) -> (TempDir, String, String) {
+        let package = TempDir::new(label);
+        write_file(&package.root, "run.exe", b"");
+        let manifest = json!({
+            "manifestVersion": 1,
+            "protocolVersion": "1.0",
+            "id": manifest_id,
+            "name": format!("Task {manifest_id}"),
+            "version": "1.0.0",
+            "kind": "task",
+            "entry": {"executable": "./run.exe", "args": [], "workingDirectory": "."}
+        });
+        write_file(
+            &package.root,
+            "manifest.json",
+            serde_json::to_string(&manifest).unwrap().as_bytes(),
+        );
+        let record = RegistrationService::new(db)
+            .register(RegisterRequest::new(&package.root).with_trust_confirmed(true))
+            .unwrap();
+        (
+            package,
+            record.id,
+            record.task_definition_id.expect("task definition id"),
+        )
+    }
+
+    fn grant_plugin_read(db: &Arc<Database>, plugin_id: &str, target_id: &str) {
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO caller_script_permissions
+                     (principal_type, principal_id, registration_id, can_read, can_trigger,
+                      can_stop, created_at, updated_at)
+                 VALUES ('plugin', ?1, ?2, 1, 0, 0,
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                rusqlite::params![plugin_id, target_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_plugin_execution(
+        db: &Arc<Database>,
+        plugin_id: &str,
+        target_registration_id: &str,
+        task_definition_id: &str,
+        execution_id: &str,
+        attempts: &[(&str, i64)],
+        artifacts: &[(&str, &str, Option<&str>, &str, bool)],
+    ) {
+        let request_id = format!("req-{execution_id}");
+        let ts = "2026-01-01T00:00:00.000Z";
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO task_requests
+                     (id, registration_id, trigger_type, principal_type, principal_id,
+                      package_generation, inputs_digest, outcome, status, created_at, updated_at)
+                 VALUES (?1, ?2, 'plugin', 'plugin', ?3, 0, '{}', 'started', 'started', ?4, ?4)",
+                rusqlite::params![request_id, target_registration_id, plugin_id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO executions
+                     (id, task_id, request_id, state, attempt_count, started_at, finished_at,
+                      created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'succeeded', ?4, ?5, ?5, ?5, ?5)",
+                rusqlite::params![execution_id, task_definition_id, request_id, attempts.len() as i64, ts],
+            )?;
+            for (attempt_id, attempt_no) in attempts {
+                tx.execute(
+                    "INSERT INTO attempts
+                         (id, execution_id, attempt_no, state, started_at, finished_at,
+                          created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'succeeded', ?4, ?4, ?4, ?4)",
+                    rusqlite::params![attempt_id, execution_id, attempt_no, ts],
+                )?;
+            }
+            for (artifact_id, kind, run_id, path, available) in artifacts {
+                tx.execute(
+                    "INSERT INTO artifacts
+                         (id, execution_id, run_id, kind, path, label, available, truncated, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'Output', ?6, 0, ?7)",
+                    rusqlite::params![
+                        artifact_id,
+                        execution_id,
+                        run_id,
+                        kind,
+                        path,
+                        i64::from(*available),
+                        ts
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    struct ArtifactFixture {
+        _package: TempDir,
+        _task_package: TempDir,
+        allowed: TempDir,
+        outside: TempDir,
+        db: Arc<Database>,
+        protocol: MediaProtocol,
+        plugin_id: String,
+        target_id: String,
+        task_definition_id: String,
+        execution_id: String,
+        artifact_path: PathBuf,
+    }
+
+    impl ArtifactFixture {
+        fn new() -> Self {
+            let allowed = TempDir::new("artifact-allowed");
+            let outside = TempDir::new("artifact-outside");
+            let db = Arc::new(Database::open_in_memory().unwrap());
+            let (package, plugin_id) = register_plugin_manifest(
+                &db,
+                "artifact-plugin",
+                artifact_plugin_manifest(
+                    "home.example.artifact",
+                    &["media.read", "capabilities"],
+                    &["bridge.preview@1.1"],
+                ),
+            );
+            PluginHostService::new(&db)
+                .set_allowed_media_roots(&plugin_id, &[allowed.root.to_string_lossy().into_owned()])
+                .unwrap();
+            let (task_package, target_id, task_definition_id) =
+                register_task_fixture(&db, "artifact-task", "home.example.artifact-task");
+            grant_plugin_read(&db, &plugin_id, &target_id);
+            write_file(&allowed.root, "preview.png", &png_bytes(b"preview"));
+            let artifact_path = allowed.root.join("preview.png");
+            let execution_id = "exec-artifact".to_string();
+            seed_plugin_execution(
+                &db,
+                &plugin_id,
+                &target_id,
+                &task_definition_id,
+                &execution_id,
+                &[("run-artifact-1", 1)],
+                &[(
+                    "artifact-1",
+                    "file",
+                    Some("run-artifact-1"),
+                    artifact_path.to_string_lossy().as_ref(),
+                    true,
+                )],
+            );
+            let protocol = MediaProtocol::new(db.clone());
+            Self {
+                _package: package,
+                _task_package: task_package,
+                allowed,
+                outside,
+                db,
+                protocol,
+                plugin_id,
+                target_id,
+                task_definition_id,
+                execution_id,
+                artifact_path,
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_artifact_issues_scoped_media_url_for_last_attempt_file() {
+        let fx = ArtifactFixture::new();
+        let resolution = fx
+            .protocol
+            .resolve_artifact(&fx.plugin_id, &fx.execution_id, "artifact-1")
+            .unwrap();
+        assert!(resolution.url.starts_with("http://pm-media.localhost/"));
+        assert_eq!(resolution.mime_type, "image/png");
+        assert_eq!(
+            resolution.size_bytes,
+            fs::metadata(&fx.artifact_path).unwrap().len()
+        );
+        let token = token_from_url(&resolution.url);
+        let response = fx.protocol.handle_media(&media_request(&token));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body().as_slice(), png_bytes(b"preview").as_slice());
+        assert_eq!(
+            fx.protocol
+                .tokens()
+                .lookup(&token, &fx.plugin_id)
+                .unwrap()
+                .registration_id,
+            fx.plugin_id
+        );
+    }
+
+    #[test]
+    fn resolve_artifact_enforces_preview_query_permission_and_allowed_roots() {
+        let fx = ArtifactFixture::new();
+        let none = |code: MediaResolveErrorCode, result: Result<MediaResolution, MediaResolveError>| {
+            assert_eq!(result.unwrap_err().code, code);
+        };
+
+        // Artifact must belong to the execution and be the last attempt's file.
+        none(
+            MediaResolveErrorCode::NotFound,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, &fx.execution_id, "missing"),
+        );
+        seed_plugin_execution(
+            &fx.db,
+            &fx.plugin_id,
+            &fx.target_id,
+            &fx.task_definition_id,
+            "exec-old-attempt",
+            &[("run-old-1", 1), ("run-old-2", 2)],
+            &[(
+                "old-artifact",
+                "file",
+                Some("run-old-1"),
+                fx.artifact_path.to_string_lossy().as_ref(),
+                true,
+            )],
+        );
+        none(
+            MediaResolveErrorCode::NotFound,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, "exec-old-attempt", "old-artifact"),
+        );
+
+        // Directory artifacts and unavailable/missing files are rejected.
+        write_file(&fx.allowed.root, "dir/inside.png", &png_bytes(b"inside"));
+        seed_plugin_execution(
+            &fx.db,
+            &fx.plugin_id,
+            &fx.target_id,
+            &fx.task_definition_id,
+            "exec-kinds",
+            &[("run-kinds-1", 1)],
+            &[
+                (
+                    "dir-artifact",
+                    "directory",
+                    Some("run-kinds-1"),
+                    fx.allowed.root.join("dir").to_string_lossy().as_ref(),
+                    true,
+                ),
+                (
+                    "gone-artifact",
+                    "file",
+                    Some("run-kinds-1"),
+                    fx.allowed.root.join("gone.png").to_string_lossy().as_ref(),
+                    true,
+                ),
+                (
+                    "unavailable-artifact",
+                    "file",
+                    Some("run-kinds-1"),
+                    fx.artifact_path.to_string_lossy().as_ref(),
+                    false,
+                ),
+            ],
+        );
+        none(
+            MediaResolveErrorCode::InvalidArgument,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, "exec-kinds", "dir-artifact"),
+        );
+        none(
+            MediaResolveErrorCode::NotFound,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, "exec-kinds", "gone-artifact"),
+        );
+        none(
+            MediaResolveErrorCode::NotFound,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, "exec-kinds", "unavailable-artifact"),
+        );
+
+        // Artifacts must live in the caller's explicit allowedMediaRoots only;
+        // the package root and associated-less outside files are forbidden.
+        write_file(&fx.outside.root, "outside.png", &png_bytes(b"outside"));
+        seed_plugin_execution(
+            &fx.db,
+            &fx.plugin_id,
+            &fx.target_id,
+            &fx.task_definition_id,
+            "exec-roots",
+            &[("run-roots-1", 1)],
+            &[(
+                "outside-artifact",
+                "file",
+                Some("run-roots-1"),
+                fx.outside.root.join("outside.png").to_string_lossy().as_ref(),
+                true,
+            )],
+        );
+        none(
+            MediaResolveErrorCode::Forbidden,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, "exec-roots", "outside-artifact"),
+        );
+
+        // Extension and magic validation reuse the media whitelist.
+        write_file(&fx.allowed.root, "note.txt", b"not media");
+        write_file(&fx.allowed.root, "fake.png", &jpeg_bytes(b"jpeg-in-png"));
+        seed_plugin_execution(
+            &fx.db,
+            &fx.plugin_id,
+            &fx.target_id,
+            &fx.task_definition_id,
+            "exec-bad-media",
+            &[("run-bad-1", 1)],
+            &[
+                (
+                    "note-artifact",
+                    "file",
+                    Some("run-bad-1"),
+                    fx.allowed.root.join("note.txt").to_string_lossy().as_ref(),
+                    true,
+                ),
+                (
+                    "fake-artifact",
+                    "file",
+                    Some("run-bad-1"),
+                    fx.allowed.root.join("fake.png").to_string_lossy().as_ref(),
+                    true,
+                ),
+            ],
+        );
+        none(
+            MediaResolveErrorCode::InvalidArgument,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, "exec-bad-media", "note-artifact"),
+        );
+        none(
+            MediaResolveErrorCode::InvalidArgument,
+            fx.protocol
+                .resolve_artifact(&fx.plugin_id, "exec-bad-media", "fake-artifact"),
+        );
+
+        // Cross-plugin ownership/ACL: another plugin cannot resolve this execution.
+        let (_other_pkg, other_plugin) = register_plugin_manifest(
+            &fx.db,
+            "artifact-other",
+            artifact_plugin_manifest(
+                "home.example.artifact-other",
+                &["media.read", "capabilities"],
+                &["bridge.preview@1.1"],
+            ),
+        );
+        PluginHostService::new(&fx.db)
+            .set_allowed_media_roots(
+                &other_plugin,
+                &[fx.allowed.root.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        none(
+            MediaResolveErrorCode::Forbidden,
+            fx.protocol
+                .resolve_artifact(&other_plugin, &fx.execution_id, "artifact-1"),
+        );
+        none(
+            MediaResolveErrorCode::NotFound,
+            fx.protocol.resolve_artifact(
+                &other_plugin,
+                "exec-does-not-exist",
+                "artifact-1",
+            ),
+        );
+
+        // Missing capability/permission gates reject before any lookup.
+        let (_no_preview_pkg, no_preview) = register_plugin_manifest(
+            &fx.db,
+            "artifact-no-preview",
+            artifact_plugin_manifest(
+                "home.example.artifact-no-preview",
+                &["media.read", "capabilities"],
+                &[],
+            ),
+        );
+        none(
+            MediaResolveErrorCode::Forbidden,
+            fx.protocol
+                .resolve_artifact(&no_preview, &fx.execution_id, "artifact-1"),
+        );
+        let (_no_media_pkg, no_media) = register_plugin_manifest(
+            &fx.db,
+            "artifact-no-media",
+            artifact_plugin_manifest(
+                "home.example.artifact-no-media",
+                &["capabilities"],
+                &["bridge.preview@1.1"],
+            ),
+        );
+        none(
+            MediaResolveErrorCode::Forbidden,
+            fx.protocol
+                .resolve_artifact(&no_media, &fx.execution_id, "artifact-1"),
+        );
+        let (_no_caps_pkg, no_caps) = register_plugin_manifest(
+            &fx.db,
+            "artifact-no-caps",
+            artifact_plugin_manifest(
+                "home.example.artifact-no-caps",
+                &["media.read"],
+                &["bridge.preview@1.1"],
+            ),
+        );
+        none(
+            MediaResolveErrorCode::Forbidden,
+            fx.protocol
+                .resolve_artifact(&no_caps, &fx.execution_id, "artifact-1"),
+        );
+    }
+
+    #[test]
+    fn resolve_media_allows_associated_artifact_of_callers_own_run_only() {
+        let fx = ArtifactFixture::new();
+        // An associated artifact produced by the plugin's own task request is
+        // allowed even when it is outside the package/allowedMediaRoots.
+        write_file(&fx.outside.root, "own-output.png", &png_bytes(b"own"));
+        let own_path = fx.outside.root.join("own-output.png");
+        seed_plugin_execution(
+            &fx.db,
+            &fx.plugin_id,
+            &fx.target_id,
+            &fx.task_definition_id,
+            "exec-owned",
+            &[("run-owned-1", 1)],
+            &[(
+                "owned-artifact",
+                "file",
+                Some("run-owned-1"),
+                own_path.to_string_lossy().as_ref(),
+                true,
+            )],
+        );
+        let resolution = fx
+            .protocol
+            .resolve_media(&fx.plugin_id, &own_path.to_string_lossy())
+            .unwrap();
+        assert_eq!(resolution.mime_type, "image/png");
+        let token = token_from_url(&resolution.url);
+        assert_eq!(
+            fx.protocol.handle_media(&media_request(&token)).status(),
+            StatusCode::OK
+        );
+
+        // Another plugin without ownership cannot resolve the same file path.
+        let (_other_pkg, other_plugin) = register_plugin_manifest(
+            &fx.db,
+            "media-other",
+            artifact_plugin_manifest(
+                "home.example.media-other",
+                &["media.read"],
+                &[],
+            ),
+        );
+        assert_eq!(
+            fx.protocol
+                .resolve_media(&other_plugin, &own_path.to_string_lossy())
+                .unwrap_err()
+                .code,
+            MediaResolveErrorCode::Forbidden
+        );
     }
 }

@@ -378,6 +378,10 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
         />
       </Section>
 
+      <Section title={t('protocol.title')}>
+        <p className="pm-page__text">{t('protocol.serviceNotWiredBody')}</p>
+      </Section>
+
       <Section title={t('service.notWiredTitle')}>
         <p className="pm-page__text">{t('service.notWiredBody')}</p>
       </Section>

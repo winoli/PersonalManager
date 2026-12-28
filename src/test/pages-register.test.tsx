@@ -262,4 +262,11 @@ describe('4.6 脚本 / 插件登记向导', () => {
     deferred.resolve?.(registerResult())
     expect(await screen.findByText('已登记')).toBeInTheDocument()
   })
+
+  it('通过 ?directory= 查询参数预填扩展包目录（从已移除记录页跳入）', async () => {
+    const port = pagesPort()
+    renderRegister(port, basePort(), '/scripts/register?kind=task&directory=C%3A%5COrders')
+    const input = (await findDirectoryInput()) as HTMLInputElement
+    expect(input).toHaveValue('C:\\Orders')
+  })
 })
