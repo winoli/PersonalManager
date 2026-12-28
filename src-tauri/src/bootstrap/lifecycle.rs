@@ -868,6 +868,7 @@ struct LifecycleInner {
     navigation: Mutex<NavigationState>,
     scheduler_thread: Mutex<Option<BackgroundThread>>,
     activation_thread: Mutex<Option<BackgroundThread>>,
+    plugin_actions: Mutex<Option<Arc<crate::application::plugins::PluginActionManager>>>,
 }
 
 #[derive(Clone)]
@@ -1110,6 +1111,7 @@ impl Lifecycle {
                 }),
                 scheduler_thread: Mutex::new(None),
                 activation_thread: Mutex::new(None),
+                plugin_actions: Mutex::new(None),
             }),
         };
         if let Some(activation) = activation {
@@ -1197,6 +1199,19 @@ impl Lifecycle {
 
     pub fn gateway_http(&self) -> GatewayHttpServer {
         self.inner.gateway_http.clone()
+    }
+
+    /// Registers the plugin action registry so application shutdown can request
+    /// cooperative cancellation before run directories are scrubbed.
+    pub fn register_plugin_actions(
+        &self,
+        manager: Arc<crate::application::plugins::PluginActionManager>,
+    ) {
+        *self
+            .inner
+            .plugin_actions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(manager);
     }
 
     pub fn startup_report(&self) -> StartupReport {
@@ -1358,6 +1373,17 @@ impl Lifecycle {
         self.inner.gateway_http.shutdown();
         self.inner.tasks.begin_shutdown();
         self.inner.services.begin_shutdown();
+        // Stop plugin actions right after listeners close and before run
+        // directories are scrubbed (doc/02 §9.2, §14.5).
+        if let Some(manager) = self
+            .inner
+            .plugin_actions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            manager.request_shutdown();
+        }
 
         // 3. Stop scheduler/activation workers before draining.
         if let Some(thread) = self
@@ -2922,5 +2948,122 @@ mod tests {
         drop(first);
         let third = crate::platform::windows::WindowsSingleInstance::new(&dir);
         assert!(third.try_acquire_primary().unwrap());
+    }
+
+    struct CancelAwarePluginExecutor {
+        started: Mutex<Option<mpsc::Sender<()>>>,
+        observed_cancel: AtomicBool,
+    }
+
+    impl crate::application::plugins::PluginActionExecutor for CancelAwarePluginExecutor {
+        fn execute(
+            &self,
+            _job: crate::application::plugins::PluginActionJob,
+            control: Arc<crate::application::plugins::PluginActionControl>,
+        ) -> Result<
+            crate::application::plugins::PluginActionOutcome,
+            crate::application::plugins::PluginActionExecError,
+        > {
+            if let Some(sender) = self.started.lock().unwrap().as_ref() {
+                let _ = sender.send(());
+            }
+            loop {
+                if control.is_cancelled() {
+                    self.observed_cancel.store(true, Ordering::SeqCst);
+                    return Ok(crate::application::plugins::PluginActionOutcome::exited(0));
+                }
+                std::thread::sleep(StdDuration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_requests_plugin_action_cancel_before_run_scrubbing() {
+        let root = TempRoot::new("plugin-shutdown");
+        let data_dir = root.data_dir();
+        fs::create_dir_all(&data_dir).unwrap();
+        let plugin_pkg = TempPackage::with_manifest(
+            "shutdown-plugin",
+            serde_json::json!({
+                "manifestVersion": 1,
+                "protocolVersion": "1.2",
+                "id": "pm.test.lifecycle.shutdown-plugin",
+                "name": "Shutdown Plugin",
+                "version": "1.0.0",
+                "kind": "plugin",
+                "permissions": ["actions"],
+                "actions": [{"id": "act", "label": "Act", "executable": "./run.exe"}],
+                "contributions": {
+                    "sidebarPages": [{
+                        "id": "main",
+                        "title": "Main",
+                        "renderer": "declarative",
+                        "actionId": "act"
+                    }]
+                }
+            }),
+        );
+        let plugin_id;
+        {
+            let db = Database::open_file(&data_dir.join("app.db")).unwrap();
+            plugin_id = RegistrationService::new(&db)
+                .register(RegisterRequest::new(&plugin_pkg.root).with_trust_confirmed(true))
+                .unwrap()
+                .id;
+        }
+        let clock = Arc::new(TestClock::new(t0()));
+        let sink = FakeSink::new();
+        let executor = ScriptedExecutor::new();
+        let factory = FakeServiceFactory::new();
+        let bus = Arc::new(InstanceBus::default());
+        let comps = components(
+            clock,
+            Arc::new(FakeSingleInstance::new(bus)),
+            sink,
+            executor,
+            factory,
+            &data_dir,
+        );
+        let lifecycle = match Lifecycle::start(quiet_config(&data_dir), comps, None).unwrap() {
+            StartupOutcome::Started(lifecycle) => lifecycle,
+            other => panic!("expected started, got {other:?}"),
+        };
+        let (started_tx, started_rx) = mpsc::channel();
+        let plugin_executor = Arc::new(CancelAwarePluginExecutor {
+            started: Mutex::new(Some(started_tx)),
+            observed_cancel: AtomicBool::new(false),
+        });
+        let manager = Arc::new(
+            crate::application::plugins::PluginActionManager::with_executor(
+                lifecycle.database(),
+                data_dir.clone(),
+                plugin_executor.clone(),
+                17890,
+            ),
+        );
+        lifecycle.register_plugin_actions(manager.clone());
+        let run = manager
+            .start(
+                crate::application::plugins::StartPluginActionRequest::new(
+                    &plugin_id,
+                    "act",
+                    "sidebarPage:main",
+                ),
+            )
+            .unwrap();
+        started_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("plugin action started");
+        let _ = lifecycle.shutdown().unwrap();
+        wait_until("plugin action cooperative cancel observed", || {
+            plugin_executor
+                .observed_cancel
+                .load(Ordering::SeqCst)
+                .then_some(())
+        });
+        wait_until("plugin action run cancelled after shutdown", || {
+            let view = manager.get_run(&run.id).ok()?;
+            (view.state != crate::application::plugins::PluginActionState::Running).then_some(view)
+        });
     }
 }

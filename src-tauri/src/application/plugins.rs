@@ -11,6 +11,7 @@
 //! them rather than duplicating their state machines.
 #![allow(dead_code)]
 
+use crate::application::ai_gateway::AiGateway;
 use crate::application::plugin_kv::{self, KvUsage, PluginKvError, PluginKvErrorCode, PluginKvStore};
 use crate::application::registration_service::{
     insert_activity, now_rfc3339, RegistrationError, RegistrationErrorCode, RegistrationService,
@@ -22,7 +23,7 @@ use crate::protocol::context_builder::{
     build_environment, build_plugin_action_context, ActionInput, ContextBase, ContextPaths,
 };
 use crate::protocol::event_parser::{
-    ArtifactKind, EventContext, EventKind, EventParser, LineOutcome, ScriptKind,
+    ArtifactKind, EventContext, EventKind, EventParser, LineOutcome, ProtocolVersion, ScriptKind,
 };
 use crate::protocol::framer::FramedLine;
 use crate::protocol::manifest_loader::{
@@ -4527,6 +4528,7 @@ pub struct PluginActionManager {
     executor: Arc<dyn PluginActionExecutor>,
     controls: Arc<Mutex<HashMap<String, Arc<PluginActionControl>>>>,
     gateway_port: u16,
+    ai_gateway: Option<AiGateway>,
 }
 
 impl PluginActionManager {
@@ -4551,11 +4553,23 @@ impl PluginActionManager {
             executor,
             controls: Arc::new(Mutex::new(HashMap::new())),
             gateway_port,
+            ai_gateway: None,
         }
+    }
+
+    pub fn with_ai_gateway(mut self, gateway: AiGateway) -> Self {
+        self.ai_gateway = Some(gateway);
+        self
     }
 
     pub fn database(&self) -> Arc<Database> {
         self.db.clone()
+    }
+
+    fn revoke_run_gateway(&self, run_id: &str) {
+        if let Some(gateway) = &self.ai_gateway {
+            gateway.revoke_run(run_id);
+        }
     }
 
     pub fn list_runs(
@@ -4671,7 +4685,7 @@ impl PluginActionManager {
             })?),
             None => None,
         };
-        let base = ContextBase::new(
+        let mut base = ContextBase::new(
             env!("CARGO_PKG_VERSION"),
             registration_uuid,
             run_uuid,
@@ -4686,16 +4700,36 @@ impl PluginActionManager {
             ),
             10,
         );
+        if let Some(gateway) = &self.ai_gateway {
+            let manifest_allows = manifest.has_permission("ai.gateway")
+                && negotiated.core.at_least(ProtocolVersion::new(1, 2));
+            if let Some(prepared) =
+                gateway.prepare_run_gateway(&request.registration_id, &run_id, manifest_allows)
+            {
+                base = base.with_ai_gateway(prepared.context);
+            }
+        }
         let action_input = ActionInput::new(
             action.id.clone(),
             request.slot.clone(),
             request.payload.clone(),
         )
         .with_target_registration_id(target_uuid);
-        let context_value = build_plugin_action_context(&manifest, &negotiated, &base, &action_input)
-            .map_err(|error| PluginError::invalid(error.message))?;
-        let context_json = serde_json::to_string_pretty(&context_value)
-            .map_err(|error| PluginError::invalid(error.to_string()))?;
+        let context_value = match build_plugin_action_context(&manifest, &negotiated, &base, &action_input)
+        {
+            Ok(value) => value,
+            Err(error) => {
+                self.revoke_run_gateway(&run_id);
+                return Err(PluginError::invalid(error.message));
+            }
+        };
+        let context_json = match serde_json::to_string_pretty(&context_value) {
+            Ok(value) => value,
+            Err(error) => {
+                self.revoke_run_gateway(&run_id);
+                return Err(PluginError::invalid(error.to_string()));
+            }
+        };
         let environment = build_environment(&manifest, &negotiated, &base, "context.json");
         let environment = {
             let mut env_map = environment;
@@ -4811,6 +4845,7 @@ impl PluginActionManager {
             Ok(())
         });
         if let Err(error) = insert_result {
+            self.revoke_run_gateway(&run_id);
             return Err(match captured {
                 Some(error) => error,
                 None => PluginError::from_registration(error),
@@ -4837,6 +4872,7 @@ impl PluginActionManager {
         ) {
             Ok(Some(job)) => job,
             Ok(None) => {
+                self.revoke_run_gateway(&run_id);
                 let outcome = PluginActionOutcome::failed("failed to create action run files");
                 return self.finalize_run(
                     &run_id,
@@ -4846,6 +4882,7 @@ impl PluginActionManager {
                 );
             }
             Err(error) => {
+                self.revoke_run_gateway(&run_id);
                 let message = error.message.clone();
                 let outcome = PluginActionOutcome::failed(message);
                 let _ = self.finalize_run(
@@ -4865,6 +4902,7 @@ impl PluginActionManager {
         let manager_db = self.db.clone();
         let manager_executor = self.executor.clone();
         let manager_controls = self.controls.clone();
+        let manager_gateway = self.ai_gateway.clone();
         let thread_run_id = run_id.clone();
         let thread_started_at = started_at_text.clone();
         let started_instant = Instant::now();
@@ -4875,6 +4913,9 @@ impl PluginActionManager {
                     Ok(outcome) => outcome,
                     Err(error) => PluginActionOutcome::failed(error.message),
                 };
+                if let Some(gateway) = &manager_gateway {
+                    gateway.revoke_run(&thread_run_id);
+                }
                 let _ = job.context.scrub_and_remove();
                 let _ = fs::remove_file(&job.cancel_file);
                 let _ = fs::remove_dir(&job.run_dir);
@@ -4892,6 +4933,7 @@ impl PluginActionManager {
                 );
             });
         if let Err(error) = spawn_result {
+            self.revoke_run_gateway(&run_id);
             self.controls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4981,6 +5023,7 @@ impl PluginActionManager {
             .cloned();
         if let Some(control) = control {
             control.request_cancel(CancelReason::User);
+            self.revoke_run_gateway(run_id);
             Ok(self.get_run(run_id)?)
         } else {
             // A persisted running row without an in-process control belongs
@@ -4997,6 +5040,7 @@ impl PluginActionManager {
                 .map_err(|error| RegistrationError::storage(DbError::from(error)))?;
                 Ok(())
             });
+            self.revoke_run_gateway(run_id);
             self.get_run(run_id)
         }
     }
@@ -5038,18 +5082,25 @@ impl PluginActionManager {
                 if control.request_cancel(CancelReason::User) {
                     cancelled += 1;
                 }
+                self.revoke_run_gateway(&run_id);
             }
         }
         cancelled
     }
 
     pub fn request_shutdown(&self) {
-        let controls = self
-            .controls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for control in controls.values() {
-            control.request_cancel(CancelReason::Shutdown);
+        let run_ids: Vec<String> = {
+            let controls = self
+                .controls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for control in controls.values() {
+                control.request_cancel(CancelReason::Shutdown);
+            }
+            controls.keys().cloned().collect()
+        };
+        for run_id in run_ids {
+            self.revoke_run_gateway(&run_id);
         }
     }
 
@@ -5297,10 +5348,15 @@ pub fn validate_dev_ui_url(raw: &str, gateway_port: u16) -> Result<String, Plugi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::ai_gateway::{
+        AiGateway, GatewayEntryType, GatewaySettings, ScriptAiPolicy,
+    };
     use crate::application::service_service::{ServiceComponents, ServiceService};
     use crate::application::registration_service::{
         RegisterRequest, RegistrationService, ServicePolicy,
     };
+    use crate::infrastructure::channels::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+    use crate::platform::windows::credentials::{CredentialError, SecretProtector};
     use serde_json::json;
     use std::sync::Condvar;
     use std::sync::atomic::AtomicUsize;
@@ -5469,6 +5525,8 @@ mod tests {
         gate: Arc<(Mutex<bool>, Condvar)>,
         outcome: Mutex<PluginActionOutcome>,
         saw_payload: Mutex<Option<Value>>,
+        saw_environment: Mutex<Option<BTreeMap<String, String>>>,
+        saw_context: Mutex<Option<Value>>,
     }
 
     impl ControlledExecutor {
@@ -5478,6 +5536,8 @@ mod tests {
                 gate: Arc::new((Mutex::new(false), Condvar::new())),
                 outcome: Mutex::new(outcome),
                 saw_payload: Mutex::new(None),
+                saw_environment: Mutex::new(None),
+                saw_context: Mutex::new(None),
             })
         }
 
@@ -5500,10 +5560,12 @@ mod tests {
             job: PluginActionJob,
             control: Arc<PluginActionControl>,
         ) -> Result<PluginActionOutcome, PluginActionExecError> {
-            self.started.fetch_add(1, Ordering::SeqCst);
+            *self.saw_environment.lock().unwrap() = Some(job.environment.clone());
             if let Ok(context) = serde_json::from_str::<Value>(&job.context_json) {
                 *self.saw_payload.lock().unwrap() = context.get("action").cloned();
+                *self.saw_context.lock().unwrap() = Some(context);
             }
+            self.started.fetch_add(1, Ordering::SeqCst);
             // Prove the context file exists while the action runs.
             assert!(job.context.path().is_file());
             let (lock, cv) = &*self.gate;
@@ -6519,5 +6581,297 @@ mod tests {
             )
             .unwrap();
         assert_eq!(legacy[0]["n"].as_i64(), Some(0));
+    }
+
+    struct OfflineTransport;
+
+    impl HttpTransport for OfflineTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError::Other("offline test transport".to_string()))
+        }
+    }
+
+    struct PlainProtector;
+
+    impl SecretProtector for PlainProtector {
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+            Ok(plaintext.to_vec())
+        }
+
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CredentialError> {
+            Ok(ciphertext.to_vec())
+        }
+    }
+
+    fn plugin_test_gateway(db: &Arc<Database>, enabled: bool) -> AiGateway {
+        let gateway = AiGateway::new(
+            db.clone(),
+            Arc::new(crate::application::task_service::SystemClock),
+            Arc::new(OfflineTransport),
+            Arc::new(PlainProtector),
+        );
+        gateway
+            .update_gateway_settings(GatewaySettings {
+                enabled,
+                auto_start: false,
+                port: 18080,
+                listen_host: "127.0.0.1".to_string(),
+            })
+            .unwrap();
+        gateway
+    }
+
+    fn enable_plugin_ai_policy(gateway: &AiGateway, registration_id: &str) {
+        let mut policy = ScriptAiPolicy::disabled(registration_id);
+        policy.enabled = true;
+        policy.default_model = Some("fast".to_string());
+        policy.allowed_models = vec!["fast".to_string()];
+        gateway.save_script_ai_policy(policy).unwrap();
+    }
+
+    fn ai_plugin_manifest(id: &str, permissions: &[&str]) -> Value {
+        let mut manifest = base_plugin_manifest(id, "1.0.0");
+        manifest["permissions"] = json!(permissions);
+        manifest
+    }
+
+    fn start_ai_fixture(
+        db: &Arc<Database>,
+        label: &str,
+        id: &str,
+        permissions: &[&str],
+        gateway: AiGateway,
+    ) -> (
+        TempPackage,
+        TempPackage,
+        crate::application::registration_service::RegistrationRecord,
+        Arc<ControlledExecutor>,
+        PluginActionManager,
+    ) {
+        let pkg = plugin_package(id, "1.0.0", &ai_plugin_manifest(id, permissions));
+        let plugin = register(db, &pkg);
+        let data_dir = TempPackage::new(label);
+        let executor = ControlledExecutor::new(PluginActionOutcome::exited(0));
+        let manager = PluginActionManager::with_executor(
+            db.clone(),
+            data_dir.root.clone(),
+            executor.clone(),
+            17890,
+        )
+        .with_ai_gateway(gateway);
+        (pkg, data_dir, plugin, executor, manager)
+    }
+
+    #[test]
+    fn plugin_action_injects_run_scoped_ai_token_and_revokes_on_exit_and_cancel() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let data_dir = TempPackage::new("action-ai-data");
+        let pkg = plugin_package(
+            "home.example.ai",
+            "1.0.0",
+            &ai_plugin_manifest("home.example.ai", &["actions", "ai.gateway"]),
+        );
+        let plugin = register(&db, &pkg);
+        let gateway = plugin_test_gateway(&db, true);
+        enable_plugin_ai_policy(&gateway, &plugin.id);
+        let executor = ControlledExecutor::new(PluginActionOutcome::exited(0));
+        let manager = PluginActionManager::with_executor(
+            db.clone(),
+            data_dir.root.clone(),
+            executor.clone(),
+            17890,
+        )
+        .with_ai_gateway(gateway.clone());
+
+        let run = manager
+            .start(StartPluginActionRequest::new(
+                &plugin.id,
+                "act",
+                "sidebarPage:main",
+            ))
+            .unwrap();
+        wait_until(Duration::from_secs(3), || {
+            (executor.started_count() == 1).then_some(())
+        });
+        let environment = executor.saw_environment.lock().unwrap().clone().unwrap();
+        let token = environment
+            .get("PM_AI_TOKEN")
+            .cloned()
+            .expect("PM_AI_TOKEN must be injected for enabled policy + permission");
+        assert!(token.starts_with("pmai_"));
+        assert_eq!(
+            environment.get("PM_AI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:18080/v1")
+        );
+        assert_eq!(
+            environment.get("PM_AI_DEFAULT_MODEL").map(String::as_str),
+            Some("fast")
+        );
+        let context = executor.saw_context.lock().unwrap().clone().unwrap();
+        assert_eq!(context["aiGateway"]["baseUrl"], "http://127.0.0.1:18080/v1");
+        assert_eq!(context["aiGateway"]["allowedModels"], json!(["fast"]));
+        assert!(!context.to_string().contains(&token));
+        assert_eq!(gateway.active_run_token_count(), 1);
+        gateway
+            .authenticate_bearer(&token, GatewayEntryType::AiProxy)
+            .unwrap();
+
+        // Cooperative cancel revokes the run-scoped token as soon as it lands.
+        manager.cancel(&run.id).unwrap();
+        wait_until(Duration::from_secs(3), || {
+            (gateway.active_run_token_count() == 0).then_some(())
+        });
+        assert_eq!(
+            gateway
+                .authenticate_bearer(&token, GatewayEntryType::AiProxy)
+                .unwrap_err()
+                .detail
+                .as_deref(),
+            Some("token_revoked")
+        );
+        let cancelled = wait_until(Duration::from_secs(3), || {
+            let view = manager.get_run(&run.id).ok()?;
+            (view.state != PluginActionState::Running).then_some(view)
+        });
+        assert_eq!(cancelled.state, PluginActionState::Cancelled);
+
+        // Normal completion also revokes its token.
+        executor.release();
+        let second = manager
+            .start(StartPluginActionRequest::new(
+                &plugin.id,
+                "act",
+                "sidebarPage:main",
+            ))
+            .unwrap();
+        let finished = wait_until(Duration::from_secs(3), || {
+            let view = manager.get_run(&second.id).ok()?;
+            (view.state != PluginActionState::Running).then_some(view)
+        });
+        assert_eq!(finished.state, PluginActionState::Succeeded);
+        wait_until(Duration::from_secs(3), || {
+            (gateway.active_run_token_count() == 0).then_some(())
+        });
+    }
+
+    #[test]
+    fn plugin_action_gateway_injection_requires_gateway_policy_and_manifest_permission() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        // Gateway disabled: manifest permission + enabled policy still inject nothing.
+        let disabled_gateway = plugin_test_gateway(&db, false);
+        let (_pkg_disabled, _data_disabled, plugin, executor, manager) = start_ai_fixture(
+            &db,
+            "ai-disabled",
+            "home.example.ai.disabled",
+            &["actions", "ai.gateway"],
+            disabled_gateway.clone(),
+        );
+        enable_plugin_ai_policy(&disabled_gateway, &plugin.id);
+        manager
+            .start(StartPluginActionRequest::new(
+                &plugin.id,
+                "act",
+                "sidebarPage:main",
+            ))
+            .unwrap();
+        wait_until(Duration::from_secs(3), || {
+            (executor.started_count() == 1).then_some(())
+        });
+        let env = executor.saw_environment.lock().unwrap().clone().unwrap();
+        assert!(!env.contains_key("PM_AI_TOKEN"));
+        assert!(!env.contains_key("PM_AI_BASE_URL"));
+        let ctx = executor.saw_context.lock().unwrap().clone().unwrap();
+        assert!(ctx.get("aiGateway").is_none());
+        executor.release();
+
+        // Missing ScriptAiPolicy: nothing injected.
+        let gateway = plugin_test_gateway(&db, true);
+        let (_pkg_no_policy, _data_no_policy, plugin, executor, manager) = start_ai_fixture(
+            &db,
+            "ai-no-policy",
+            "home.example.ai.no-policy",
+            &["actions", "ai.gateway"],
+            gateway.clone(),
+        );
+        manager
+            .start(StartPluginActionRequest::new(
+                &plugin.id,
+                "act",
+                "sidebarPage:main",
+            ))
+            .unwrap();
+        wait_until(Duration::from_secs(3), || {
+            (executor.started_count() == 1).then_some(())
+        });
+        assert!(!executor
+            .saw_environment
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains_key("PM_AI_TOKEN"));
+        executor.release();
+
+        // Manifest lacks ai.gateway permission: even with policy+gateway, no token.
+        let (_pkg_no_permission, _data_no_permission, plugin, executor, manager) = start_ai_fixture(
+            &db,
+            "ai-no-permission",
+            "home.example.ai.no-perm",
+            &["actions"],
+            gateway.clone(),
+        );
+        enable_plugin_ai_policy(&gateway, &plugin.id);
+        manager
+            .start(StartPluginActionRequest::new(
+                &plugin.id,
+                "act",
+                "sidebarPage:main",
+            ))
+            .unwrap();
+        wait_until(Duration::from_secs(3), || {
+            (executor.started_count() == 1).then_some(())
+        });
+        assert!(!executor
+            .saw_environment
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains_key("PM_AI_TOKEN"));
+        assert_eq!(gateway.active_run_token_count(), 0);
+        executor.release();
+    }
+
+    #[test]
+    fn plugin_action_request_shutdown_cancels_runs_and_revokes_tokens() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let gateway = plugin_test_gateway(&db, true);
+        let (_pkg, _data, plugin, executor, manager) = start_ai_fixture(
+            &db,
+            "ai-shutdown",
+            "home.example.ai.shutdown",
+            &["actions", "ai.gateway"],
+            gateway.clone(),
+        );
+        enable_plugin_ai_policy(&gateway, &plugin.id);
+        let run = manager
+            .start(StartPluginActionRequest::new(
+                &plugin.id,
+                "act",
+                "sidebarPage:main",
+            ))
+            .unwrap();
+        wait_until(Duration::from_secs(3), || {
+            (executor.started_count() == 1).then_some(())
+        });
+        assert_eq!(gateway.active_run_token_count(), 1);
+        manager.request_shutdown();
+        assert_eq!(gateway.active_run_token_count(), 0);
+        let cancelled = wait_until(Duration::from_secs(3), || {
+            let view = manager.get_run(&run.id).ok()?;
+            (view.state != PluginActionState::Running).then_some(view)
+        });
+        assert_eq!(cancelled.state, PluginActionState::Cancelled);
     }
 }

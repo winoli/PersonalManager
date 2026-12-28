@@ -59,6 +59,9 @@ use crate::application::task_service::{
     ExecutionSnapshot, SubmitRequest, TaskError, TaskErrorCode,
 };
 use crate::bootstrap::lifecycle::Lifecycle;
+use crate::interfaces::tauri::media_protocol::{
+    MediaProtocol, MediaResolution, MediaResolveError, MediaResolveErrorCode,
+};
 use crate::domain::schedule::ScheduleSpec;
 use crate::domain::service_state::ServiceState;
 use crate::infrastructure::db::DbError;
@@ -407,6 +410,18 @@ fn plugin_error_code_str(code: PluginErrorCode) -> String {
     }
 }
 
+impl From<MediaResolveError> for IpcError {
+    fn from(error: MediaResolveError) -> Self {
+        let code = match error.code {
+            MediaResolveErrorCode::InvalidArgument => IpcErrorCode::Validation,
+            MediaResolveErrorCode::Forbidden => IpcErrorCode::Forbidden,
+            MediaResolveErrorCode::NotFound => IpcErrorCode::NotFound,
+            MediaResolveErrorCode::Internal => IpcErrorCode::Internal,
+        };
+        Self::new(code, error.message).with_detail(error.code.as_str())
+    }
+}
+
 impl From<PluginError> for IpcError {
     fn from(error: PluginError) -> Self {
         let code = match error.code {
@@ -703,27 +718,45 @@ pub struct AppState {
     read_models: ReadModels,
     history: HistoryService,
     plugin_actions: std::sync::Arc<PluginActionManager>,
+    media_protocol: std::sync::Arc<MediaProtocol>,
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(lifecycle: Lifecycle, data_dir: PathBuf) -> Self {
+        let media_protocol = std::sync::Arc::new(MediaProtocol::new(lifecycle.database()));
+        Self::with_media_protocol(lifecycle, data_dir, media_protocol)
+    }
+
+    pub fn with_media_protocol(
+        lifecycle: Lifecycle,
+        data_dir: PathBuf,
+        media_protocol: std::sync::Arc<MediaProtocol>,
+    ) -> Self {
         let read_models = ReadModels::new(lifecycle.database());
         let history = HistoryService::new(lifecycle.database(), data_dir.clone());
-        let plugin_actions = std::sync::Arc::new(PluginActionManager::new(
-            lifecycle.database(),
-            data_dir,
-        ));
+        let plugin_actions = std::sync::Arc::new(
+            PluginActionManager::new(lifecycle.database(), data_dir)
+                .with_ai_gateway(lifecycle.ai_gateway()),
+        );
         let _ = plugin_actions.recover_interrupted_runs();
+        lifecycle.register_plugin_actions(plugin_actions.clone());
         Self {
             lifecycle,
             read_models,
             history,
             plugin_actions,
+            media_protocol,
         }
     }
 
     pub fn lifecycle(&self) -> &Lifecycle {
         &self.lifecycle
+    }
+
+    #[allow(dead_code)]
+    pub fn media_protocol(&self) -> std::sync::Arc<MediaProtocol> {
+        self.media_protocol.clone()
     }
 
     // -- Reads --------------------------------------------------------------
@@ -1372,6 +1405,27 @@ impl AppState {
         let db = self.lifecycle.database();
         PluginHostService::new(&db)
             .package_detail(registration_id)
+            .map_err(Into::into)
+    }
+
+    pub fn resolve_plugin_media(
+        &self,
+        registration_id: &str,
+        local_path: &str,
+    ) -> Result<MediaResolution, IpcError> {
+        self.media_protocol
+            .resolve_media(registration_id, local_path)
+            .map_err(Into::into)
+    }
+
+    pub fn resolve_plugin_media_artifact(
+        &self,
+        registration_id: &str,
+        execution_id: &str,
+        artifact_id: &str,
+    ) -> Result<MediaResolution, IpcError> {
+        self.media_protocol
+            .resolve_artifact(registration_id, execution_id, artifact_id)
             .map_err(Into::into)
     }
 
@@ -2435,6 +2489,31 @@ pub async fn get_plugin_package_detail(
 ) -> Result<PluginPackageDetail, IpcError> {
     run_blocking(state, move |app| {
         app.get_plugin_package_detail(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_plugin_media(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    local_path: String,
+) -> Result<MediaResolution, IpcError> {
+    run_blocking(state, move |app| {
+        app.resolve_plugin_media(&registration_id, &local_path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_plugin_media_artifact(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    execution_id: String,
+    artifact_id: String,
+) -> Result<MediaResolution, IpcError> {
+    run_blocking(state, move |app| {
+        app.resolve_plugin_media_artifact(&registration_id, &execution_id, &artifact_id)
     })
     .await
 }

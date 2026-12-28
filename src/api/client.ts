@@ -1537,6 +1537,12 @@ export interface PluginKvUsage {
   entries: number
 }
 
+export interface PluginResolvedMedia {
+  url: string
+  mimeType: string
+  sizeBytes: number
+}
+
 export interface PluginServiceDependency {
   manifestId: string
   minVersion?: string | null
@@ -1830,6 +1836,8 @@ export const IPC_COMMANDS = {
   registerPackage: 'register_package',
   archiveRegistration: 'archive_registration',
   getPluginPackageDetail: 'get_plugin_package_detail',
+  resolvePluginMedia: 'resolve_plugin_media',
+  resolvePluginMediaArtifact: 'resolve_plugin_media_artifact',
   setPluginSlotEnabled: 'set_plugin_slot_enabled',
   setPluginWidgetOrder: 'set_plugin_widget_order',
   setPluginPermissions: 'set_plugin_permissions',
@@ -2263,6 +2271,28 @@ export function getPluginPackageDetail(
 ): Promise<PluginPackageDetail> {
   return call<PluginPackageDetail>(IPC_COMMANDS.getPluginPackageDetail, {
     registrationId,
+  })
+}
+
+export function resolvePluginMedia(
+  registrationId: string,
+  localPath: string,
+): Promise<PluginResolvedMedia> {
+  return call<PluginResolvedMedia>(IPC_COMMANDS.resolvePluginMedia, {
+    registrationId,
+    localPath,
+  })
+}
+
+export function resolvePluginMediaArtifact(
+  registrationId: string,
+  executionId: string,
+  artifactId: string,
+): Promise<PluginResolvedMedia> {
+  return call<PluginResolvedMedia>(IPC_COMMANDS.resolvePluginMediaArtifact, {
+    registrationId,
+    executionId,
+    artifactId,
   })
 }
 

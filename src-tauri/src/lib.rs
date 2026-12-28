@@ -59,7 +59,11 @@ pub fn run() {
                 });
             },
         )
-        .manage(AppState::new(lifecycle, data_dir.clone()))
+        .manage(AppState::with_media_protocol(
+            lifecycle,
+            data_dir.clone(),
+            Arc::clone(&media_protocol),
+        ))
         .invoke_handler(tauri::generate_handler![
             commands::get_shell_navigation,
             commands::get_dashboard,
@@ -130,6 +134,8 @@ pub fn run() {
             commands::register_package,
             commands::archive_registration,
             commands::get_plugin_package_detail,
+            commands::resolve_plugin_media,
+            commands::resolve_plugin_media_artifact,
             commands::set_plugin_slot_enabled,
             commands::set_plugin_widget_order,
             commands::set_plugin_permissions,
