@@ -201,3 +201,80 @@ describe('声明式 ui.blocks（11 种块与安全边界）', () => {
     expect(container.querySelector('[data-ui-block="table"]')).toBeInTheDocument()
   })
 })
+
+describe('media-gallery 经 resolvePluginMedia 解析真实媒体（doc/03 §28.4）', () => {
+  const imageBlock = allBlocks[8]
+  const videoBlock = {
+    kind: 'media-gallery',
+    columns: 2,
+    items: [{ mediaType: 'video', path: 'D:\\Outputs\\b.mp4', label: '回放' }],
+  }
+
+  it('解析成功时以 pm-media URL 渲染 img/video，并携带真实 registrationId 与路径', async () => {
+    const port = pagesPort()
+    port.resolvePluginMedia = vi.fn().mockImplementation((_registrationId: string, localPath: string) =>
+      Promise.resolve({
+        url: `http://pm-media.localhost/token/${encodeURIComponent(localPath)}`,
+        mimeType: localPath.endsWith('.mp4') ? 'video/mp4' : 'image/png',
+        sizeBytes: 2048,
+      }),
+    )
+    const detail = pluginDetail({ permissions: ['media.read'] })
+    const { container } = render(
+      <DeclarativeBlockRenderer blocks={[imageBlock, videoBlock]} port={port} detail={detail} />,
+    )
+    await waitFor(() => expect(container.querySelector('img')).toHaveAttribute(
+      'src',
+      'http://pm-media.localhost/token/D%3A%5COutputs%5Ca.png',
+    ))
+    await waitFor(() => expect(container.querySelector('video')).toHaveAttribute(
+      'src',
+      'http://pm-media.localhost/token/D%3A%5COutputs%5Cb.mp4',
+    ))
+    expect(port.resolvePluginMedia).toHaveBeenCalledWith(detail.registrationId, 'D:\\Outputs\\a.png')
+    expect(port.resolvePluginMedia).toHaveBeenCalledWith(detail.registrationId, 'D:\\Outputs\\b.mp4')
+    expect(container.querySelector('.pm-declarative__mediaPlaceholder')).toBeNull()
+  })
+
+  it('解析失败时保持占位并原样展示后端错误原因，不伪造成功', async () => {
+    const port = pagesPort()
+    port.resolvePluginMedia = vi.fn().mockRejectedValue(
+      new Error('媒体读取被拒绝（forbidden）：路径越界，不在 allowedMediaRoots 内'),
+    )
+    const detail = pluginDetail({ permissions: ['media.read'] })
+    const { container } = render(
+      <DeclarativeBlockRenderer blocks={[imageBlock]} port={port} detail={detail} />,
+    )
+    await waitFor(() => expect(port.resolvePluginMedia).toHaveBeenCalled())
+    const placeholder = container.querySelector('.pm-declarative__mediaPlaceholder') as HTMLElement
+    expect(placeholder).not.toBeNull()
+    expect(placeholder.textContent).toContain('媒体读取失败')
+    expect(placeholder.textContent).toContain('forbidden')
+    expect(placeholder.textContent).toContain('路径越界')
+    expect(container.querySelector('img')).toBeNull()
+  })
+
+  it('未授 media.read 时阻止解析请求并显示权限占位', async () => {
+    const port = pagesPort()
+    port.resolvePluginMedia = vi.fn()
+    const detail = pluginDetail({ permissions: ['actions'] })
+    const { container } = render(
+      <DeclarativeBlockRenderer blocks={[imageBlock]} port={port} detail={detail} />,
+    )
+    await waitFor(() => expect(
+      container.querySelector('.pm-declarative__mediaPlaceholder')?.textContent,
+    ).toContain('未授予 media.read 权限'))
+    expect(port.resolvePluginMedia).not.toHaveBeenCalled()
+  })
+
+  it('端口缺少受控命令时诚实空态：媒体预览尚未接入', async () => {
+    const port = pagesPort()
+    const detail = pluginDetail({ permissions: ['media.read'] })
+    const { container } = render(
+      <DeclarativeBlockRenderer blocks={[imageBlock]} port={port} detail={detail} />,
+    )
+    await waitFor(() => expect(
+      container.querySelector('.pm-declarative__mediaPlaceholder')?.textContent,
+    ).toContain('媒体预览尚未接入'))
+  })
+})

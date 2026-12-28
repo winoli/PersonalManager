@@ -1039,6 +1039,14 @@ export interface ConfigImportPreviewItem {
   enabledSchedule?: boolean
   taskPolicy?: TaskPolicyDto
   servicePolicy?: ConfigServicePolicyDto
+  scheduledInputs?: Record<string, string | number | boolean>
+  aiPolicy?: ConfigAiPolicy
+  widgetOrder?: string[]
+  enabledSlots?: string[]
+  grantedPermissions?: ConfigPermission[]
+  authorizedTargets?: ConfigAuthorizedTarget[]
+  allowedMediaRoots?: string[]
+  grants?: ConfigGrant[]
   autoStartRequested: boolean
   requiresTrustConfirmation: boolean
   allowedDecisions: ConfigImportAction[]
@@ -1087,11 +1095,116 @@ export interface ConfigImportResult {
   suppressedAutoStart: string[]
 }
 
+export type ConfigPermission =
+  | 'actions'
+  | 'storage'
+  | 'notify'
+  | 'media.read'
+  | 'ai.gateway'
+  | 'capabilities'
+  | 'host.open'
+
+export interface ConfigNotificationChannel {
+  name: string
+  type: NotificationChannelType
+  enabled: boolean
+  params?: Record<string, string | number | boolean | null>
+  timeoutSeconds?: number
+  rateLimitPerMinute?: number
+  followQuietHours?: boolean
+  credentialsRedacted: true
+}
+
+export interface ConfigNotificationRoute {
+  name: string
+  enabled?: boolean
+  sortOrder?: number
+  sourceScope?: NotificationRouteSourceScope
+  sourceRegistrationManifestIds?: string[]
+  minLevel?: NotificationLevel
+  eventTypes?: string[]
+  channelNames: string[]
+}
+
+export interface ConfigAiProvider {
+  name: string
+  baseUrl: string
+  timeoutSeconds?: number
+  enabled?: boolean
+  models?: string[]
+  credentialsRedacted: true
+}
+
+export interface ConfigModelRouteTarget {
+  providerName: string
+  model: string
+  priority?: number
+}
+
+export interface ConfigModelRoute {
+  alias: string
+  enabled?: boolean
+  targets: ConfigModelRouteTarget[]
+}
+
+export interface ConfigExternalCaller {
+  name: string
+  enabled?: boolean
+  controlRpmLimit?: number
+  tokenPrefix?: string
+  defaultModel?: string
+  allowedModels?: string[]
+  maxConcurrentStreams?: number
+  rpmLimit?: number
+  dailyRequestLimit?: number
+  dailyTokenLimit?: number
+  maxTokensPerRequest?: number
+  credentialsRedacted: true
+}
+
+export interface ConfigAiPolicy {
+  enabled?: boolean
+  defaultModel?: string
+  allowedModels?: string[]
+  maxConcurrentStreams?: number
+  rpmLimit?: number
+  dailyRequestLimit?: number
+  dailyTokenLimit?: number
+  maxTokensPerRequest?: number
+}
+
+export interface ConfigAuthorizedTarget {
+  slotType: 'detailTab' | 'detailAction'
+  slotId: string
+  target: {
+    manifestIds?: string[]
+    kinds?: Array<'task' | 'service'>
+  }
+}
+
+export interface ConfigGrant {
+  principalType: PrincipalType
+  principalManifestId?: string
+  externalCallerName?: string
+  grants: {
+    read: boolean
+    trigger: boolean
+    stop: boolean
+  }
+}
+
 export interface ConfigExportSettings {
   theme: ThemePreference
   preferredLightTheme: BuiltInThemeId
   preferredDarkTheme: BuiltInThemeId
   density: Density
+  quietHours?: QuietHours
+  gateway?: GatewaySettings
+  notificationChannels?: ConfigNotificationChannel[]
+  notificationRoutes?: ConfigNotificationRoute[]
+  aiProviders?: ConfigAiProvider[]
+  modelRoutes?: ConfigModelRoute[]
+  externalCallers?: ConfigExternalCaller[]
   [key: string]: unknown
 }
 
@@ -1102,8 +1215,17 @@ export interface ConfigExportRegistration {
   kind: RegistrationKind
   enabledSchedule?: boolean
   schedule?: Record<string, unknown>
+  scheduledInputs?: Record<string, string | number | boolean>
   taskPolicy?: TaskPolicyDto
   servicePolicy?: ConfigServicePolicyDto
+  aiPolicy?: ConfigAiPolicy
+  widgetOrder?: string[]
+  enabledSlots?: string[]
+  grantedPermissions?: ConfigPermission[]
+  authorizedTargets?: ConfigAuthorizedTarget[]
+  allowedMediaRoots?: string[]
+  notificationRouteRefs?: string[]
+  grants?: ConfigGrant[]
   [key: string]: unknown
 }
 

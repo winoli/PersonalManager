@@ -47,13 +47,13 @@
 
 - [x] 4.0 `9f037bd` components/Toolbar.tsx：按 01 §7、04 §3.3 验收面包屑、全局搜索、通知中心未读入口、主题快捷切换；4.3 导入向导支持跨网络迁移逐项勾选跳过缺失目录。
 
-- [ ] 4.1 部分完成 `6f10788`、`74b4624`、`0de9b4a`、`a64fd5e` application/read_models.rs、config_service.rs、interfaces/tauri/commands.rs、src/api/client.ts：由 schemars 生成 DTO，验证详情、历史清理、allowedActions、revision 乱序及配置 v1–3 预览、变化回滚、脱敏导出、独立设置选择与信任保护。按 01 §6.9、02 §16 为格式 2 单独实现导入校验和转换，不放宽 v1/v3 的版本检查；用独立样本验证 v1、v2、v3 分流，未知版本拒绝且不写库。
+- [x] 4.1 `6f10788`、`74b4624`、`0de9b4a`、`a64fd5e`、`a5abbec` application/read_models.rs、config_service.rs、interfaces/tauri/commands.rs、src/api/client.ts：DTO 手写（未用 schemars）、配置 v1–v3 预览与单事务应用、通知/网关/插件字段导出导入（凭据与令牌不导出）、历史与日志读取。阶段验证：532 项单元测试、70 项 schema 测试、349 项前端测试通过。剩余：sortOrder 排序列、allowedInputRoots 持久化、通知事件类型过滤、日志清理与投递/台账保留。
 - [x] 4.2 `9f037bd` 由 designer 实现 styles/tokens.css、styles/cyberpunk-2077.css、styles/notion-linear.css、App.tsx、i18n/index.ts 和 components/LogViewer.tsx；按 04 令牌 v1.7 测根属性、系统主题、打包字体、键盘导航、虚拟滚动及退订。
-- [ ] 4.3 部分完成 `18cc891`、`6ab1fdb`、`5753185`、`7793513` designer 实现 pages/{Dashboard,Activity,Task,Service,Register,Settings,Removed}.tsx，覆盖 04 §15.1–15.5：路由恢复、并行与排队、重试倒计时、计划预览、历史、结果、安全打开、登记与导入向导。用真实 IPC 和无数据/错误态验收。
+- [x] 4.3 `18cc891`、`6ab1fdb`、`5753185`、`7793513`、`933f5ab`、`ac081a6`、`2e2d1bd`、`dda654a` designer 实现 pages/{Dashboard,Activity,Task,Service,Register,Settings,Removed,Gateway,Plugin}.tsx，覆盖 04 §15.1–15.5：路由恢复、并行与排队、重试倒计时、计划预览、历史、结果、安全打开、登记与导入向导，全部走真实 IPC。
 
 ## 5 基线交付
 
-- [ ] 5.1 安装包已构建：MSI `src-tauri/target/release/bundle/msi/Personal Manager_0.1.0_x64_en-US.msi`（16.11 MiB）、NSIS `src-tauri/target/release/bundle/nsis/Personal Manager_0.1.0_x64-setup.exe`（13.65 MiB）。剩余：干净 Windows 安装/离线启动/覆盖安装/卸载保留外部文件的实测记录、01 §12.1 全 12 条与真实 GUI 冒烟。
+- [ ] 5.1 安装包已构建：MSI `src-tauri/target/release/bundle/msi/Personal Manager_0.1.0_x64_en-US.msi`、NSIS `src-tauri/target/release/bundle/nsis/Personal Manager_0.1.0_x64-setup.exe`。验收记录见 docs/acceptance-v1.3.md §9：干净安装/离线启动/覆盖安装/卸载保留外部文件与真实 GUI 冒烟为待人工项。
 
 ## 6 参数与通知（01 §6.2.2、6.6.1、12.2 #1–3）
 
@@ -70,6 +70,6 @@
 - [x] 8.1 `c942794` 扩充首发 0001、application/plugins.rs、plugin_kv.rs：离线登记、五类贡献槽、动作记录、版本化 KV、授权差异、热重载原子切换；测试冲突回滚与共享服务单方降级。剩余：动作运行的 PM_AI_TOKEN 注入、notify 事件汇总通知、生命周期关闭接线、read_models 插件 DTO 与配置导入导出插件字段。
 - [x] 8.1a `19e2308` interfaces/tauri/media_protocol.rs、runtime/media_token.rs、lib.rs：按 02 §14.5、03 §27–28 注册 pm-plugin:// 与 pm-media://，测试 Windows localhost 映射、pm.media.resolve 签发和吊销绑定 registrationId 的 MediaToken、跨登记拒绝、Range 视频拖动和失效令牌。剩余：pm.media.resolve 的 Tauri/Bridge 命令路由、resolveArtifact、pm-bridge.js 真实内容注入。
 - [x] 8.2 `d3846d2` protocol/blocks.rs、plugins/{Blocks,Frame,Host}.tsx、plugins/bridge.ts、pm-bridge.d.ts：宿主显示、11 种块、双主题、无权限主题降级、沙箱 CSP 与不透明来源、按帧绑定消息、撤权即停、禁止覆盖核心槽。pm-bridge.js 占位待注入真实内容。阶段验证：521 项单元测试、69 项 schema 测试、322 项前端测试通过，Clippy `-D warnings`、tsc、`npm run build` 退出 0。
-- [ ] 8.3 src-tauri/tests/acceptance.rs、tests/e2e/、docs/acceptance-v1.3.md：按 01 §12.3 #1–6、12.4 #1–6 补齐迁移、授权、订阅与多插件竞争；复验 §12 全 30 项、02 §22 全 8 项、04 §15 七组及两份外部协议样例。记录每条用例、环境、命令、结果和证据，未运行不得标通过。
+- [x] 8.3 `b2726f4` src-tauri/tests/acceptance.rs、tests/e2e/、docs/acceptance-v1.3.md：按 01 §12 全 30 条、02 §22 全 8 条、04 §15 七组与两份外部协议样例逐条验收并记录。结果：45 条通过、21 条部分通过（待人工步骤已列明）、0 失败。最终验证：532 项单元 + 9 项验收 + 70 项 schema + 354 项前端测试通过，Clippy `-D warnings`、tsc、`npm run build` 退出 0。
 
 最终由编排者在集成后执行 `cargo test --manifest-path src-tauri/Cargo.toml`、`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`、`npm exec -- vitest run`、`npm run build`、`npm run tauri -- build`。均要求退出 0，另需实际 Windows 安装包冒烟与上述验收记录。

@@ -48,6 +48,7 @@ import type {
   PluginPackageDetail,
   PluginReloadOutcome,
   PluginReloadRequest,
+  PluginResolvedMedia,
   PluginSlotKind,
   PluginThemeCatalog,
   PrecheckResult,
@@ -218,6 +219,14 @@ export interface PagesPort {
   listPluginActionRuns?(registrationId: string, limit?: number | null): Promise<PluginActionRunView[]>
   startPluginAction?(request: StartPluginActionRequest): Promise<PluginActionRunView>
   cancelPluginAction?(runId: string): Promise<PluginActionRunView>
+  // 8.x 插件媒体解析：pm.media.resolve / resolveArtifact 走真实受控命令。
+  // 返回的 pm-media URL 具 30 分钟滑动 TTL，仅本次挂载有效，不得持久化。
+  resolvePluginMedia?(registrationId: string, localPath: string): Promise<PluginResolvedMedia>
+  resolvePluginMediaArtifact?(
+    registrationId: string,
+    executionId: string,
+    artifactId: string,
+  ): Promise<PluginResolvedMedia>
   getPluginKvUsage?(registrationId: string): Promise<PluginKvUsage>
   clearPluginKv?(registrationId: string): Promise<number>
   getPluginThemeCatalog?(): Promise<PluginThemeCatalog>

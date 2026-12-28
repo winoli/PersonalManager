@@ -59,6 +59,8 @@ const clientMocks = vi.hoisted(() => ({
   saveTaskSchedule: vi.fn(),
   setCallerScriptPermission: vi.fn(),
   setExternalCallerEnabled: vi.fn(),
+  resolvePluginMedia: vi.fn(),
+  resolvePluginMediaArtifact: vi.fn(),
   setTaskScheduleEnabled: vi.fn(),
   startService: vi.fn(),
   stopExecution: vi.fn(),
@@ -693,6 +695,19 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
     expect(clientMocks.getServiceDetail).toHaveBeenCalledTimes(1)
     expect(clientMocks.runTask).toHaveBeenCalledTimes(1)
     expect(clientMocks.getRunLogPage).toHaveBeenCalledTimes(1)
+  })
+
+  it('插件媒体解析方法调用对应 client 函数并透传 registrationId / 路径 / 产物 ID', async () => {
+    const port = createPagesClientPort()
+    const media = { url: 'http://pm-media.localhost/token/a.png', mimeType: 'image/png', sizeBytes: 8 }
+    clientMocks.resolvePluginMedia.mockResolvedValue(media)
+    clientMocks.resolvePluginMediaArtifact.mockResolvedValue(media)
+
+    await expect(port.resolvePluginMedia!('reg-1', 'D:\\Outputs\\a.png')).resolves.toBe(media)
+    expect(clientMocks.resolvePluginMedia).toHaveBeenCalledWith('reg-1', 'D:\\Outputs\\a.png')
+
+    await expect(port.resolvePluginMediaArtifact!('reg-1', 'exec-1', 'artifact-1')).resolves.toBe(media)
+    expect(clientMocks.resolvePluginMediaArtifact).toHaveBeenCalledWith('reg-1', 'exec-1', 'artifact-1')
   })
 })
 

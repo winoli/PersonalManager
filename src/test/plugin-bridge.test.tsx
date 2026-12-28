@@ -169,7 +169,7 @@ describe('按帧绑定 MessageChannel 与 window.pm Bridge', () => {
     expect(channel.port1.messages.find((m: any) => m.id === 'height')).toMatchObject({ result: null })
   })
 
-  it('action.start 真实调用 8.1 IPC，终态结果通过 runId 推送；缺失的 storage/media/AI/notify/host 能力明确尚未接入', async () => {
+  it('action.start 真实调用 8.1 IPC，终态结果通过 runId 推送；缺失的 storage/AI/notify/host 能力明确尚未接入', async () => {
     const { bridge, channel, port, detail } = createBridge()
     bridge.start()
     channel.port1.receive({
@@ -191,7 +191,6 @@ describe('按帧绑定 MessageChannel 与 window.pm Bridge', () => {
 
     for (const [id, method] of [
       ['storage', 'storage.get'],
-      ['media', 'media.resolve'],
       ['ai', 'ai.chat'],
       ['notify', 'notify.send'],
       ['host', 'host.openExternalUrl'],
@@ -225,5 +224,97 @@ describe('按帧绑定 MessageChannel 与 window.pm Bridge', () => {
     const { bridge, port } = createBridge({ permissions: [] })
     await expect(bridge.rpc('action.start', ['generate', {}])).rejects.toMatchObject({ code: 'forbidden' })
     expect(port.startPluginAction).not.toHaveBeenCalled()
+  })
+})
+
+describe('media.resolve / media.resolveArtifact 走真实受控命令（PMSP §27）', () => {
+  it('有 media.read 时经 port.resolvePluginMedia 返回 url/mimeType/sizeBytes', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['media.read'] })
+    const resolved = { url: 'http://pm-media.localhost/token/a.png', mimeType: 'image/png', sizeBytes: 42 }
+    port.resolvePluginMedia = vi.fn().mockResolvedValue(resolved)
+    bridge.start()
+    channel.port1.receive({
+      type: 'pm:rpc', id: 'm1', method: 'media.resolve', args: ['D:\\Outputs\\a.png'],
+    })
+    await waitFor(() =>
+      expect(port.resolvePluginMedia).toHaveBeenCalledWith(detail.registrationId, 'D:\\Outputs\\a.png'),
+    )
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'm1')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'm1')).toMatchObject({ result: resolved })
+  })
+
+  it('resolveArtifact 透传 executionId 与 artifactId，返回同一媒体形状', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['media.read'] })
+    const resolved = { url: 'http://pm-media.localhost/token/b.mp4', mimeType: 'video/mp4', sizeBytes: 4096 }
+    port.resolvePluginMediaArtifact = vi.fn().mockResolvedValue(resolved)
+    bridge.start()
+    channel.port1.receive({
+      type: 'pm:rpc', id: 'm2', method: 'media.resolveArtifact', args: ['exec-9', 'artifact-3'],
+    })
+    await waitFor(() =>
+      expect(port.resolvePluginMediaArtifact).toHaveBeenCalledWith(detail.registrationId, 'exec-9', 'artifact-3'),
+    )
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'm2')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'm2')).toMatchObject({ result: resolved })
+  })
+
+  it('未授 media.read 时在请求前阻止为 forbidden，不触发 IPC，也不伪造结果', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['actions'] })
+    port.resolvePluginMedia = vi.fn()
+    port.resolvePluginMediaArtifact = vi.fn()
+    bridge.start()
+    channel.port1.receive({ type: 'pm:rpc', id: 'm3', method: 'media.resolve', args: ['D:\\Outputs\\a.png'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'm4', method: 'media.resolveArtifact', args: ['exec', 'artifact'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'm4')).toBe(true))
+    expect(port.resolvePluginMedia).not.toHaveBeenCalled()
+    expect(port.resolvePluginMediaArtifact).not.toHaveBeenCalled()
+    for (const id of ['m3', 'm4']) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'forbidden', message: expect.stringContaining('media.read') },
+      })
+    }
+  })
+
+  it('端口缺少受控命令时按 notWired 契约回 unsupported_capability', async () => {
+    const { bridge, channel } = createBridge({ permissions: ['media.read'] })
+    bridge.start()
+    channel.port1.receive({ type: 'pm:rpc', id: 'm5', method: 'media.resolve', args: ['D:\\Outputs\\a.png'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'm5')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'm5')).toMatchObject({
+      error: { code: 'unsupported_capability', message: expect.stringContaining('尚未接入') },
+    })
+  })
+
+  it('后端错误码原样映射到 PmBridgeError 载荷（forbidden/not_found），不吞错', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['media.read'] })
+    port.resolvePluginMedia = vi.fn().mockRejectedValue({ code: 'forbidden', message: '路径越界：不在白名单目录内' })
+    port.resolvePluginMediaArtifact = vi.fn().mockRejectedValue({ code: 'not_found', message: '产物不存在' })
+    bridge.start()
+    channel.port1.receive({ type: 'pm:rpc', id: 'm6', method: 'media.resolve', args: ['D:\\Other\\x.png'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'm7', method: 'media.resolveArtifact', args: ['exec', 'artifact'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'm7')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'm6')).toMatchObject({
+      error: { code: 'forbidden', message: '路径越界：不在白名单目录内' },
+    })
+    expect(channel.port1.messages.find((m: any) => m.id === 'm7')).toMatchObject({
+      error: { code: 'not_found', message: '产物不存在' },
+    })
+  })
+
+  it('参数缺省或类型非法返回 invalid_argument，不发命令', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['media.read'] })
+    port.resolvePluginMedia = vi.fn()
+    port.resolvePluginMediaArtifact = vi.fn()
+    bridge.start()
+    channel.port1.receive({ type: 'pm:rpc', id: 'm8', method: 'media.resolve', args: [] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'm9', method: 'media.resolveArtifact', args: ['exec-1'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'm9')).toBe(true))
+    expect(port.resolvePluginMedia).not.toHaveBeenCalled()
+    expect(port.resolvePluginMediaArtifact).not.toHaveBeenCalled()
+    for (const id of ['m8', 'm9']) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'invalid_argument' },
+      })
+    }
   })
 })

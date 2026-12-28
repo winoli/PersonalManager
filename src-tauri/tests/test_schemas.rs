@@ -2275,6 +2275,61 @@ fn config_export_v3_grant_principal_serialization() {
 }
 
 #[test]
+fn config_export_v3_extended_notification_gateway_and_caller_fields() {
+    let mut export = valid_config_export_v3();
+    export["settings"]["notificationChannels"][1]["timeoutSeconds"] = json!(15);
+    export["settings"]["notificationRoutes"][0]["enabled"] = json!(true);
+    export["settings"]["notificationRoutes"][0]["sortOrder"] = json!(5);
+    export["settings"]["notificationRoutes"][0]["sourceScope"] = json!("registrations");
+    export["settings"]["notificationRoutes"][0]["sourceRegistrationManifestIds"] =
+        json!(["home.example.downloader"]);
+    export["settings"]["aiProviders"][0]["timeoutSeconds"] = json!(30);
+    export["settings"]["aiProviders"][0]["models"] = json!(["qwen2.5:7b"]);
+    export["settings"]["modelRoutes"][0]["enabled"] = json!(true);
+    export["settings"]["externalCallers"][0]["defaultModel"] = json!("fast");
+    export["settings"]["externalCallers"][0]["allowedModels"] = json!(["fast"]);
+    export["settings"]["externalCallers"][0]["maxConcurrentStreams"] = json!(2);
+    export["settings"]["externalCallers"][0]["rpmLimit"] = json!(10);
+    export["settings"]["externalCallers"][0]["dailyRequestLimit"] = json!(100);
+    export["settings"]["externalCallers"][0]["dailyTokenLimit"] = json!(500);
+    export["settings"]["externalCallers"][0]["maxTokensPerRequest"] = json!(1024);
+    assert_valid(CONFIG_EXPORT_V3, &export);
+
+    let mut bad_timeout = valid_config_export_v3();
+    bad_timeout["settings"]["aiProviders"][0]["timeoutSeconds"] = json!(0);
+    assert_invalid(CONFIG_EXPORT_V3, &bad_timeout);
+
+    let mut bad_provider_models = valid_config_export_v3();
+    bad_provider_models["settings"]["aiProviders"][0]["models"] = json!([""]);
+    assert_invalid(CONFIG_EXPORT_V3, &bad_provider_models);
+
+    let mut bad_model_route_enabled = valid_config_export_v3();
+    bad_model_route_enabled["settings"]["modelRoutes"][0]["enabled"] = json!("enabled");
+    assert_invalid(CONFIG_EXPORT_V3, &bad_model_route_enabled);
+
+    let mut bad_route_scope = valid_config_export_v3();
+    bad_route_scope["settings"]["notificationRoutes"][0]["sourceScope"] = json!("everything");
+    assert_invalid(CONFIG_EXPORT_V3, &bad_route_scope);
+
+    let mut bad_route_sort = valid_config_export_v3();
+    bad_route_sort["settings"]["notificationRoutes"][0]["sortOrder"] = json!(1.5);
+    assert_invalid(CONFIG_EXPORT_V3, &bad_route_sort);
+
+    let mut bad_route_manifest_ref = valid_config_export_v3();
+    bad_route_manifest_ref["settings"]["notificationRoutes"][0]
+        ["sourceRegistrationManifestIds"] = json!(["Bad ID"]);
+    assert_invalid(CONFIG_EXPORT_V3, &bad_route_manifest_ref);
+
+    let mut bad_caller_limit = valid_config_export_v3();
+    bad_caller_limit["settings"]["externalCallers"][0]["maxConcurrentStreams"] = json!(65);
+    assert_invalid(CONFIG_EXPORT_V3, &bad_caller_limit);
+
+    let mut bad_caller_daily = valid_config_export_v3();
+    bad_caller_daily["settings"]["externalCallers"][0]["dailyRequestLimit"] = json!(-1);
+    assert_invalid(CONFIG_EXPORT_V3, &bad_caller_daily);
+}
+
+#[test]
 fn config_export_v3_rejects_oversized_or_bad_policies() {
     let mut retries = valid_config_export_v3();
     retries["registrations"][0]["taskPolicy"]["maxRetries"] = json!(11);
