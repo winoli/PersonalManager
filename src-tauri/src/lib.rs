@@ -1,11 +1,14 @@
-mod application;
-mod bootstrap;
-mod domain;
-mod infrastructure;
-mod interfaces;
-mod platform;
-mod protocol;
-mod runtime;
+// Public so the black-box acceptance suite in `tests/acceptance.rs` can
+// exercise the application services, protocol loaders and runtime adapters
+// through their documented seams without recompiling the crate internals.
+pub mod application;
+pub mod bootstrap;
+pub mod domain;
+pub mod infrastructure;
+pub mod interfaces;
+pub mod platform;
+pub mod protocol;
+pub mod runtime;
 
 use bootstrap::lifecycle::{Lifecycle, LifecycleComponents, LifecycleConfig, StartupOutcome};
 use interfaces::tauri::commands::{self, AppState};
