@@ -1,5 +1,10 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const openUrlMock = vi.hoisted(() => vi.fn())
+
+// opener 插件必须 mock：jsdom 没有 Tauri 桥，openUrl 会走 invoke 失败。
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }))
 
 import type { ShellPort } from '@/components/shell/contracts'
 import {
@@ -32,6 +37,11 @@ const readyActions = [
   { action: 'stop', allowed: true },
   { action: 'restart', allowed: true },
 ]
+
+beforeEach(() => {
+  openUrlMock.mockReset()
+  openUrlMock.mockResolvedValue(undefined)
+})
 
 describe('4.4 服务详情页', () => {
   it('停止状态下禁用停止/重启并说明原因；页头展示状态、策略摘要与未接入说明', async () => {
@@ -88,9 +98,11 @@ describe('4.4 服务详情页', () => {
     expect(await screen.findByText('已就绪')).toBeInTheDocument()
     expect(screen.getByText(/已运行 \d{2}:\d{2}/)).toBeInTheDocument()
     const openWeb = screen.getByRole('link', { name: '打开网页' })
-    expect(openWeb).toHaveAttribute('href', 'http://127.0.0.1:8080/')
-    expect(openWeb).toHaveAttribute('target', '_blank')
-    expect(openWeb).toHaveAttribute('rel', 'noopener noreferrer')
+    // WebView2 中 <a target="_blank"> 无法唤起系统浏览器：外链改为可访问链接按钮，
+    // 经 opener 插件真实打开，不再携带 href/target。
+    expect(openWeb).not.toHaveAttribute('href')
+    fireEvent.click(openWeb)
+    await waitFor(() => expect(openUrlMock).toHaveBeenCalledWith('http://127.0.0.1:8080/'))
 
     const copyButtons = screen.getAllByRole('button', { name: '复制访问地址' })
     expect(copyButtons).toHaveLength(3)
@@ -104,8 +116,11 @@ describe('4.4 服务详情页', () => {
 
     const links = screen.getByRole('region', { name: '就绪地址' })
     const adminLink = within(links).getByRole('link', { name: '打开地址：管理后台' })
-    expect(adminLink).toHaveAttribute('href', 'http://127.0.0.1:8080/admin')
-    expect(adminLink).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(adminLink).not.toHaveAttribute('href')
+    fireEvent.click(adminLink)
+    await waitFor(() =>
+      expect(openUrlMock).toHaveBeenLastCalledWith('http://127.0.0.1:8080/admin'),
+    )
     expect(within(links).getByText('健康检查')).toBeInTheDocument()
 
     const start = screen.getByRole('button', { name: '启动' })

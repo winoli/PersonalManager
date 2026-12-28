@@ -25,6 +25,7 @@ import {
   serviceStateTone,
 } from './labels'
 import { ManagedLogPanel } from './ManagedLog'
+import { openExternalUrl } from './openExternal'
 import type { PagesPort } from './port'
 import { ServicePolicyEditor } from './ServicePolicyEditor'
 import { serviceSessionItems, ServiceSessionHistory } from './ServiceHistory'
@@ -216,6 +217,7 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
 
   const currentSession = detail.currentSession
   const fallbackSession = detail.recentSessions[0] ?? detail.lastSession
+  const readyUrl = detail.readyUrl
 
   return (
     <div className="pm-page">
@@ -256,19 +258,19 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
 
         <div className="pm-stack pm-stack--tight">
           <h2 className="pm-page__sectionTitle">{t('service.addressTitle')}</h2>
-          {detail.readyUrl ? (
+          {readyUrl ? (
             <div className="pm-row pm-row--wrap">
-              <Mono>{detail.readyUrl}</Mono>
-              <CopyButton value={detail.readyUrl} label={t('service.copyAddress')} />
-              <a
+              <Mono>{readyUrl}</Mono>
+              <CopyButton value={readyUrl} label={t('service.copyAddress')} />
+              <button
+                type="button"
+                role="link"
                 className="pm-button pm-button--secondary"
-                href={detail.readyUrl}
-                target="_blank"
-                rel="noopener noreferrer"
+                onClick={() => void openExternalUrl(readyUrl)}
               >
                 <ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />
                 <span>{t('service.openWeb')}</span>
-              </a>
+              </button>
             </div>
           ) : (
             <p className="pm-page__stateText">{t('service.noAddress')}</p>
@@ -348,16 +350,16 @@ export function ServicePage({ port, registrationId, refreshToken }: ServicePageP
                 <span className="pm-card__subtitle">{link.label}</span>
                 <Mono>{link.url}</Mono>
                 <CopyButton value={link.url} label={t('service.copyAddress')} />
-                <a
+                <button
+                  type="button"
+                  role="link"
                   className="pm-button pm-button--secondary pm-button--sm"
-                  href={link.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  onClick={() => void openExternalUrl(link.url)}
                   aria-label={t('service.openLink', { label: link.label })}
                 >
                   <ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />
                   <span>{t('service.openWeb')}</span>
-                </a>
+                </button>
               </li>
             ))}
           </ul>
