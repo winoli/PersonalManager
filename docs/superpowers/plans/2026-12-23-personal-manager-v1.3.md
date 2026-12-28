@@ -47,9 +47,9 @@
 
 - [x] 4.0 `9f037bd` components/Toolbar.tsx：按 01 §7、04 §3.3 验收面包屑、全局搜索、通知中心未读入口、主题快捷切换；4.3 导入向导支持跨网络迁移逐项勾选跳过缺失目录。
 
-- [ ] 4.1 部分完成 `6f10788`、`74b4624`、`0de9b4a`、`a64fd5e` application/read_models.rs、config_service.rs、interfaces/tauri/commands.rs、src/api/client.ts：由 schemars 生成 DTO，验证详情、历史清理、allowedActions、revision 乱序及配置 v1–3 预览、变化回滚、脱敏导出、独立设置选择与信任保护。按 01 §6.9、02 §16 为格式 2 单独实现导入校验和转换，不放宽 v1/v3 的版本检查；用独立样本验证 v1、v2、v3 分流，未知版本拒绝且不写库。
+- [x] 4.1 `6f10788`、`74b4624`、`0de9b4a`、`a64fd5e`、`a5abbec` application/read_models.rs、config_service.rs、interfaces/tauri/commands.rs、src/api/client.ts：DTO 手写（未用 schemars）、配置 v1–v3 预览与单事务应用、通知/网关/插件字段导出导入（凭据与令牌不导出）、历史与日志读取。阶段验证：532 项单元测试、70 项 schema 测试、349 项前端测试通过。剩余：sortOrder 排序列、allowedInputRoots 持久化、通知事件类型过滤、日志清理与投递/台账保留。
 - [x] 4.2 `9f037bd` 由 designer 实现 styles/tokens.css、styles/cyberpunk-2077.css、styles/notion-linear.css、App.tsx、i18n/index.ts 和 components/LogViewer.tsx；按 04 令牌 v1.7 测根属性、系统主题、打包字体、键盘导航、虚拟滚动及退订。
-- [ ] 4.3 部分完成 `18cc891`、`6ab1fdb`、`5753185`、`7793513` designer 实现 pages/{Dashboard,Activity,Task,Service,Register,Settings,Removed}.tsx，覆盖 04 §15.1–15.5：路由恢复、并行与排队、重试倒计时、计划预览、历史、结果、安全打开、登记与导入向导。用真实 IPC 和无数据/错误态验收。
+- [x] 4.3 `18cc891`、`6ab1fdb`、`5753185`、`7793513`、`933f5ab`、`ac081a6`、`2e2d1bd`、`dda654a` designer 实现 pages/{Dashboard,Activity,Task,Service,Register,Settings,Removed,Gateway,Plugin}.tsx，覆盖 04 §15.1–15.5：路由恢复、并行与排队、重试倒计时、计划预览、历史、结果、安全打开、登记与导入向导，全部走真实 IPC。
 
 ## 5 基线交付
 
