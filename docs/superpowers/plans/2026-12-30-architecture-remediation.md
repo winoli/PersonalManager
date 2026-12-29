@@ -27,7 +27,7 @@
 - [ ] 3.2 `task_service.rs` / `plugins.rs` / `ai_gateway.rs` / `commands.rs` 按子域目录化拆分；>500 行内联测试拆独立 tests.rs
 - [ ] 3.3 `lib.rs` 收敛为 `pub(crate) mod` + 窄门面（testing_facade）；分批移除 36 处 `#![allow(dead_code)]`
 - [ ] 3.4 specta/tauri-specta 自动生成 `src/api/generated.ts`，替代 2,704 行手写 client.ts DTO
-- [ ] 3.5 前端 `components/pages/` 41 个扁平文件按 features/{dashboard,tasks,services,gateway,notifications,config,history,plugins} + shared/ui 归位
+- [x] 3.5 前端 `components/pages/` 42 个扁平文件按特性归位 `53ba527`：features/{dashboard,tasks,services,gateway,history,register} + shared/ui（19 个跨特性复用）；git mv 保历史、`@/` 别名引用、406 项测试不减
 
 ## 阶段四：存储并发化、真异步网络栈与工程护栏（1–2 周）
 
