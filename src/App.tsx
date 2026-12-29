@@ -29,6 +29,10 @@ import {
   watchSystemAppearance,
 } from '@/components/shell/theme'
 import { useAppearance } from '@/components/shell/useAppearance'
+import {
+  latestInvalidation,
+  useBackendInvalidation,
+} from '@/components/shell/useBackendInvalidation'
 import { useMediaQuery } from '@/components/shell/useMediaQuery'
 import { useNotifications } from '@/components/shell/useNotifications'
 import { useShellInvalidation, useTopicRevision } from '@/components/shell/useShellInvalidation'
@@ -131,7 +135,12 @@ export function App({ port = null, pagesPort = null, navigateEvents = null }: Ap
     [pagesPort, port],
   )
   // 先订阅失效通知，再读取快照（doc/04 §7.1）。
-  const invalidation = useShellInvalidation(shellPort)
+  // - 外壳端口 `subscribe`：pm-navigate → navigation 失效（托盘/通知/二次启动）；
+  // - 后端 `pm-invalidation` 推送（评审 2.1）：后台计划触发 / 服务恢复 / 网关调用
+  //   等提交后的读模型 revision 变化，折算为 navigation 信号驱动当前页面自动重拉。
+  const shellInvalidation = useShellInvalidation(shellPort)
+  const backendInvalidation = useBackendInvalidation()
+  const invalidation = latestInvalidation(shellInvalidation, backendInvalidation)
   // 页面在导航失效信号变化时重新读取各自快照。
   const pageRevision = useTopicRevision(invalidation, 'navigation')
   const nav = useShellNavigation(shellPort, invalidation)
