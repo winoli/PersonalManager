@@ -17,6 +17,7 @@
 - [ ] 2.1 `pm-invalidation` 推送总线：`with_write_txn` 提交后钩子（锁外发射、50–100ms 节流合并）携带 `{revision, scopes}`；前端 `useShellInvalidation` 按 revision 精准重拉；后台计划触发/服务恢复/外部网关调用/熔断告警秒级反映
 - [ ] 2.2 去轮询：插件动作终态与运行日志接入 Tauri Event/Channel，移除 `actionRunner.ts` 400ms 轮询；打通 `ManagedLog.tsx` 的 `subscribe` 增量流
 - [ ] 2.3 补齐 window.pm 桥：PluginKvStore 读写 IPC、`notify.send`、`host.openExternalUrl/revealPath`、`capabilities.*`、`ai.*` 宿主桥路由，清空 `bridge.ts` 26 处 `notWired`；规划外方法在能力协商阶段显式拦截
+- [ ] 2.4 根治 `request_watch::callback_can_reenter_pump_and_unsubscribe_without_deadlock` 全量并行负载下的偶发失败（三通道各命中一次、单独运行必过；阶段四 CI 前必须消除）
 
 ## 阶段三：模块化拆解与 IPC 类型契约自动化（1–2 周）
 
