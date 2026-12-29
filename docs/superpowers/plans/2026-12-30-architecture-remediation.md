@@ -27,6 +27,7 @@
 - [x] 3.2a `task_service.rs`（7,040 行）拆分 `97bb5a1`：根 207 生产行 + admission/execution/queue/retry/repo/state/types/cleanup 八子模块（最大 960 行）+ tests/ 五子域文件，41 测试不减，"TASKERR:" 协议集中至 admission（强类型化属阶段四）
 - [x] 3.2b `capabilities.rs`（3,254 行）拆分 `7d61901`：根 187 行 + acl/audit/tasks/services/watch 子模块（最大 808 行）+ test_support 与 tests/ 五文件；HTTP/MCP 入口本就在 interfaces/，未造空模块
 - [x] 3.2c `read_models.rs`（4,336 行，生产 3,130）拆分 `a439ad4`：根 75 行 + activity/appearance/dashboard/detail/error/navigation/notifications/search/shared 九子模块（最大 819 行）+ tests/ 七文件，12 测试不减
+- [x] 3.2d `plugins.rs`（7,136 行，生产 5,454）拆分 `129142a`：根 446 行 + slots/themes/bindings/reload/actions/executor/management/manifest/rows 九子模块（最大 1,148 行）+ tests/ 七文件；主题 include_str 路径随目录深度同步修正
 - [ ] 3.3 `lib.rs` 收敛为 `pub(crate) mod` + 窄门面（testing_facade）；分批移除 36 处 `#![allow(dead_code)]`
 - [ ] 3.4 specta/tauri-specta 自动生成 `src/api/generated.ts`，替代 2,704 行手写 client.ts DTO
 - [x] 3.5 前端 `components/pages/` 42 个扁平文件按特性归位 `53ba527`：features/{dashboard,tasks,services,gateway,history,register} + shared/ui（19 个跨特性复用）；git mv 保历史、`@/` 别名引用、406 项测试不减
