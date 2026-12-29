@@ -13,8 +13,10 @@
  *   (per-id reads plus the monotonic mark-all cursor). They never treat other
  *   activities as notifications.
  * - `loadThemeCatalog` / `updateAppearance` map the persisted appearance
- *   settings; plugin themes and resolved plugin tokens are not persisted yet,
- *   so only builtin themes are exposed and plugin theme updates are rejected.
+ *   settings. Plugin theme IDs (`plugin:<manifestId>:<themeId>`) of a valid
+ *   shape are passed through to the backend, which validates them against
+ *   live registered plugins; the shell's plugin capability wrapper merges the
+ *   plugin theme catalogue and resolved tokens on top of this snapshot.
  * - `subscribe` maps `pm-navigate` to a navigation invalidation and cleans up
  *   the Tauri listener (including unsubscribe-before-registration).
  *
@@ -32,6 +34,7 @@ import {
   type Density,
   type NavigationItem as ShellNavigationItem,
   type PluginSidebarEntry as ShellPluginSidebarEntry,
+  type PluginThemeId,
   type ShellNavigationSnapshot,
   type ShellNotificationItem,
   type ShellNotificationSnapshot,
@@ -39,6 +42,7 @@ import {
   type ShellSearchResponse as ContractShellSearchResponse,
   type ShellSearchResult as ContractShellSearchResult,
   type ThemeCatalogSnapshot,
+  type ThemeId,
   type ThemePreference,
 } from '@/components/shell/contracts'
 
@@ -75,8 +79,17 @@ export interface ShellPortOptions {
 
 const BUILTIN_THEME_IDS: readonly BuiltinThemeId[] = ['notion-linear', 'cyberpunk-2077']
 
+// Mirrors the manifest/theme schema bounds: manifestId is a lowercase package
+// identity and themeId is a lowercase slot identity, separated by single colons.
+const PLUGIN_THEME_ID_PATTERN =
+  /^plugin:[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9_-]{1,64}$/
+
 function isBuiltinThemeId(value: string): value is BuiltinThemeId {
   return (BUILTIN_THEME_IDS as readonly string[]).includes(value)
+}
+
+function isPluginThemeId(value: string): value is PluginThemeId {
+  return PLUGIN_THEME_ID_PATTERN.test(value)
 }
 
 function validationError(message: string, detail: string): IpcErrorException {
@@ -137,22 +150,37 @@ function mapNavigationSnapshot(source: ClientShellNavigationSnapshot): ShellNavi
   }
 }
 
+type BackendPreferredTheme = NonNullable<
+  UpdateAppearanceSettingsRequest['preferredLightTheme']
+>
+
 function toBackendThemePreference(preference: ThemePreference): BackendThemePreference {
   if (preference === 'system' || isBuiltinThemeId(preference)) {
     return preference
   }
+  if (isPluginThemeId(preference)) {
+    // The backend accepts plugin:<manifestId>:<themeId> and validates it
+    // against the live plugin theme catalog; the client DTO type predates it.
+    return preference as unknown as BackendThemePreference
+  }
   throw validationError(
-    `theme preference "${preference}" is not supported by the backend yet`,
+    `theme preference "${preference}" is not a valid theme id`,
     'unsupported_theme',
   )
 }
 
-function toBackendBuiltinTheme(value: ThemePreference, field: string): BuiltinThemeId {
+function toBackendPreferredTheme(
+  value: ThemePreference,
+  field: string,
+): BackendPreferredTheme {
   if (isBuiltinThemeId(value)) {
     return value
   }
+  if (isPluginThemeId(value)) {
+    return value as unknown as BackendPreferredTheme
+  }
   throw validationError(
-    `${field} "${value}" is not supported by the backend yet`,
+    `${field} "${value}" is not a valid theme id`,
     'unsupported_theme',
   )
 }
@@ -170,13 +198,13 @@ function toUpdateRequest(update: AppearanceUpdate): UpdateAppearanceSettingsRequ
     request.theme = toBackendThemePreference(update.preference)
   }
   if (update.preferredLightTheme !== undefined) {
-    request.preferredLightTheme = toBackendBuiltinTheme(
+    request.preferredLightTheme = toBackendPreferredTheme(
       update.preferredLightTheme,
       'preferredLightTheme',
     )
   }
   if (update.preferredDarkTheme !== undefined) {
-    request.preferredDarkTheme = toBackendBuiltinTheme(
+    request.preferredDarkTheme = toBackendPreferredTheme(
       update.preferredDarkTheme,
       'preferredDarkTheme',
     )
@@ -195,21 +223,29 @@ function toThemeCatalog(
   settings: AppearanceSettings,
   systemAppearance: Appearance,
 ): ThemeCatalogSnapshot {
-  const activeThemeId: BuiltinThemeId =
-    settings.theme === 'system'
+  // Runtime settings may hold plugin theme IDs even though the generated IPC
+  // DTO type only lists builtins; the backend validates and persists them.
+  const preference = settings.theme as ThemePreference
+  const preferredLightTheme = settings.preferredLightTheme as ThemeId
+  const preferredDarkTheme = settings.preferredDarkTheme as ThemeId
+  const activeThemeId: ThemeId =
+    preference === 'system'
       ? systemAppearance === 'dark'
-        ? settings.preferredDarkTheme
-        : settings.preferredLightTheme
-      : settings.theme
+        ? preferredDarkTheme
+        : preferredLightTheme
+      : preference
   return {
     revision: settings.revision,
-    preference: settings.theme,
-    preferredLightTheme: settings.preferredLightTheme,
-    preferredDarkTheme: settings.preferredDarkTheme,
+    preference,
+    preferredLightTheme,
+    preferredDarkTheme,
     activeThemeId,
-    appearance: builtinThemeAppearance(activeThemeId),
-    // Both builtin themes extend themselves (see BUILTIN_THEMES).
-    extends: activeThemeId,
+    appearance: isBuiltinThemeId(activeThemeId)
+      ? builtinThemeAppearance(activeThemeId)
+      : 'light',
+    // Builtin themes extend themselves; plugin themes are resolved against
+    // the plugin catalogue by the shell capability wrapper.
+    extends: isBuiltinThemeId(activeThemeId) ? activeThemeId : 'notion-linear',
     density: settings.density,
     themes: BUILTIN_THEMES.map((theme) => ({ ...theme })),
     // Backend does not persist plugin token overrides yet.

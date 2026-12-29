@@ -3,7 +3,10 @@ import type { Mock } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
-import type { ThemeCatalogSnapshot } from '@/components/shell/contracts'
+import type {
+  AppearanceUpdate,
+  ThemeCatalogSnapshot,
+} from '@/components/shell/contracts'
 import { IpcErrorException, type AppearanceSettings } from './client'
 import { createShellPort } from './shellPort'
 
@@ -592,30 +595,64 @@ describe('createShellPort', () => {
     })
   })
 
-  it('rejects plugin themes explicitly instead of silently dropping or faking them', async () => {
+  it('passes plugin theme ids through to update_appearance_settings unchanged', async () => {
+    invokeMock.mockResolvedValue({
+      revision: 6,
+      theme: 'plugin:theme.demo:ocean',
+      preferredLightTheme: 'plugin:theme.demo:dawn',
+      preferredDarkTheme: 'plugin:theme.demo:midnight',
+      density: 'comfortable',
+    })
     const port = createShellPort({ getSystemAppearance: () => 'light' })
 
-    const preferenceError = await port
-      .updateAppearance!({ preference: 'plugin:theme.demo:ocean' })
-      .catch((cause: unknown) => cause)
-    expect(preferenceError).toBeInstanceOf(IpcErrorException)
-    expect((preferenceError as IpcErrorException).toJSON()).toMatchObject({
-      code: 'validation',
-      detail: 'unsupported_theme',
-      retryable: false,
+    const snapshot = await port.updateAppearance!({
+      preference: 'plugin:theme.demo:ocean',
+      preferredLightTheme: 'plugin:theme.demo:dawn',
+      preferredDarkTheme: 'plugin:theme.demo:midnight',
     })
 
-    const lightError = await port
-      .updateAppearance!({ preferredLightTheme: 'plugin:theme.demo:ocean' })
-      .catch((cause: unknown) => cause)
-    expect(lightError).toBeInstanceOf(IpcErrorException)
-    expect((lightError as IpcErrorException).detail).toBe('unsupported_theme')
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenLastCalledWith('update_appearance_settings', {
+      request: {
+        theme: 'plugin:theme.demo:ocean',
+        preferredLightTheme: 'plugin:theme.demo:dawn',
+        preferredDarkTheme: 'plugin:theme.demo:midnight',
+      },
+    })
+    expect(snapshot.preference).toBe('plugin:theme.demo:ocean')
+    expect(snapshot.preferredLightTheme).toBe('plugin:theme.demo:dawn')
+    expect(snapshot.preferredDarkTheme).toBe('plugin:theme.demo:midnight')
+    expect(snapshot.activeThemeId).toBe('plugin:theme.demo:ocean')
+  })
 
-    const darkError = await port
-      .updateAppearance!({ preferredDarkTheme: 'plugin:theme.demo:ocean' })
-      .catch((cause: unknown) => cause)
-    expect(darkError).toBeInstanceOf(IpcErrorException)
-    expect((darkError as IpcErrorException).detail).toBe('unsupported_theme')
+  it('rejects malformed plugin theme ids and invalid builtin values before invoking the backend', async () => {
+    const port = createShellPort({ getSystemAppearance: () => 'light' })
+    const invalidUpdates = [
+      { preference: 'plugin:' },
+      { preference: 'plugin:theme.demo' },
+      { preference: 'plugin::ocean' },
+      { preference: 'plugin:theme.demo:' },
+      { preference: 'plugin:theme.demo:ocean:extra' },
+      { preference: 'plugin:Theme.Demo:ocean' },
+      { preference: 'plugin:theme.demo:Ocean' },
+      { preference: 'plugin:theme demo:ocean' },
+      { preference: 'plugin:theme.demo:ocean!' },
+      { preference: 'tokyo-night' },
+      { preferredLightTheme: 'plugin:theme.demo:ocean:extra' },
+      { preferredLightTheme: 'system' },
+      { preferredDarkTheme: 'plugin::ocean' },
+      { preferredDarkTheme: 'system' },
+    ] as unknown as AppearanceUpdate[]
+
+    for (const update of invalidUpdates) {
+      const error = await port.updateAppearance!(update).catch((cause: unknown) => cause)
+      expect(error, JSON.stringify(update)).toBeInstanceOf(IpcErrorException)
+      expect((error as IpcErrorException).toJSON(), JSON.stringify(update)).toMatchObject({
+        code: 'validation',
+        detail: 'unsupported_theme',
+        retryable: false,
+      })
+    }
     expect(invokeMock).not.toHaveBeenCalled()
   })
 

@@ -46,11 +46,12 @@ pub const DEFAULT_PREFERRED_LIGHT_THEME: &str = "notion-linear";
 pub const DEFAULT_PREFERRED_DARK_THEME: &str = "cyberpunk-2077";
 pub const DEFAULT_DENSITY: &str = "comfortable";
 
-/// Built-in themes accepted by `update_appearance_settings`. Plugin themes
-/// (`plugin:<manifestId>:<themeId>`) are not selectable until the plugin
-/// theme catalogue exists — they are rejected rather than persisted.
+/// Built-in theme preferences accepted by `update_appearance_settings`.
+/// Plugin themes (`plugin:<manifestId>:<themeId>`) are additionally accepted
+/// when they resolve to an enabled theme of a live registered plugin.
 pub const BUILT_IN_THEMES: [&str; 3] = ["system", "notion-linear", "cyberpunk-2077"];
-/// Concrete built-in themes accepted for the light/dark preferred slots.
+/// Concrete built-in themes accepted for the light/dark preferred slots
+/// (plugin themes are validated against their declared appearance).
 pub const BUILT_IN_PREFERRED_THEMES: [&str; 2] = ["notion-linear", "cyberpunk-2077"];
 pub const DENSITIES: [&str; 2] = ["comfortable", "compact"];
 
@@ -2184,6 +2185,55 @@ impl ReadModels {
 
     // -- Appearance settings ------------------------------------------------
 
+    /// Resolves a selectable plugin theme (`plugin:<manifestId>:<themeId>`)
+    /// from the same persisted source as `PluginHostService::theme_catalog`:
+    /// live (`removed_at IS NULL`) plugin registrations whose contributions
+    /// declare the theme and whose themes slot is enabled. Returns the theme's
+    /// declared `appearance` (`light` / `dark`) when selectable; malformed,
+    /// unknown, disabled, or archived themes yield `None`.
+    fn selectable_plugin_theme_appearance(
+        &self,
+        theme_id: &str,
+    ) -> Result<Option<String>, ReadModelError> {
+        let Some((manifest_id, local_theme_id)) = split_plugin_theme_id(theme_id) else {
+            return Ok(None);
+        };
+        let rows = self.db.read_json(
+            "SELECT manifest_id, contributions_json, enabled_slots_json
+             FROM registered_scripts
+             WHERE removed_at IS NULL AND kind = 'plugin'
+               AND contributions_json IS NOT NULL",
+            &[],
+        )?;
+        for row in &rows {
+            if text_or(row, "manifest_id") != manifest_id {
+                continue;
+            }
+            let contributions: ContributionsView = row
+                .get("contributions_json")
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let enabled: EnabledSlots = row
+                .get("enabled_slots_json")
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let Some(theme) = contributions
+                .themes
+                .iter()
+                .find(|theme| theme.id == local_theme_id)
+            else {
+                continue;
+            };
+            if enabled.is_enabled(PluginSlotKind::Themes, &theme.id) {
+                return Ok(Some(theme.appearance.clone()));
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
     pub fn appearance_settings(&self) -> Result<AppearanceSettings, ReadModelError> {
         let revision = self.db.current_revision()?;
         let read_text = |key: &str, fallback: &str| -> Result<String, ReadModelError> {
@@ -2210,26 +2260,48 @@ impl ReadModels {
     ) -> Result<AppearanceSettings, ReadModelError> {
         let mut updates: Vec<(&'static str, String)> = Vec::new();
         if let Some(theme) = &request.theme {
-            if !BUILT_IN_THEMES.contains(&theme.as_str()) {
+            if !BUILT_IN_THEMES.contains(&theme.as_str())
+                && self.selectable_plugin_theme_appearance(theme)?.is_none()
+            {
                 return Err(ReadModelError::validation(format!(
-                    "unsupported theme `{theme}`; expected one of system, notion-linear, cyberpunk-2077"
+                    "unsupported theme `{theme}`; expected system, notion-linear, cyberpunk-2077, or an enabled theme from a registered plugin"
                 )));
             }
             updates.push(("theme", encode_setting_string(theme)));
         }
         if let Some(theme) = &request.preferred_light_theme {
             if !BUILT_IN_PREFERRED_THEMES.contains(&theme.as_str()) {
-                return Err(ReadModelError::validation(format!(
-                    "unsupported preferredLightTheme `{theme}`; expected notion-linear or cyberpunk-2077"
-                )));
+                match self.selectable_plugin_theme_appearance(theme)? {
+                    Some(appearance) if appearance == "light" => {}
+                    Some(appearance) => {
+                        return Err(ReadModelError::validation(format!(
+                            "unsupported preferredLightTheme `{theme}`; plugin theme appearance is `{appearance}`, expected `light`"
+                        )))
+                    }
+                    None => {
+                        return Err(ReadModelError::validation(format!(
+                            "unsupported preferredLightTheme `{theme}`; expected notion-linear, cyberpunk-2077, or an enabled light theme from a registered plugin"
+                        )))
+                    }
+                }
             }
             updates.push(("preferred_light_theme", encode_setting_string(theme)));
         }
         if let Some(theme) = &request.preferred_dark_theme {
             if !BUILT_IN_PREFERRED_THEMES.contains(&theme.as_str()) {
-                return Err(ReadModelError::validation(format!(
-                    "unsupported preferredDarkTheme `{theme}`; expected notion-linear or cyberpunk-2077"
-                )));
+                match self.selectable_plugin_theme_appearance(theme)? {
+                    Some(appearance) if appearance == "dark" => {}
+                    Some(appearance) => {
+                        return Err(ReadModelError::validation(format!(
+                            "unsupported preferredDarkTheme `{theme}`; plugin theme appearance is `{appearance}`, expected `dark`"
+                        )))
+                    }
+                    None => {
+                        return Err(ReadModelError::validation(format!(
+                            "unsupported preferredDarkTheme `{theme}`; expected notion-linear, cyberpunk-2077, or an enabled dark theme from a registered plugin"
+                        )))
+                    }
+                }
             }
             updates.push(("preferred_dark_theme", encode_setting_string(theme)));
         }
@@ -2434,6 +2506,18 @@ impl ReadModels {
 
 fn encode_setting_string(value: &str) -> String {
     Value::String(value.to_string()).to_string()
+}
+
+/// Splits `plugin:<manifestId>:<themeId>` into its two non-empty segments.
+/// Both manifest and theme IDs are colon-free by manifest schema, so any
+/// empty segment or extra separator is rejected as malformed.
+fn split_plugin_theme_id(value: &str) -> Option<(&str, &str)> {
+    let rest = value.strip_prefix("plugin:")?;
+    let (manifest_id, theme_id) = rest.split_once(':')?;
+    if manifest_id.is_empty() || theme_id.is_empty() || theme_id.contains(':') {
+        return None;
+    }
+    Some((manifest_id, theme_id))
 }
 
 fn upsert_setting_tx(
@@ -3086,6 +3170,236 @@ mod tests {
         assert_eq!(after.theme, before.theme);
         assert_eq!(after.density, before.density);
         assert_eq!(after.revision, before.revision);
+    }
+
+    fn insert_theme_plugin(
+        db: &Database,
+        id: &str,
+        manifest_id: &str,
+        themes: Value,
+        enabled_themes: Value,
+    ) {
+        insert_plugin_row(
+            db,
+            id,
+            manifest_id,
+            "Theme Plugin",
+            json!({ "themes": themes }),
+            json!({
+                "sidebarPages": {},
+                "dashboardWidgets": {},
+                "detailTabs": {},
+                "detailActions": {},
+                "themes": enabled_themes
+            }),
+            json!([]),
+        );
+    }
+
+    #[test]
+    fn plugin_theme_settings_persist_while_registered_and_enabled_and_reject_when_removed() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let models = ReadModels::new(db.clone());
+        insert_theme_plugin(
+            &db,
+            "p-theme",
+            "home.example.theme",
+            json!([
+                {
+                    "id": "dawn",
+                    "name": "Dawn",
+                    "appearance": "light",
+                    "extends": "notion-linear",
+                    "file": "themes/dawn.json"
+                },
+                {
+                    "id": "midnight",
+                    "name": "Midnight",
+                    "appearance": "dark",
+                    "extends": "cyberpunk-2077",
+                    "file": "themes/midnight.json"
+                }
+            ]),
+            json!({ "dawn": true, "midnight": true }),
+        );
+
+        let saved = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                theme: Some("plugin:home.example.theme:midnight".to_string()),
+                preferred_light_theme: Some("plugin:home.example.theme:dawn".to_string()),
+                preferred_dark_theme: Some("plugin:home.example.theme:midnight".to_string()),
+                density: None,
+            })
+            .unwrap();
+        assert_eq!(saved.theme, "plugin:home.example.theme:midnight");
+        assert_eq!(saved.preferred_light_theme, "plugin:home.example.theme:dawn");
+        assert_eq!(saved.preferred_dark_theme, "plugin:home.example.theme:midnight");
+
+        // The plugin theme IDs round-trip through the persisted settings store.
+        let reread = models.appearance_settings().unwrap();
+        assert_eq!(reread.theme, saved.theme);
+        assert_eq!(reread.preferred_light_theme, saved.preferred_light_theme);
+        assert_eq!(reread.preferred_dark_theme, saved.preferred_dark_theme);
+
+        // Unknown, malformed, and disabled plugin themes are rejected without writes.
+        for bad in [
+            "plugin:home.example.other:midnight",
+            "plugin:home.example.theme:missing",
+            "plugin:home.example.theme",
+            "plugin::midnight",
+            "plugin:home.example.theme:midnight:extra",
+        ] {
+            let before = models.appearance_settings().unwrap();
+            let err = models
+                .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                    theme: Some(bad.to_string()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ReadModelErrorCode::Validation, "theme={bad}");
+            assert_eq!(models.appearance_settings().unwrap().revision, before.revision);
+        }
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "UPDATE registered_scripts SET enabled_slots_json = ?1 WHERE id = 'p-theme'",
+                params![json!({
+                    "sidebarPages": {},
+                    "dashboardWidgets": {},
+                    "detailTabs": {},
+                    "detailActions": {},
+                    "themes": { "dawn": true, "midnight": false }
+                })
+                .to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                theme: Some("plugin:home.example.theme:midnight".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        // Removing (archiving) the plugin removes its themes from the selectable set.
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "UPDATE registered_scripts
+                 SET removed_at = '2026-01-02T00:00:00.000Z'
+                 WHERE id = 'p-theme'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before_removed = models.appearance_settings().unwrap();
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                theme: Some("plugin:home.example.theme:dawn".to_string()),
+                preferred_light_theme: Some("plugin:home.example.theme:dawn".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+        let after_removed = models.appearance_settings().unwrap();
+        assert_eq!(after_removed.theme, before_removed.theme);
+        assert_eq!(
+            after_removed.preferred_light_theme,
+            before_removed.preferred_light_theme
+        );
+        assert_eq!(after_removed.revision, before_removed.revision);
+    }
+
+    #[test]
+    fn plugin_preferred_themes_must_match_slot_appearance_while_builtins_are_unchanged() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let models = ReadModels::new(db.clone());
+        insert_theme_plugin(
+            &db,
+            "p-theme",
+            "home.example.theme",
+            json!([
+                {
+                    "id": "dawn",
+                    "name": "Dawn",
+                    "appearance": "light",
+                    "extends": "notion-linear",
+                    "file": "themes/dawn.json"
+                },
+                {
+                    "id": "midnight",
+                    "name": "Midnight",
+                    "appearance": "dark",
+                    "extends": "cyberpunk-2077",
+                    "file": "themes/midnight.json"
+                }
+            ]),
+            json!({ "dawn": true, "midnight": true }),
+        );
+
+        // A dark plugin theme cannot fill preferredLightTheme and a light one
+        // cannot fill preferredDarkTheme.
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                preferred_light_theme: Some("plugin:home.example.theme:midnight".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                preferred_dark_theme: Some("plugin:home.example.theme:dawn".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+
+        // Matching plugin themes are accepted in their semantic slot.
+        let saved = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                preferred_light_theme: Some("plugin:home.example.theme:dawn".to_string()),
+                preferred_dark_theme: Some("plugin:home.example.theme:midnight".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.preferred_light_theme, "plugin:home.example.theme:dawn");
+        assert_eq!(saved.preferred_dark_theme, "plugin:home.example.theme:midnight");
+
+        // The explicit preference accepts either plugin appearance as-is.
+        let explicit = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                theme: Some("plugin:home.example.theme:dawn".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(explicit.theme, "plugin:home.example.theme:dawn");
+
+        // Built-in preferred theme behavior is unchanged: both built-ins remain
+        // accepted in either slot, and `system` is still rejected there.
+        let builtin = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                preferred_light_theme: Some("cyberpunk-2077".to_string()),
+                preferred_dark_theme: Some("notion-linear".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(builtin.preferred_light_theme, "cyberpunk-2077");
+        assert_eq!(builtin.preferred_dark_theme, "notion-linear");
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                preferred_light_theme: Some("system".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
+        let err = models
+            .update_appearance_settings(&UpdateAppearanceSettingsRequest {
+                preferred_dark_theme: Some("plugin:home.example.missing:dawn".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ReadModelErrorCode::Validation);
     }
 
     #[test]
