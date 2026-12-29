@@ -9,7 +9,9 @@ use crate::application::ai_gateway::{
 };
 use crate::application::capabilities::{CapabilitiesService, GatewayTaskAuthorizer};
 use crate::application::notification_router::{NotificationRouter, NotificationRouterOptions};
-use crate::application::plugins::{PluginActionExecutor, PluginActionManager};
+use crate::application::plugins::{
+    PluginActionEventSink, PluginActionExecutor, PluginActionManager,
+};
 use crate::application::registration_service::RegistrationService;
 use crate::application::request_repository::insert_activity_tx;
 use crate::application::service_service::{ServiceComponents, ServiceError, ServiceService};
@@ -134,6 +136,9 @@ pub struct LifecycleComponents {
     pub ai_transport: Option<Arc<dyn HttpTransport>>,
     pub ai_protector: Option<Arc<dyn SecretProtector>>,
     pub plugin_action_executor: Option<Arc<dyn PluginActionExecutor>>,
+    /// Optional terminal plugin-action event sink (composition-root bridge,
+    /// e.g. Tauri `emit("pm-plugin-action", ...)`).
+    pub plugin_action_event_sink: Option<PluginActionEventSink>,
 }
 
 impl LifecycleComponents {
@@ -151,6 +156,7 @@ impl LifecycleComponents {
             ai_transport: None,
             ai_protector: None,
             plugin_action_executor: None,
+            plugin_action_event_sink: None,
         }
     }
 
@@ -214,6 +220,11 @@ impl LifecycleComponents {
         executor: Arc<dyn PluginActionExecutor>,
     ) -> Self {
         self.plugin_action_executor = Some(executor);
+        self
+    }
+
+    pub fn with_plugin_action_event_sink(mut self, sink: PluginActionEventSink) -> Self {
+        self.plugin_action_event_sink = Some(sink);
         self
     }
 }
@@ -969,6 +980,9 @@ impl Lifecycle {
             }
             .with_ai_gateway(ai_gateway.clone()),
         );
+        if let Some(sink) = components.plugin_action_event_sink.clone() {
+            plugin_actions.set_event_sink(sink);
+        }
         let _ = plugin_actions.recover_interrupted_runs();
         let media_protocol = Arc::new(MediaProtocol::new(db.clone()));
 

@@ -3956,6 +3956,35 @@ impl PluginActionState {
     }
 }
 
+/// Terminal action status carried by `pm-plugin-action` events.
+fn terminal_event_status(state: PluginActionState) -> Option<&'static str> {
+    match state {
+        PluginActionState::Succeeded => Some("succeeded"),
+        PluginActionState::Failed => Some("failed"),
+        PluginActionState::Cancelled => Some("cancelled"),
+        PluginActionState::TimedOut => Some("timeout"),
+        PluginActionState::Running | PluginActionState::Interrupted => None,
+    }
+}
+
+/// Payload of the `pm-plugin-action` event: emitted once after a plugin
+/// action run reaches a terminal state (succeeded / failed / cancelled /
+/// timeout).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginActionTerminalEvent {
+    pub registration_id: String,
+    pub run_id: String,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub error_message: Option<String>,
+    pub finished_at: String,
+}
+
+/// Optional sink receiving terminal plugin-action events (injected by the
+/// composition root; `None` keeps headless/test operation unchanged).
+pub type PluginActionEventSink = Arc<dyn Fn(PluginActionTerminalEvent) + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginActionResultSummary {
@@ -4529,6 +4558,7 @@ pub struct PluginActionManager {
     controls: Arc<Mutex<HashMap<String, Arc<PluginActionControl>>>>,
     gateway_port: u16,
     ai_gateway: Option<AiGateway>,
+    event_sink: Mutex<Option<PluginActionEventSink>>,
 }
 
 impl PluginActionManager {
@@ -4554,12 +4584,42 @@ impl PluginActionManager {
             controls: Arc::new(Mutex::new(HashMap::new())),
             gateway_port,
             ai_gateway: None,
+            event_sink: Mutex::new(None),
         }
     }
 
     pub fn with_ai_gateway(mut self, gateway: AiGateway) -> Self {
         self.ai_gateway = Some(gateway);
         self
+    }
+
+    /// Inject the terminal-event sink (e.g. a Tauri `AppHandle::emit` bridge).
+    pub fn with_event_sink(self, sink: PluginActionEventSink) -> Self {
+        self.set_event_sink(sink);
+        self
+    }
+
+    /// Install/replace the terminal-event sink. Without a sink no event is
+    /// produced and run behaviour is unchanged.
+    pub fn set_event_sink(&self, sink: PluginActionEventSink) {
+        *self
+            .event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
+    }
+
+    pub fn clear_event_sink(&self) {
+        *self
+            .event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn snapshot_event_sink(&self) -> Option<PluginActionEventSink> {
+        self.event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn database(&self) -> Arc<Database> {
@@ -4911,6 +4971,7 @@ impl PluginActionManager {
         let manager_executor = self.executor.clone();
         let manager_controls = self.controls.clone();
         let manager_gateway = self.ai_gateway.clone();
+        let manager_event_sink = self.snapshot_event_sink();
         let thread_run_id = run_id.clone();
         let thread_started_at = started_at_text.clone();
         let started_instant = Instant::now();
@@ -4938,6 +4999,7 @@ impl PluginActionManager {
                     thread_started_at,
                     started_instant,
                     control.as_deref(),
+                    manager_event_sink.as_ref(),
                 );
             });
         if let Err(error) = spawn_result {
@@ -5180,6 +5242,7 @@ impl PluginActionManager {
         started_at: String,
         started_instant: Instant,
     ) -> Result<PluginActionRunView, PluginError> {
+        let sink = self.snapshot_event_sink();
         finalize_run_in_db(
             &self.db,
             run_id,
@@ -5187,6 +5250,7 @@ impl PluginActionManager {
             started_at,
             started_instant,
             None,
+            sink.as_ref(),
         )?;
         self.get_run(run_id)
     }
@@ -5203,7 +5267,10 @@ fn finalize_run_in_db(
     _started_at: String,
     started_instant: Instant,
     control: Option<&PluginActionControl>,
+    event_sink: Option<&PluginActionEventSink>,
 ) -> Result<(), PluginError> {
+    let error_message = outcome.failure_message.clone();
+    let exit_code = outcome.exit_code;
     let control_reason = control.and_then(|control| control.cancel_reason());
     let timed_out = outcome.timed_out || control_reason == Some(CancelReason::Timeout);
     let cancelled = outcome.cancelled
@@ -5240,6 +5307,9 @@ fn finalize_run_in_db(
     let result_json = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
     let registration = RegistrationService::new(db);
     let mut captured: Option<PluginError> = None;
+    // (registration_id, finished_at) recorded only when this call actually
+    // moves a `running` row to a terminal state, i.e. emits exactly once.
+    let mut finalized: Option<(String, String)> = None;
     let result = registration.write_txn(|tx| {
         let row: Option<(String, String)> = tx
             .query_row(
@@ -5298,10 +5368,25 @@ fn finalize_run_in_db(
             &ts,
         )
         .map_err(RegistrationError::storage)?;
+        finalized = Some((registration_id, ts));
         Ok(())
     });
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let (Some(sink), Some((registration_id, finished_at)), Some(status)) =
+                (event_sink, finalized, terminal_event_status(state))
+            {
+                sink(PluginActionTerminalEvent {
+                    registration_id,
+                    run_id: run_id.to_string(),
+                    status: status.to_string(),
+                    exit_code,
+                    error_message,
+                    finished_at,
+                });
+            }
+            Ok(())
+        }
         Err(error) => Err(match captured {
             Some(error) => error,
             None => PluginError::from_registration(error),
@@ -6895,5 +6980,157 @@ mod tests {
             (view.state != PluginActionState::Running).then_some(view)
         });
         assert_eq!(cancelled.state, PluginActionState::Cancelled);
+    }
+
+    #[test]
+    fn plugin_action_terminal_events_cover_four_states_and_optional_sink() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let data_dir = TempPackage::new("action-events-data");
+        let manifest = base_plugin_manifest("home.example.action-events", "1.0.0");
+        let pkg = plugin_package("home.example.action-events", "1.0.0", &manifest);
+        let plugin = register(&db, &pkg);
+        let executor = ControlledExecutor::new(PluginActionOutcome::exited(0));
+        let events: Arc<Mutex<Vec<PluginActionTerminalEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let manager = PluginActionManager::with_executor(
+            db.clone(),
+            data_dir.root.clone(),
+            executor.clone(),
+            17890,
+        )
+        .with_event_sink(Arc::new(move |event| {
+            captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+        }));
+        let wait_events = |expected: usize| -> Vec<PluginActionTerminalEvent> {
+            wait_until(Duration::from_secs(3), || {
+                let snapshot = events
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                (snapshot.len() >= expected).then_some(snapshot)
+            })
+        };
+        let start_action = || {
+            manager
+                .start(StartPluginActionRequest::new(
+                    &plugin.id,
+                    "act",
+                    "sidebarPage:main",
+                ))
+                .unwrap()
+        };
+        let wait_started = |count: usize| {
+            wait_until(Duration::from_secs(3), || {
+                (executor.started_count() == count).then_some(())
+            })
+        };
+        let wait_terminal = |run_id: &str| {
+            wait_until(Duration::from_secs(3), || {
+                let view = manager.get_run(run_id).ok()?;
+                (view.state != PluginActionState::Running).then_some(view)
+            })
+        };
+
+        // 1. succeeded
+        let succeeded_run = start_action();
+        wait_started(1);
+        executor.release();
+        let succeeded_view = wait_terminal(&succeeded_run.id);
+        assert_eq!(succeeded_view.state, PluginActionState::Succeeded);
+        let first = wait_events(1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].registration_id, plugin.id);
+        assert_eq!(first[0].run_id, succeeded_run.id);
+        assert_eq!(first[0].status, "succeeded");
+        assert_eq!(first[0].exit_code, Some(0));
+        assert_eq!(first[0].error_message, None);
+        assert_eq!(
+            Some(first[0].finished_at.clone()),
+            succeeded_view.finished_at.clone()
+        );
+        // Wire shape contract (camelCase keys).
+        let payload = serde_json::to_value(&first[0]).unwrap();
+        for key in [
+            "registrationId",
+            "runId",
+            "status",
+            "exitCode",
+            "errorMessage",
+            "finishedAt",
+        ] {
+            assert!(payload.get(key).is_some(), "missing event field {key}");
+        }
+
+        // 2. failed
+        *executor.outcome.lock().unwrap() = PluginActionOutcome::failed("boom");
+        let failed_run = start_action();
+        wait_started(2);
+        let failed_view = wait_terminal(&failed_run.id);
+        assert_eq!(failed_view.state, PluginActionState::Failed);
+        let after_failed = wait_events(2);
+        assert_eq!(after_failed.len(), 2);
+        assert_eq!(after_failed[1].run_id, failed_run.id);
+        assert_eq!(after_failed[1].status, "failed");
+        assert_eq!(after_failed[1].exit_code, None);
+        assert_eq!(after_failed[1].error_message.as_deref(), Some("boom"));
+        assert_eq!(after_failed[1].finished_at, failed_view.finished_at.unwrap());
+
+        // 3. cancelled (hold the executor gate closed so cancel lands first)
+        *executor.outcome.lock().unwrap() = PluginActionOutcome::exited(0);
+        *executor.gate.0.lock().unwrap() = false;
+        let cancelled_run = start_action();
+        wait_started(3);
+        manager.cancel(&cancelled_run.id).unwrap();
+        let cancelled_view = wait_terminal(&cancelled_run.id);
+        assert_eq!(cancelled_view.state, PluginActionState::Cancelled);
+        let after_cancelled = wait_events(3);
+        assert_eq!(after_cancelled.len(), 3);
+        assert_eq!(after_cancelled[2].run_id, cancelled_run.id);
+        assert_eq!(after_cancelled[2].status, "cancelled");
+        assert_eq!(
+            after_cancelled[2].finished_at,
+            cancelled_view.finished_at.unwrap()
+        );
+
+        // 4. timeout
+        let mut timed_out = PluginActionOutcome::exited(0);
+        timed_out.timed_out = true;
+        *executor.outcome.lock().unwrap() = timed_out;
+        executor.release();
+        let timeout_run = start_action();
+        wait_started(4);
+        let timeout_view = wait_terminal(&timeout_run.id);
+        assert_eq!(timeout_view.state, PluginActionState::TimedOut);
+        let after_timeout = wait_events(4);
+        assert_eq!(after_timeout.len(), 4);
+        assert_eq!(after_timeout[3].run_id, timeout_run.id);
+        assert_eq!(after_timeout[3].status, "timeout");
+        assert_eq!(after_timeout[3].exit_code, Some(0));
+        assert_eq!(after_timeout[3].error_message, None);
+        assert_eq!(
+            after_timeout[3].finished_at,
+            timeout_view.finished_at.unwrap()
+        );
+
+        // Without a sink (cleared hook) runs behave identically and emit nothing.
+        manager.clear_event_sink();
+        *executor.outcome.lock().unwrap() = PluginActionOutcome::exited(0);
+        let unsunk_run = start_action();
+        wait_started(5);
+        let unsunk_view = wait_terminal(&unsunk_run.id);
+        assert_eq!(unsunk_view.state, PluginActionState::Succeeded);
+        std::thread::sleep(Duration::from_millis(100));
+        let total = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert_eq!(total, 4, "exactly one terminal event per sunk run");
+        assert_eq!(
+            manager.get_run(&unsunk_run.id).unwrap().state,
+            PluginActionState::Succeeded
+        );
     }
 }

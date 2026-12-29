@@ -45,6 +45,8 @@ pub fn run() {
     let setup_lifecycle = lifecycle.clone();
     let plugin_protocol = lifecycle.media_protocol();
     let media_protocol_async = lifecycle.media_protocol();
+    let log_append_state =
+        runtime::log_stream::LogAppendState::new(lifecycle.database(), data_dir.clone());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol(
@@ -61,7 +63,10 @@ pub fn run() {
             },
         )
         .manage(AppState::new(lifecycle, data_dir.clone()))
+        .manage(log_append_state)
         .invoke_handler(tauri::generate_handler![
+            runtime::log_stream::subscribe_log_append,
+            runtime::log_stream::unsubscribe_log_append,
             commands::get_shell_navigation,
             commands::get_dashboard,
             commands::get_activity_page,
@@ -177,6 +182,12 @@ pub fn run() {
                 let invalidation_handle = handle.clone();
                 setup_lifecycle.database().set_invalidation_sink(Arc::new(move |event| {
                     let _ = invalidation_handle.emit("pm-invalidation", &event);
+                }));
+            }
+            {
+                let action_handle = handle.clone();
+                setup_lifecycle.plugin_actions().set_event_sink(Arc::new(move |event| {
+                    let _ = action_handle.emit("pm-plugin-action", &event);
                 }));
             }
             let listener_handle = handle.clone();
