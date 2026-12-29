@@ -1,0 +1,40 @@
+# v1.3 架构整备计划（依据 docs/architecture-review-v1.3.md）
+
+目标：按评审路线图完成「修闭环 → 通推流 → 拆巨石 → 自动化契约」四阶段整备，
+每阶段结束保持全量测试绿灯并推送。工作分支：`arch/v1.3-phase1`。
+
+## 阶段一：v1.3 实机收官与阻断级闭环修复（P0）
+
+- [x] 1.1 CSP 与最小权限 `f3057cd`：正式 CSP 增补 `frame-src http://pm-plugin.localhost http://127.0.0.1:* http://localhost:*`、`media-src 'self' http://pm-media.localhost blob:`、img-src 放行 pm-plugin/pm-media/blob；移除生产包 `ws://localhost:5173`（开发期分离至 `tauri.dev.conf.json` + `npm run tauri:dev`，README 已更新 `5355ce8`）；capabilities 删除 `opener:allow-open-path`，`opener:allow-open-url` 收紧为 http/https scope
+- [x] 1.2 插件主题真实持久化 `995fb1b`：后端校验 plugin 主题（存在性、插件存活、槽位启用、preferredLight/Dark 的 appearance 匹配）；前端 shellPort 透传合法 plugin ID；真实 createShellPort 契约测试；更正验收记录 A-12.3-06 假阳性
+- [x] 1.3 停机排空与令牌吊销 `08c5189`：PluginActionManager/MediaProtocol 归 Lifecycle 统一持有；停机等待/强制阶段纳入插件动作活跃数后再清理 run 目录；撤权/改根/重载/归档/停机全路径吊销媒体令牌
+- [x] 1.4 归档详情查询 `dd1607d`：`get_archived_registration_detail` 读模型 + IPC + client 绑定（快照字段 + 游标分页活动，not_found 语义）
+- [ ] 1.4 前端 RemovedArchivePage 接入单次查询（进行中）
+- [ ] 阶段一集成验证 + 推送 + 安装包冒烟
+
+## 阶段二：响应式失效推流与插件桥能力补齐（约 1 周）
+
+- [ ] 2.1 `pm-invalidation` 推送总线：`with_write_txn` 提交后钩子（锁外发射、50–100ms 节流合并）携带 `{revision, scopes}`；前端 `useShellInvalidation` 按 revision 精准重拉；后台计划触发/服务恢复/外部网关调用/熔断告警秒级反映
+- [ ] 2.2 去轮询：插件动作终态与运行日志接入 Tauri Event/Channel，移除 `actionRunner.ts` 400ms 轮询；打通 `ManagedLog.tsx` 的 `subscribe` 增量流
+- [ ] 2.3 补齐 window.pm 桥：PluginKvStore 读写 IPC、`notify.send`、`host.openExternalUrl/revealPath`、`capabilities.*`、`ai.*` 宿主桥路由，清空 `bridge.ts` 26 处 `notWired`；规划外方法在能力协商阶段显式拦截
+
+## 阶段三：模块化拆解与 IPC 类型契约自动化（1–2 周）
+
+- [ ] 3.1 `config_service.rs`（8,111 行）按 `ConfigSectionCodec` Trait 拆解至 application/config/{schema_v1_v3,registrations,notifications,gateway,plugins}_codec.rs，消除跨模块常量复制
+- [ ] 3.2 `task_service.rs` / `plugins.rs` / `ai_gateway.rs` / `commands.rs` 按子域目录化拆分；>500 行内联测试拆独立 tests.rs
+- [ ] 3.3 `lib.rs` 收敛为 `pub(crate) mod` + 窄门面（testing_facade）；分批移除 36 处 `#![allow(dead_code)]`
+- [ ] 3.4 specta/tauri-specta 自动生成 `src/api/generated.ts`，替代 2,704 行手写 client.ts DTO
+- [ ] 3.5 前端 `components/pages/` 41 个扁平文件按 features/{dashboard,tasks,services,gateway,notifications,config,history,plugins} + shared/ui 归位
+
+## 阶段四：存储并发化、真异步网络栈与工程护栏（1–2 周）
+
+- [ ] 4.1 SQLite 读写分离：1 Writer + N Read-Only WAL 连接池；`with_write_txn<T,E>` 泛型错误废除 `TASKERR:` 字符串协议；消除 read_models N+1 与 read_json 中间 Map
+- [ ] 4.2 axum + reqwest 真流式网关：替换手写阻塞监听器与 unsafe WinHTTP FFI；端到端增量 SSE、断连即取消上游；RequestWatch 挂载 `/executions/{id}/watch`
+- [ ] 4.3 冻结 `0001_initial_schema.sql`（SHA-256 锁定）；`0002` 前向迁移补 sortOrder/allowedInputRoots；Retention GC（audit/deliveries/activities/历史 executions）；`.github/workflows/ci.yml` + Biome
+
+## 验收指标（评审 §7）
+
+- 单一源文件生产代码 ≤1,200 行；`#![allow(dead_code)]` 36→0；lib.rs 不暴露 infrastructure/platform
+- 前端零手写后端镜像 DTO；notWired 清零；插件主题/桥方法真实链路集成测试覆盖
+- 后台写入后 UI ≤150ms 自动同步；插件动作零轮询；SSE TTFT 对齐上游首 chunk
+- 读写连接分离；真实 WebView2 下沙箱 iframe、媒体 Range 拖动、撤权即时中断实测通过
