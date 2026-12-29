@@ -10,6 +10,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { LogEntryDto, LogPage, LoggingState } from '@/api/client'
+import {
+  subscribeLogAppend,
+  subscribeLogAppendEvents,
+  unsubscribeLogAppend,
+} from '@/events'
 import { LogViewer, type LogLine } from '@/components/LogViewer'
 import { t } from '@/i18n'
 
@@ -192,6 +197,57 @@ export function ManagedLogPanel({ port, source }: ManagedLogPanelProps) {
     }
   }
 
+  /**
+   * 实时增量订阅（评审 2.2 前端）：初始页就绪后先 `listen('pm-log-append')`
+   * 防漏，再 `subscribe_log_append` 以已加载的前向游标（tailCursorRef）登记，
+   * 使订阅起点衔接初始页尾（不丢行不重复）。批次经 `mergeEntries` 按 seq
+   * 去重合入唯一的 entries 状态（而非 LogViewer 的 appended 缓冲），与手动
+   * 「刷新新日志」共用同一数据源与去重逻辑，避免双通道重复行。
+   * 事件桥不可用或登记失败时静默回退：保留现有手动刷新行为，不伪造增量。
+   * 卸载/切换会话时退订事件并 `unsubscribe_log_append` 取消登记。
+   */
+  const subscribeAppend = useMemo(() => {
+    if (!meta?.logAvailable) return undefined
+    const kind = sourceKind
+    const sessionId = sourceId
+    const epoch = epochRef.current
+    return (_onBatch: (batch: readonly LogLine[]) => void) => {
+      let active = true
+      let unlisten: (() => void) | null = null
+      void (async () => {
+        try {
+          unlisten = subscribeLogAppendEvents((event) => {
+            if (!active || epoch !== epochRef.current) return
+            if (event.sessionId !== sessionId) return
+            const batch = event.entries
+            if (batch.length === 0) return
+            let maxOffset = tailCursorRef.current
+            for (const entry of batch) {
+              if (entry.offset > maxOffset) maxOffset = entry.offset
+            }
+            tailCursorRef.current = maxOffset
+            setEntries((previous) => mergeEntries(previous, batch))
+          })
+          await subscribeLogAppend(kind, sessionId, tailCursorRef.current)
+          if (!active) {
+            // 退订发生在登记完成之前：立即取消后端登记。
+            void unsubscribeLogAppend(kind, sessionId)
+          }
+        } catch {
+          // 没有 Tauri 事件桥或登记失败：保持现有手动刷新行为。
+        }
+      })()
+      return () => {
+        active = false
+        if (unlisten) {
+          unlisten()
+          unlisten = null
+        }
+        void unsubscribeLogAppend(kind, sessionId)
+      }
+    }
+  }, [meta?.logAvailable, sourceKind, sourceId])
+
   const lines = useMemo<LogLine[]>(
     () =>
       entries.map((entry) => ({
@@ -277,6 +333,7 @@ export function ManagedLogPanel({ port, source }: ManagedLogPanelProps) {
         totalBytes={meta.totalBytes}
         byteLimit={meta.byteLimit}
         availableStreams={MANAGED_STREAMS}
+        subscribe={subscribeAppend}
       />
     </div>
   )
