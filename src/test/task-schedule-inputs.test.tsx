@@ -7,7 +7,7 @@ import {
   parseInputSpecs,
   scheduledInputsDraft,
   validateScheduledInputs,
-} from '@/components/pages/inputModel'
+} from '@/shared/ui/inputModel'
 import type { ShellPort } from '@/components/shell/contracts'
 import {
   SAMPLE_TIME,

@@ -24,7 +24,7 @@ import type {
 } from '@/api/client'
 import { formatDateTime, isoTitle, t, type MessageKey } from '@/i18n'
 
-import { describeFailure } from './errors'
+import { describeFailure } from '@/shared/ui/errors'
 import {
   activitySeverityLabel,
   activitySeverityTone,
@@ -35,9 +35,9 @@ import {
   requestStatusTone,
   serviceStateLabel,
   serviceStateTone,
-} from './labels'
-import { ManagedLogPanel } from './ManagedLog'
-import type { PagesPort } from './port'
+} from '@/shared/ui/labels'
+import { ManagedLogPanel } from '@/shared/ui/ManagedLog'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   ActionButton,
   InlineNotice,
@@ -49,8 +49,8 @@ import {
   Section,
   StatusBadge,
   type KeyValueItem,
-} from './ui'
-import { usePageResource } from './usePageResource'
+} from '@/shared/ui/ui'
+import { usePageResource } from '@/shared/ui/usePageResource'
 
 const HISTORY_LIMIT = 10
 const ACTION_RUN_LIMIT = 20

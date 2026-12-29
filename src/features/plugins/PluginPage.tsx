@@ -8,7 +8,7 @@ import type {
   PluginThemeSpec,
   ServiceBindingView,
 } from '@/api/client'
-import type { PagesPort } from '@/components/pages/port'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   ActionButton,
   InlineNotice,
@@ -18,13 +18,13 @@ import {
   PageErrorState,
   Section,
   StatusBadge,
-} from '@/components/pages/ui'
+} from '@/shared/ui/ui'
 import { pluginManagePath } from '@/components/shell/router'
 import { formatDateTime, isoTitle, t, type MessageKey } from '@/i18n'
 
 import { validateDevUiUrl } from './bridge'
 import { usePluginHost } from './PluginHostContext'
-import { pluginRunWarnings } from '@/components/pages/protocolModel'
+import { pluginRunWarnings } from '@/shared/ui/protocolModel'
 import { PluginSlotHost } from './PluginSlotHost'
 
 const SLOT_GROUPS: readonly { slot: PluginSlotKind; label: MessageKey }[] = [

@@ -7,14 +7,14 @@
 import { useRef, useState, type FormEvent } from 'react'
 
 import type { AiProviderView, ModelRouteView } from '@/api/client'
-import { describeFailure } from '@/components/pages/errors'
-import type { PagesPort } from '@/components/pages/port'
+import { describeFailure } from '@/shared/ui/errors'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   ActionButton,
   InlineNotice,
   LoadingState,
   StatusBadge,
-} from '@/components/pages/ui'
+} from '@/shared/ui/ui'
 import { t } from '@/i18n'
 
 import {

@@ -11,7 +11,7 @@ import type {
   NotificationTestResult,
   QuietHours,
 } from '@/api/client'
-import type { PagesPort } from '@/components/pages/port'
+import type { PagesPort } from '@/shared/ui/port'
 import type { ShellPort } from '@/components/shell/contracts'
 import { SAMPLE_TIME, navSnapshot, pagesPort, renderApp } from './helpers'
 

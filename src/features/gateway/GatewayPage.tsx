@@ -16,15 +16,15 @@ import type {
   GatewayUsageSummary,
   ModelRouteView,
 } from '@/api/client'
-import { describeFailure } from '@/components/pages/errors'
-import type { PagesPort } from '@/components/pages/port'
+import { describeFailure } from '@/shared/ui/errors'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   ActionButton,
   CopyButton,
   InlineNotice,
   LoadingState,
   StatusBadge,
-} from '@/components/pages/ui'
+} from '@/shared/ui/ui'
 import type { ShellNavigationSnapshot } from '@/components/shell/contracts'
 import { t } from '@/i18n'
 

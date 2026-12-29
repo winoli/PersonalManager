@@ -13,9 +13,9 @@ import { ROUTES, servicePath, taskPath } from '@/components/shell/router'
 import { PluginDashboardWidgets } from '@/features/plugins/PluginDashboardWidgets'
 import { formatDateTime, formatShortDateTime, isoTitle, t } from '@/i18n'
 
-import { describeFailure } from './errors'
-import { ExecutionFacts } from './execution'
-import { openExternalUrl } from './openExternal'
+import { describeFailure } from '@/shared/ui/errors'
+import { ExecutionFacts } from '@/shared/ui/execution'
+import { openExternalUrl } from '@/shared/ui/openExternal'
 import {
   DASHBOARD_SERVICE_GROUP_ORDER,
   activitySeverityLabel,
@@ -25,9 +25,9 @@ import {
   describeSchedule,
   serviceStateLabel,
   serviceStateTone,
-} from './labels'
-import type { PagesPort } from './port'
-import { formatCountdown } from './time'
+} from '@/shared/ui/labels'
+import type { PagesPort } from '@/shared/ui/port'
+import { formatCountdown } from '@/shared/ui/time'
 import {
   ActionButton,
   CopyButton,
@@ -38,9 +38,9 @@ import {
   RefreshNotice,
   Section,
   StatusBadge,
-} from './ui'
-import { useNow } from './useNow'
-import { usePageResource } from './usePageResource'
+} from '@/shared/ui/ui'
+import { useNow } from '@/shared/ui/useNow'
+import { usePageResource } from '@/shared/ui/usePageResource'
 
 export interface DashboardPageProps {
   port: PagesPort

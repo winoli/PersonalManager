@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { PluginPackageDetail } from '@/api/client'
 import { pluginViewPath } from '@/components/shell/router'
 import type { ShellNavigationSnapshot } from '@/components/shell/contracts'
-import { ActionButton, InlineNotice, LoadingState, Section } from '@/components/pages/ui'
+import { ActionButton, InlineNotice, LoadingState, Section } from '@/shared/ui/ui'
 import { t } from '@/i18n'
 
 import { usePluginHost } from './PluginHostContext'

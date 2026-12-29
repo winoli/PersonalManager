@@ -23,7 +23,7 @@ import type {
   ModelTarget,
   ScriptAiPolicy,
 } from '@/api/client'
-import type { BadgeTone } from '@/components/pages/labels'
+import type { BadgeTone } from '@/shared/ui/labels'
 import { t } from '@/i18n'
 
 export const AUDIT_PAGE_SIZE = 50

@@ -14,12 +14,12 @@ import type {
 } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
-import { describeFailure } from './errors'
-import { HistorySection } from './HistorySection'
-import { serviceStateLabel, serviceStateTone, triggerLabel } from './labels'
-import type { PagesPort } from './port'
-import { StructuredEvents } from './StructuredEvents'
-import { formatDurationMs } from './time'
+import { describeFailure } from '@/shared/ui/errors'
+import { HistorySection } from '@/shared/ui/HistorySection'
+import { serviceStateLabel, serviceStateTone, triggerLabel } from '@/shared/ui/labels'
+import type { PagesPort } from '@/shared/ui/port'
+import { StructuredEvents } from '@/shared/ui/StructuredEvents'
+import { formatDurationMs } from '@/shared/ui/time'
 import {
   ActionButton,
   InlineNotice,
@@ -28,8 +28,8 @@ import {
   Mono,
   StatusBadge,
   type KeyValueItem,
-} from './ui'
-import { useHistoryList } from './useHistoryList'
+} from '@/shared/ui/ui'
+import { useHistoryList } from '@/shared/ui/useHistoryList'
 
 /** 会话键值项：当前会话、上次会话与历史会话详情共用同一组字段与文案。 */
 export function serviceSessionItems(

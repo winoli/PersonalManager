@@ -14,7 +14,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { ServicePolicyDto } from '@/api/client'
 import { t } from '@/i18n'
 
-import { describeFailure } from './errors'
+import { describeFailure } from '@/shared/ui/errors'
 import {
   buildServicePolicy,
   sameServicePolicyForm,
@@ -22,9 +22,9 @@ import {
   type ServicePolicyField,
   type ServicePolicyFieldErrors,
   type ServicePolicyFormState,
-} from './policyModel'
-import type { PagesPort } from './port'
-import { ActionButton, InlineNotice } from './ui'
+} from '@/shared/ui/policyModel'
+import type { PagesPort } from '@/shared/ui/port'
+import { ActionButton, InlineNotice } from '@/shared/ui/ui'
 
 interface Notice {
   tone: 'success' | 'error'

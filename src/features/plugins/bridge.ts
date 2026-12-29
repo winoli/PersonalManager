@@ -4,7 +4,7 @@ import type {
   PluginAiMessage,
   PluginPackageDetail,
 } from '@/api/client'
-import type { PagesPort } from '@/components/pages/port'
+import type { PagesPort } from '@/shared/ui/port'
 import type {
   Appearance,
   BuiltinThemeId,

@@ -13,8 +13,8 @@ import {
   groupProtocolWarnings,
   normalizeProtocolWarnings,
   type NormalizedProtocolWarning,
-} from './protocolModel'
-import { StatusBadge } from './ui'
+} from '@/shared/ui/protocolModel'
+import { StatusBadge } from '@/shared/ui/ui'
 
 function payloadText(payload: unknown): string {
   if (payload === null || payload === undefined) return t('common.dash')

@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { ServicePolicyDto } from '@/api/client'
-import { buildServicePolicy, servicePolicyToForm } from '@/components/pages/policyModel'
+import { buildServicePolicy, servicePolicyToForm } from '@/shared/ui/policyModel'
 import type { ShellPort } from '@/components/shell/contracts'
 import {
   navSnapshot,

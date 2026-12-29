@@ -20,7 +20,7 @@ import type {
   NotificationRouteSourceScope,
   QuietHours,
 } from '@/api/client'
-import type { BadgeTone } from '@/components/pages/labels'
+import type { BadgeTone } from '@/shared/ui/labels'
 import { t } from '@/i18n'
 
 export const CHANNEL_TYPES: readonly NotificationChannelType[] = [

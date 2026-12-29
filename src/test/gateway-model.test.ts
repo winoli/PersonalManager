@@ -48,7 +48,7 @@ import {
   validateModelRouteDraft,
   validateProviderDraft,
   validateQuotaForm,
-} from '@/components/pages/gatewayModel'
+} from '@/features/gateway/gatewayModel'
 
 function provider(overrides: Partial<AiProviderView> = {}): AiProviderView {
   return {

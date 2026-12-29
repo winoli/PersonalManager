@@ -1,7 +1,7 @@
 import { fireEvent, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 
-import { normalizeProtocolWarnings, groupProtocolWarnings } from '@/components/pages/protocolModel'
+import { normalizeProtocolWarnings, groupProtocolWarnings } from '@/shared/ui/protocolModel'
 import { renderApp } from './helpers'
 import { executionDetail, navSnapshot, pagesPort, SAMPLE_TIME, taskDetail } from './helpers'
 import type { ShellPort } from '@/components/shell/contracts'

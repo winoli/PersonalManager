@@ -15,7 +15,7 @@ import {
   ActionButton,
   InlineNotice,
   LoadingState,
-} from '@/components/pages/ui'
+} from '@/shared/ui/ui'
 import { errorMessage } from '@/components/shell/format'
 import { pluginViewPath } from '@/components/shell/router'
 import { t, type MessageKey } from '@/i18n'

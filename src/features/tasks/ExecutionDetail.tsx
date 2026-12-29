@@ -6,11 +6,11 @@
 import type { AttemptDto, ExecutionDetail } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
-import { attemptLabel, attemptTone, failureLabel } from './labels'
+import { attemptLabel, attemptTone, failureLabel } from '@/shared/ui/labels'
 import { ProtocolDiagnostics } from './ProtocolDiagnostics'
-import { StructuredEvents } from './StructuredEvents'
-import { formatSpan } from './time'
-import { ActionButton, KeyValueList, Mono, StatusBadge, type KeyValueItem } from './ui'
+import { StructuredEvents } from '@/shared/ui/StructuredEvents'
+import { formatSpan } from '@/shared/ui/time'
+import { ActionButton, KeyValueList, Mono, StatusBadge, type KeyValueItem } from '@/shared/ui/ui'
 
 function attemptItems(attempt: AttemptDto): KeyValueItem[] {
   const items: KeyValueItem[] = [

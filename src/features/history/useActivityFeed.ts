@@ -7,8 +7,8 @@ import type {
   ActivitySeverity,
 } from '@/api/client'
 
-import { describeFailure } from './errors'
-import type { PagesPort } from './port'
+import { describeFailure } from '@/shared/ui/errors'
+import type { PagesPort } from '@/shared/ui/port'
 
 export type ActivityRange = 'all' | 'hour' | 'day' | 'week' | 'month'
 

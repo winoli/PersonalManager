@@ -7,7 +7,7 @@ import {
   refillDraft,
   validateDraft,
   defaultDraft,
-} from '@/components/pages/inputModel'
+} from '@/shared/ui/inputModel'
 import { navSnapshot, pagesPort, renderApp, requestReceipt, taskDetail } from './helpers'
 
 function basePort(overrides: Partial<ShellPort> = {}): ShellPort {

@@ -16,8 +16,8 @@ import type {
 } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
-import { describeFailure } from './errors'
-import { HistorySection } from './HistorySection'
+import { describeFailure } from '@/shared/ui/errors'
+import { HistorySection } from '@/shared/ui/HistorySection'
 import {
   attemptLabel,
   attemptTone,
@@ -28,9 +28,9 @@ import {
   requestStatusLabel,
   requestStatusTone,
   triggerLabel,
-} from './labels'
-import type { PagesPort } from './port'
-import { formatDurationMs } from './time'
+} from '@/shared/ui/labels'
+import type { PagesPort } from '@/shared/ui/port'
+import { formatDurationMs } from '@/shared/ui/time'
 import {
   ActionButton,
   InlineNotice,
@@ -39,8 +39,8 @@ import {
   Mono,
   StatusBadge,
   type KeyValueItem,
-} from './ui'
-import { useHistoryList } from './useHistoryList'
+} from '@/shared/ui/ui'
+import { useHistoryList } from '@/shared/ui/useHistoryList'
 
 export interface TaskHistoryProps {
   port: PagesPort

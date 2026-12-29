@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { PluginPackageDetail } from '@/api/client'
-import type { PagesPort } from '@/components/pages/port'
-import { InlineNotice, LoadingState } from '@/components/pages/ui'
+import type { PagesPort } from '@/shared/ui/port'
+import { InlineNotice, LoadingState } from '@/shared/ui/ui'
 import { t } from '@/i18n'
 
 import {

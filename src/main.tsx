@@ -1,7 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import { createPagesClientPort } from './components/pages/clientPort'
+import { createPagesClientPort } from './shared/ui/clientPort'
 import { subscribeNavigateEvents } from './components/shell/navigationEvents'
 import { createShellPort } from './api/shellPort'
 import { App } from './App'

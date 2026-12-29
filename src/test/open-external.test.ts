@@ -4,7 +4,7 @@ const openUrlMock = vi.hoisted(() => vi.fn())
 
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }))
 
-import { isHttpUrl, openExternalUrl } from '@/components/pages/openExternal'
+import { isHttpUrl, openExternalUrl } from '@/shared/ui/openExternal'
 
 describe('openExternal（系统浏览器外链）', () => {
   beforeEach(() => {

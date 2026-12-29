@@ -24,8 +24,8 @@ import {
   activityCategoryLabel,
   activitySeverityLabel,
   activitySeverityTone,
-} from './labels'
-import type { PagesPort } from './port'
+} from '@/shared/ui/labels'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   ActionButton,
   InlineNotice,
@@ -33,7 +33,7 @@ import {
   PageErrorState,
   RefreshNotice,
   StatusBadge,
-} from './ui'
+} from '@/shared/ui/ui'
 import {
   useActivityFeed,
   type ActivityFilters,

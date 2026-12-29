@@ -12,8 +12,8 @@ import type {
   NotificationRoute,
   QuietHours,
 } from '@/api/client'
-import { describeFailure } from '@/components/pages/errors'
-import type { PagesPort } from '@/components/pages/port'
+import { describeFailure } from '@/shared/ui/errors'
+import type { PagesPort } from '@/shared/ui/port'
 
 import { NotificationChannelsPanel } from './NotificationChannelsPanel'
 import { NotificationDeliveriesPanel, type DeliveriesError } from './NotificationDeliveriesPanel'

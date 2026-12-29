@@ -46,7 +46,7 @@ import type {
   TaskScheduleSnapshot,
 } from '@/api/client'
 import { App, type NavigateEventsSubscriber } from '@/App'
-import type { PagesPort } from '@/components/pages/port'
+import type { PagesPort } from '@/shared/ui/port'
 import type {
   AppearanceUpdate,
   NavigationItem,

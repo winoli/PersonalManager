@@ -25,10 +25,10 @@ import type {
 } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
-import { describeFailure } from './errors'
+import { describeFailure } from '@/shared/ui/errors'
 import { ExecutionDetailView } from './ExecutionDetail'
-import { ExecutionFacts } from './execution'
-import { InputForm } from './InputForm'
+import { ExecutionFacts } from '@/shared/ui/execution'
+import { InputForm } from '@/shared/ui/InputForm'
 import {
   clearSecretValues,
   defaultDraft,
@@ -36,7 +36,7 @@ import {
   refillDraft,
   validateDraft,
   type InputDraft,
-} from './inputModel'
+} from '@/shared/ui/inputModel'
 import {
   actionAvailability,
   executionLabel,
@@ -49,13 +49,13 @@ import {
   summaryLabel,
   summaryTone,
   triggerLabel,
-} from './labels'
-import { ManagedLogPanel } from './ManagedLog'
-import type { PagesPort } from './port'
+} from '@/shared/ui/labels'
+import { ManagedLogPanel } from '@/shared/ui/ManagedLog'
+import type { PagesPort } from '@/shared/ui/port'
 import { TaskExecutionHistory, TaskRequestHistory } from './TaskHistory'
 import { TaskPolicyEditor } from './TaskPolicyEditor'
 import { TaskScheduleEditor } from './TaskScheduleEditor'
-import { formatSpan } from './time'
+import { formatSpan } from '@/shared/ui/time'
 import {
   ActionButton,
   CopyButton,
@@ -68,9 +68,9 @@ import {
   Section,
   StatusBadge,
   type KeyValueItem,
-} from './ui'
-import { useNow } from './useNow'
-import { usePageResource } from './usePageResource'
+} from '@/shared/ui/ui'
+import { useNow } from '@/shared/ui/useNow'
+import { usePageResource } from '@/shared/ui/usePageResource'
 import { PluginDetailExtensions } from '@/features/plugins/PluginDetailExtensions'
 
 export interface TaskPageProps {

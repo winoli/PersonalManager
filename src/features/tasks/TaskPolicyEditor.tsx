@@ -13,7 +13,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { OverlapPolicy, TaskPolicyDto } from '@/api/client'
 import { t } from '@/i18n'
 
-import { describeFailure } from './errors'
+import { describeFailure } from '@/shared/ui/errors'
 import {
   buildTaskPolicy,
   sameTaskPolicyForm,
@@ -21,9 +21,9 @@ import {
   type TaskPolicyField,
   type TaskPolicyFieldErrors,
   type TaskPolicyFormState,
-} from './policyModel'
-import type { PagesPort } from './port'
-import { ActionButton, InlineNotice } from './ui'
+} from '@/shared/ui/policyModel'
+import type { PagesPort } from '@/shared/ui/port'
+import { ActionButton, InlineNotice } from '@/shared/ui/ui'
 
 interface Notice {
   tone: 'success' | 'error'

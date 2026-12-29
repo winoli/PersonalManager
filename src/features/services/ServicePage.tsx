@@ -18,18 +18,18 @@ import { ExternalLink, Play, RotateCw, Square } from 'lucide-react'
 import type { ServiceDetail } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
-import { describeFailure } from './errors'
+import { describeFailure } from '@/shared/ui/errors'
 import {
   actionAvailability,
   serviceStateLabel,
   serviceStateTone,
-} from './labels'
-import { ManagedLogPanel } from './ManagedLog'
-import { openExternalUrl } from './openExternal'
-import type { PagesPort } from './port'
+} from '@/shared/ui/labels'
+import { ManagedLogPanel } from '@/shared/ui/ManagedLog'
+import { openExternalUrl } from '@/shared/ui/openExternal'
+import type { PagesPort } from '@/shared/ui/port'
 import { ServicePolicyEditor } from './ServicePolicyEditor'
 import { serviceSessionItems, ServiceSessionHistory } from './ServiceHistory'
-import { formatCountdown, formatElapsed } from './time'
+import { formatCountdown, formatElapsed } from '@/shared/ui/time'
 import {
   ActionButton,
   CopyButton,
@@ -42,9 +42,9 @@ import {
   Section,
   StatusBadge,
   type KeyValueItem,
-} from './ui'
-import { useNow } from './useNow'
-import { usePageResource } from './usePageResource'
+} from '@/shared/ui/ui'
+import { useNow } from '@/shared/ui/useNow'
+import { usePageResource } from '@/shared/ui/usePageResource'
 import { PluginDetailExtensions } from '@/features/plugins/PluginDetailExtensions'
 
 export interface ServicePageProps {

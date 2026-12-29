@@ -7,8 +7,8 @@ import {
   normalizeUiBlockDocuments,
   type UiBlockDocument,
 } from '@/components/declarative-ui/model'
-import type { PagesPort } from '@/components/pages/port'
-import { ActionButton, InlineNotice, LoadingState } from '@/components/pages/ui'
+import type { PagesPort } from '@/shared/ui/port'
+import { ActionButton, InlineNotice, LoadingState } from '@/shared/ui/ui'
 import { t } from '@/i18n'
 
 import { startPluginAction, waitForPluginAction } from './actionRunner'

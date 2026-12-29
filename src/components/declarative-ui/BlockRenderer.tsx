@@ -15,10 +15,10 @@ import {
   parseInputSpecs,
   validateDraft,
   type InputDraft,
-} from '@/components/pages/inputModel'
-import { InputForm } from '@/components/pages/InputForm'
-import type { PagesPort } from '@/components/pages/port'
-import { ActionButton, InlineNotice, KeyValueList, Mono } from '@/components/pages/ui'
+} from '@/shared/ui/inputModel'
+import { InputForm } from '@/shared/ui/InputForm'
+import type { PagesPort } from '@/shared/ui/port'
+import { ActionButton, InlineNotice, KeyValueList, Mono } from '@/shared/ui/ui'
 import { pluginViewPath } from '@/components/shell/router'
 import {
   notWired,

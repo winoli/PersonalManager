@@ -20,17 +20,17 @@ import type {
 } from '@/api/client'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
-import { describeFailure } from './errors'
-import { InputForm } from './InputForm'
+import { describeFailure } from '@/shared/ui/errors'
+import { InputForm } from '@/shared/ui/InputForm'
 import {
   scheduledInputsDraft,
   validateScheduledInputs,
   type InputDraft,
   type InputSpec,
   type ScheduledInputBlocker,
-} from './inputModel'
-import { describeSchedule, weekdayLabel } from './labels'
-import type { PagesPort } from './port'
+} from '@/shared/ui/inputModel'
+import { describeSchedule, weekdayLabel } from '@/shared/ui/labels'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   WEEKDAYS,
   buildScheduleSpec,
@@ -47,7 +47,7 @@ import {
   KeyValueList,
   StatusBadge,
   type KeyValueItem,
-} from './ui'
+} from '@/shared/ui/ui'
 
 type NoticeTone = 'success' | 'info' | 'warning' | 'error'
 

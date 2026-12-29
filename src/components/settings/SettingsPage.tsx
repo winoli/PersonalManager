@@ -3,8 +3,8 @@
  * 所有读写通过注入的 `PagesPort` 调用真实 IPC；未注入端口时明确说明不可用。
  */
 import { AppearanceControls } from '@/components/AppearanceControls'
-import type { PagesPort } from '@/components/pages/port'
-import { InlineNotice } from '@/components/pages/ui'
+import type { PagesPort } from '@/shared/ui/port'
+import { InlineNotice } from '@/shared/ui/ui'
 import type { AppearanceController } from '@/components/shell/useAppearance'
 import { t } from '@/i18n'
 

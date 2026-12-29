@@ -11,12 +11,12 @@ import type {
 import {
   buildTaskPolicy,
   taskPolicyToForm,
-} from '@/components/pages/policyModel'
+} from '@/shared/ui/policyModel'
 import {
   buildScheduleSpec,
   scheduleToForm,
   type ScheduleFormState,
-} from '@/components/pages/scheduleModel'
+} from '@/features/tasks/scheduleModel'
 import type { ShellPort } from '@/components/shell/contracts'
 import {
   SAMPLE_TIME,

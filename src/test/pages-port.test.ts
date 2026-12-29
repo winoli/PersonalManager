@@ -111,7 +111,7 @@ const clientMocks = vi.hoisted(() => ({
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }))
 vi.mock('@/api/client', () => clientMocks)
 
-import { createPagesClientPort } from '@/components/pages/clientPort'
+import { createPagesClientPort } from '@/shared/ui/clientPort'
 import { subscribeNavigateEvents } from '@/components/shell/navigationEvents'
 
 beforeEach(() => {

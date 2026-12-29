@@ -4,7 +4,7 @@ import type {
   StartPluginActionRequest,
 } from '@/api/client'
 import { subscribePluginActionEvents } from '@/events'
-import type { PagesPort } from '@/components/pages/port'
+import type { PagesPort } from '@/shared/ui/port'
 
 export class PluginBridgeError extends Error {
   readonly code: string

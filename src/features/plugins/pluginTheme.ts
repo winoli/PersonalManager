@@ -1,5 +1,5 @@
 import type { PluginThemeCatalog, PluginThemeCatalogEntry } from '@/api/client'
-import type { PagesPort } from '@/components/pages/port'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   BUILTIN_THEMES,
   builtinThemeForAppearance,

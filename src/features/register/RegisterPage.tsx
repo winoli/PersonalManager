@@ -17,9 +17,9 @@ import type {
 import { servicePath, taskPath } from '@/components/shell/router'
 import { t } from '@/i18n'
 
-import { describeFailure } from './errors'
-import { kindLabel } from './labels'
-import type { PagesPort } from './port'
+import { describeFailure } from '@/shared/ui/errors'
+import { kindLabel } from '@/shared/ui/labels'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   ActionButton,
   CopyButton,
@@ -29,7 +29,7 @@ import {
   Section,
   StatusBadge,
   type KeyValueItem,
-} from './ui'
+} from '@/shared/ui/ui'
 
 export interface RegisterPageProps {
   port: PagesPort

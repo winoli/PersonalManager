@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 
-import type { PagesPort } from '@/components/pages/port'
+import type { PagesPort } from '@/shared/ui/port'
 import type { ShellNavigationSnapshot } from '@/components/shell/contracts'
 import type { AppearanceController } from '@/components/shell/useAppearance'
 

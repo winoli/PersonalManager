@@ -14,7 +14,7 @@ import {
   InlineNotice,
   LoadingState,
   StatusBadge,
-} from '@/components/pages/ui'
+} from '@/shared/ui/ui'
 import { formatDateTime, isoTitle, t } from '@/i18n'
 
 import {

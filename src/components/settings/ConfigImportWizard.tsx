@@ -19,9 +19,9 @@ import type {
   ConfigImportPreviewItem,
   ConfigImportResult,
 } from '@/api/client'
-import { describeFailure } from '@/components/pages/errors'
-import { kindLabel } from '@/components/pages/labels'
-import type { PagesPort } from '@/components/pages/port'
+import { describeFailure } from '@/shared/ui/errors'
+import { kindLabel } from '@/shared/ui/labels'
+import type { PagesPort } from '@/shared/ui/port'
 import {
   ActionButton,
   InlineNotice,
@@ -29,7 +29,7 @@ import {
   Mono,
   StatusBadge,
   type KeyValueItem,
-} from '@/components/pages/ui'
+} from '@/shared/ui/ui'
 import { formatDateTime, isoTitle, t, type MessageKey } from '@/i18n'
 
 import {
