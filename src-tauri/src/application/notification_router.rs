@@ -1729,7 +1729,7 @@ mod tests {
     use chrono::TimeZone;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
 
     const T0: &str = "2026-01-01T00:00:00.000Z";
 
@@ -1795,6 +1795,7 @@ mod tests {
     struct ScriptedTransport {
         replies: Mutex<Vec<Reply>>,
         calls: Mutex<Vec<HttpRequest>>,
+        calls_cv: Condvar,
         call_count: AtomicUsize,
     }
 
@@ -1803,6 +1804,7 @@ mod tests {
             Arc::new(Self {
                 replies: Mutex::new(replies),
                 calls: Mutex::new(Vec::new()),
+                calls_cv: Condvar::new(),
                 call_count: AtomicUsize::new(0),
             })
         }
@@ -1814,12 +1816,37 @@ mod tests {
         fn call_count(&self) -> usize {
             self.call_count.load(Ordering::SeqCst)
         }
+
+        /// Wait for at least `expected` transport calls, driven by the
+        /// worker's completion signal instead of polling an exact count.
+        fn wait_for_calls(&self, expected: usize) {
+            let deadline = Instant::now() + StdDuration::from_secs(60);
+            let mut calls = self.calls.lock().unwrap();
+            while calls.len() < expected {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!(
+                        "timed out waiting for {expected} external calls (observed {})",
+                        calls.len()
+                    );
+                }
+                let (guard, _) = self
+                    .calls_cv
+                    .wait_timeout(calls, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                calls = guard;
+            }
+        }
     }
 
     impl HttpTransport for ScriptedTransport {
         fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-            self.call_count.fetch_add(1, Ordering::SeqCst);
-            self.calls.lock().unwrap().push(request.clone());
+            {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(request.clone());
+                self.call_count.store(calls.len(), Ordering::SeqCst);
+                self.calls_cv.notify_all();
+            }
             let mut replies = self.replies.lock().unwrap();
             let reply = if replies.is_empty() {
                 Reply::Ok(200, "{\"ok\":true}")
@@ -2582,9 +2609,12 @@ mod tests {
             .dispatch(&registration_event("reg-a", NotificationLevel::Info), later)
             .unwrap();
         assert!(!recovered.source_suppressed);
-        wait_for("three queued external deliveries", || {
-            (transport.call_count() == 3).then_some(())
-        });
+        assert_eq!(recovered.external_queued, 1);
+        // Four deliveries were queued in total (two + reg-b + recovered);
+        // wait for all of them via the transport signal instead of racing an
+        // equality check on the worker's progress.
+        transport.wait_for_calls(4);
+        assert_eq!(transport.call_count(), 4);
     }
 
     #[test]

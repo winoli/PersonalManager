@@ -736,8 +736,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::thread;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration as StdDuration, Instant};
     use uuid::Uuid;
 
@@ -935,24 +934,87 @@ mod tests {
         NaiveTime::from_hms_opt(hour, minute, 0).unwrap()
     }
 
-    fn wait_for_requests(fixture: &TempFixture, registration_id: &str, expected: i64) {
-        let deadline = Instant::now() + StdDuration::from_secs(5);
-        loop {
-            let rows = fixture
-                .db
-                .read_json(
-                    "SELECT COUNT(*) AS n FROM task_requests WHERE registration_id = ?1",
-                    &[&registration_id],
-                )
-                .unwrap();
-            if rows[0]["n"].as_i64().unwrap() >= expected {
+    /// `Scheduler::tick` admits the scheduled request synchronously in its own
+    /// transaction, so the row is already committed when `tick` returns; no
+    /// real-time polling loop is needed.
+    fn assert_scheduled_requests(fixture: &TempFixture, registration_id: &str, expected: i64) {
+        let rows = fixture
+            .db
+            .read_json(
+                "SELECT COUNT(*) AS n FROM task_requests WHERE registration_id = ?1",
+                &[&registration_id],
+            )
+            .unwrap();
+        assert_eq!(
+            rows[0]["n"].as_i64().unwrap(),
+            expected,
+            "unexpected scheduled request count for {registration_id}"
+        );
+    }
+
+    /// Wait for the background attempt worker spawned by a scheduled tick to
+    /// commit its terminal execution state. After that commit the worker only
+    /// reads/dequeues, so revision and activity assertions that follow are not
+    /// racing an unrelated `execution_succeeded`/revision bump.
+    fn wait_for_scheduled_execution_terminal(fixture: &TempFixture, registration_id: &str) {
+        let rows = fixture
+            .db
+            .read_json(
+                "SELECT execution_id FROM task_requests
+                 WHERE registration_id = ?1 AND execution_id IS NOT NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                &[&registration_id],
+            )
+            .unwrap();
+        let execution_id = rows
+            .first()
+            .and_then(|row| row["execution_id"].as_str())
+            .expect("scheduled request must own an execution")
+            .to_string();
+        let service = fixture._service.clone();
+        let completed = Arc::new((Mutex::new(false), Condvar::new()));
+        let listener_completed = completed.clone();
+        let listener_service = service.clone();
+        let watched_execution = execution_id.clone();
+        let listener_id = service.add_execution_listener(Arc::new(move |changed: &str| {
+            if changed != watched_execution {
                 return;
             }
-            if Instant::now() >= deadline {
-                panic!("timed out waiting for scheduled request");
+            if listener_service
+                .get_execution(&watched_execution)
+                .ok()
+                .flatten()
+                .is_some_and(|snapshot| snapshot.status.is_terminal())
+            {
+                let (lock, cv) = &*listener_completed;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
             }
-            thread::sleep(StdDuration::from_millis(10));
+        }));
+        if service
+            .get_execution(&execution_id)
+            .ok()
+            .flatten()
+            .is_some_and(|snapshot| snapshot.status.is_terminal())
+        {
+            let (lock, _) = &*completed;
+            *lock.lock().unwrap() = true;
         }
+        let (lock, cv) = &*completed;
+        let deadline = Instant::now() + StdDuration::from_secs(30);
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out waiting for scheduled execution {execution_id} to finish");
+            }
+            let (guard, _) = cv
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            done = guard;
+        }
+        drop(done);
+        service.remove_execution_listener(listener_id);
     }
 
     #[test]
@@ -1070,7 +1132,8 @@ mod tests {
         // Let the schedule fire once so the high-water mark is persisted.
         fixture.clock.set(utc("2026-12-30T09:00:00Z"));
         assert_eq!(fixture.scheduler.tick().unwrap().fired, 1);
-        wait_for_requests(&fixture, &task, 1);
+        assert_scheduled_requests(&fixture, &task, 1);
+        wait_for_scheduled_execution_terminal(&fixture, &task);
         let fired = management.get_schedule(&task).unwrap().unwrap();
         assert_eq!(fired.schedule_id, saved.schedule_id);
         assert_eq!(
@@ -1635,7 +1698,8 @@ mod tests {
         // would reject the missing required input.
         fixture.clock.set(utc("2026-12-30T09:00:00Z"));
         assert_eq!(fixture.scheduler.tick().unwrap().fired, 1);
-        wait_for_requests(&fixture, &task, 1);
+        assert_scheduled_requests(&fixture, &task, 1);
+        wait_for_scheduled_execution_terminal(&fixture, &task);
         let rows = fixture
             .db
             .read_json(

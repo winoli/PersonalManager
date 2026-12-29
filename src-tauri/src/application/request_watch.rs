@@ -2129,6 +2129,7 @@ mod tests {
             .subscribe(caller.clone(), &exec, slow.callback())
             .unwrap();
         assert!(f.watch.activate(&handle).unwrap());
+        slow.wait_calls(1);
         assert_eq!(slow.calls(), 1, "initial frame delivered");
 
         control.emit_event(progress_event(1.0, 100.0));
@@ -2271,10 +2272,14 @@ mod tests {
             .subscribe(caller.clone(), &exec, slow.callback())
             .unwrap();
         assert!(f.watch.activate(&handle).unwrap());
+        // Activate triggers delivery, but the background dispatcher may claim
+        // the frame first; wait for the callback instead of assuming the
+        // synchronous pump finished it before activate returned.
+        slow.wait_calls(1);
         assert_eq!(slow.calls(), 1);
 
         control.emit_event(progress_event(1.0, 100.0));
-        wait_until(|| slow.calls() >= 2, "panicking progress callback");
+        slow.wait_calls(2);
         f.executor.release(&exec, ExecutorOutcome::Exited { exit_code: 0 });
         wait_for_execution(&f.service, &exec, |s| s.status.is_terminal());
         wait_until(
@@ -2301,37 +2306,46 @@ mod tests {
         let control = f.executor.control_for(&exec);
         let watch = f.watch.clone();
         let handle_cell: Arc<Mutex<Option<WatchHandle>>> = Arc::new(Mutex::new(None));
-        let calls = Arc::new(AtomicUsize::new(0));
+        let probe = ReentrantProbe::new();
         let callback: WatchCallback = {
             let watch = watch.clone();
             let handle_cell = handle_cell.clone();
-            let calls = calls.clone();
+            let probe = probe.clone();
             Arc::new(move |_frame: WatchFrame| {
-                let call_no = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let call_no = probe.begin_call();
                 // Re-enter pump from inside the callback every time.
                 watch.pump();
                 if call_no == 2 {
                     let handle = handle_cell.lock().unwrap().clone();
                     if let Some(handle) = handle {
-                        assert!(watch.unsubscribe(&handle));
+                        let result = watch.unsubscribe(&handle);
+                        probe.record_unsubscribe(result);
                     }
                 }
+                probe.finish_call();
             })
         };
         let handle = watch.subscribe(caller.clone(), &exec, callback).unwrap();
         *handle_cell.lock().unwrap() = Some(handle.clone());
         assert!(watch.activate(&handle).unwrap());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // `activate` triggers delivery, but a concurrent background pump may
+        // claim the frame first; wait for the callback signal instead of
+        // assuming the synchronous pump finished before activate returned.
+        probe.wait_until("initial reentrant callback", |state| state.completed >= 1);
+        assert_eq!(probe.calls(), 1);
         assert_eq!(watch.active_subscription_count(), 1);
 
         control.emit_event(progress_event(1.0, 100.0));
-        wait_until(|| calls.load(Ordering::SeqCst) >= 2, "reentrant progress callback");
         f.watch.pump();
+        probe.wait_until("reentrant callback to unsubscribe", |state| {
+            state.completed >= 2 && state.unsubscribe.is_some()
+        });
+        assert_eq!(probe.unsubscribe(), Some(true));
         assert_eq!(watch.active_subscription_count(), 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(probe.calls(), 2);
         control.emit_event(progress_event(2.0, 100.0));
         f.watch.pump();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(probe.calls(), 2);
         cleanup(&f, &[exec]);
     }
 
@@ -2395,8 +2409,74 @@ mod tests {
         assert!(!f.watch.unsubscribe(&handle));
     }
 
+    #[derive(Default)]
+    struct ReentrantState {
+        calls: usize,
+        completed: usize,
+        unsubscribe: Option<bool>,
+    }
+
+    struct ReentrantProbe {
+        state: Mutex<ReentrantState>,
+        cv: Condvar,
+    }
+
+    impl ReentrantProbe {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(ReentrantState::default()),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn begin_call(&self) -> usize {
+            let mut state = self.state.lock().unwrap();
+            state.calls += 1;
+            let call_no = state.calls;
+            self.cv.notify_all();
+            call_no
+        }
+
+        fn record_unsubscribe(&self, result: bool) {
+            let mut state = self.state.lock().unwrap();
+            state.unsubscribe = Some(result);
+            self.cv.notify_all();
+        }
+
+        fn finish_call(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.completed += 1;
+            self.cv.notify_all();
+        }
+
+        fn calls(&self) -> usize {
+            self.state.lock().unwrap().calls
+        }
+
+        fn unsubscribe(&self) -> Option<bool> {
+            self.state.lock().unwrap().unsubscribe
+        }
+
+        fn wait_until(&self, label: &str, mut predicate: impl FnMut(&ReentrantState) -> bool) {
+            let deadline = Instant::now() + TEST_WAIT_LIMIT;
+            let mut state = self.state.lock().unwrap();
+            while !predicate(&state) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!("timed out waiting for {label}");
+                }
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                state = guard;
+            }
+        }
+    }
+
     struct SlowCallback {
         frames: Mutex<Vec<WatchFrame>>,
+        frames_cv: Condvar,
         active: AtomicUsize,
         max_active: AtomicUsize,
         block_on_call: usize,
@@ -2411,6 +2491,7 @@ mod tests {
         fn new(block_on_call: usize, panic_on_call: Option<usize>) -> Arc<Self> {
             Arc::new(Self {
                 frames: Mutex::new(Vec::new()),
+                frames_cv: Condvar::new(),
                 active: AtomicUsize::new(0),
                 max_active: AtomicUsize::new(0),
                 block_on_call,
@@ -2430,6 +2511,7 @@ mod tests {
                 let call_no = {
                     let mut frames = state.frames.lock().unwrap();
                     frames.push(frame);
+                    state.frames_cv.notify_all();
                     frames.len()
                 };
                 if state.block_on_call == call_no {
@@ -2454,7 +2536,38 @@ mod tests {
         }
 
         fn wait_blocked(&self) {
-            wait_until(|| *self.entered.lock().unwrap(), "slow callback to block");
+            let deadline = Instant::now() + TEST_WAIT_LIMIT;
+            let mut entered = self.entered.lock().unwrap();
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!("timed out waiting for slow callback to block");
+                }
+                let (guard, _) = self
+                    .entered_cv
+                    .wait_timeout(entered, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                entered = guard;
+            }
+        }
+
+        fn wait_calls(&self, expected: usize) {
+            let deadline = Instant::now() + TEST_WAIT_LIMIT;
+            let mut frames = self.frames.lock().unwrap();
+            while frames.len() < expected {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!(
+                        "timed out waiting for at least {expected} callback calls (observed {})",
+                        frames.len()
+                    );
+                }
+                let (guard, _) = self
+                    .frames_cv
+                    .wait_timeout(frames, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                frames = guard;
+            }
         }
 
         fn release_blocked(&self) {
@@ -2475,8 +2588,12 @@ mod tests {
         }
     }
 
+    /// Generous ceiling for waits on async worker progress: under a full
+    /// parallel test run the background threads can be starved for seconds.
+    const TEST_WAIT_LIMIT: StdDuration = StdDuration::from_secs(30);
+
     fn wait_until(mut condition: impl FnMut() -> bool, label: &str) {
-        let deadline = Instant::now() + StdDuration::from_secs(3);
+        let deadline = Instant::now() + TEST_WAIT_LIMIT;
         loop {
             if condition() {
                 return;
@@ -2530,7 +2647,7 @@ mod tests {
         }
 
         fn wait_entered(&self) {
-            let deadline = Instant::now() + StdDuration::from_secs(3);
+            let deadline = Instant::now() + TEST_WAIT_LIMIT;
             let mut entered = self.entered.lock().unwrap();
             while !*entered {
                 let remaining = deadline.saturating_duration_since(Instant::now());
