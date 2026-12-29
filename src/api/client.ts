@@ -416,6 +416,23 @@ export interface ActivityPage {
   latestNotificationId: number | null
 }
 
+export interface ArchivedRegistrationDetail {
+  revision: number
+  registrationId: string
+  name: string
+  kind: RegistrationKind
+  manifestId: string
+  version: string | null
+  path: string
+  removedAt: string
+  icon: string | null
+  description: string | null
+  createdAt: string
+  updatedAt: string
+  activities: ActivityItem[]
+  nextCursor: number | null
+}
+
 export interface NotificationReadState {
   revision: number
   readThroughId: number
@@ -1913,6 +1930,7 @@ export const IPC_COMMANDS = {
   getShellNavigation: 'get_shell_navigation',
   getDashboard: 'get_dashboard',
   getActivityPage: 'get_activity_page',
+  getArchivedRegistrationDetail: 'get_archived_registration_detail',
   getTaskDetail: 'get_task_detail',
   getServiceDetail: 'get_service_detail',
   getExecutionDetail: 'get_execution_detail',
@@ -2033,6 +2051,18 @@ export function getDashboard(): Promise<DashboardSnapshot> {
 
 export function getActivityPage(query: ActivityQuery = {}): Promise<ActivityPage> {
   return call<ActivityPage>(IPC_COMMANDS.getActivityPage, { query })
+}
+
+export function getArchivedRegistrationDetail(
+  registrationId: string,
+  activityCursor?: number | null,
+  activityLimit?: number | null,
+): Promise<ArchivedRegistrationDetail> {
+  return call<ArchivedRegistrationDetail>(IPC_COMMANDS.getArchivedRegistrationDetail, {
+    registrationId,
+    activityCursor: activityCursor ?? null,
+    activityLimit: activityLimit ?? null,
+  })
 }
 
 export function getTaskDetail(registrationId: string): Promise<TaskDetail> {

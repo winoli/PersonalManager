@@ -65,6 +65,7 @@ pub fn run() {
             commands::get_shell_navigation,
             commands::get_dashboard,
             commands::get_activity_page,
+            commands::get_archived_registration_detail,
             commands::get_task_detail,
             commands::get_service_detail,
             commands::get_execution_detail,

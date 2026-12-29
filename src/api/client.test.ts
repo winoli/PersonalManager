@@ -27,6 +27,7 @@ import {
   exportConfig,
   getActivityPage,
   getAiModelRoute,
+  getArchivedRegistrationDetail,
   getAiProvider,
   getAppearanceSettings,
   getDashboard,
@@ -138,6 +139,19 @@ describe('typed Tauri client', () => {
     await getActivityPage({ category: 'task', severity: 'error', beforeId: 10, limit: 20, includeRemoved: true })
     expect(invokeMock).toHaveBeenLastCalledWith('get_activity_page', {
       query: { category: 'task', severity: 'error', beforeId: 10, limit: 20, includeRemoved: true },
+    })
+
+    await getArchivedRegistrationDetail('reg-archived')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_archived_registration_detail', {
+      registrationId: 'reg-archived',
+      activityCursor: null,
+      activityLimit: null,
+    })
+    await getArchivedRegistrationDetail('reg-archived', 42, 20)
+    expect(invokeMock).toHaveBeenLastCalledWith('get_archived_registration_detail', {
+      registrationId: 'reg-archived',
+      activityCursor: 42,
+      activityLimit: 20,
     })
 
     await getTaskDetail('reg-task')

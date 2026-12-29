@@ -37,10 +37,11 @@ use crate::application::notification_router::{
 };
 use crate::infrastructure::channels::{NotificationChannelInput, NotificationChannelView};
 use crate::application::read_models::{
-    ActivityPage, ActivityQuery, AllowedAction, AppearanceSettings, DashboardSnapshot,
-    ExecutionCard, ExecutionDetail, NotificationPage, NotificationQuery, NotificationReadState,
-    ReadModelError, ReadModelErrorCode, ReadModels, ReadyLinkDto, ServiceDetail,
-    ShellNavigationSnapshot, ShellSearchResponse, TaskDetail, UpdateAppearanceSettingsRequest,
+    ActivityPage, ActivityQuery, AllowedAction, AppearanceSettings, ArchivedRegistrationDetail,
+    DashboardSnapshot, ExecutionCard, ExecutionDetail, NotificationPage, NotificationQuery,
+    NotificationReadState, ReadModelError, ReadModelErrorCode, ReadModels, ReadyLinkDto,
+    ServiceDetail, ShellNavigationSnapshot, ShellSearchResponse, TaskDetail,
+    UpdateAppearanceSettingsRequest,
 };
 use crate::application::plugin_kv::{KvUsage, PluginKvStore};
 use crate::application::plugins::{
@@ -775,6 +776,17 @@ impl AppState {
     pub fn get_activity_page(&self, query: ActivityQuery) -> Result<ActivityPage, IpcError> {
         self.read_models
             .activity_page(&query)
+            .map_err(Into::into)
+    }
+
+    pub fn get_archived_registration_detail(
+        &self,
+        registration_id: &str,
+        activity_cursor: Option<i64>,
+        activity_limit: Option<u32>,
+    ) -> Result<ArchivedRegistrationDetail, IpcError> {
+        self.read_models
+            .archived_registration_detail(registration_id, activity_cursor, activity_limit)
             .map_err(Into::into)
     }
 
@@ -1932,6 +1944,19 @@ pub async fn get_activity_page(
     query: ActivityQuery,
 ) -> Result<ActivityPage, IpcError> {
     run_blocking(state, move |app| app.get_activity_page(query)).await
+}
+
+#[tauri::command]
+pub async fn get_archived_registration_detail(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    activity_cursor: Option<i64>,
+    activity_limit: Option<u32>,
+) -> Result<ArchivedRegistrationDetail, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_archived_registration_detail(&registration_id, activity_cursor, activity_limit)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4368,6 +4393,49 @@ mod tests {
 
         // Errors map cleanly.
         let missing = env.app.start_service("missing-service").unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+    }
+
+    #[test]
+    fn archived_registration_detail_returns_snapshot_and_rejects_live_registrations() {
+        let env = TestEnv::new("archived-detail");
+        let pkg = TempPackage::task("archived-detail");
+        let (registration_id, _) = env.register_task(&pkg, OverlapPolicy::Skip);
+
+        let live = env
+            .app
+            .get_archived_registration_detail(&registration_id, None, None)
+            .unwrap_err();
+        assert_eq!(live.code, IpcErrorCode::NotFound);
+        assert_eq!(live.detail.as_deref(), Some("not_found"));
+
+        env.app
+            .archive_registration(&registration_id, false)
+            .unwrap();
+        let detail = env
+            .app
+            .get_archived_registration_detail(&registration_id, None, None)
+            .unwrap();
+        assert_eq!(detail.registration_id, registration_id);
+        assert_eq!(detail.name, "Commands Task");
+        assert_eq!(detail.kind, "task");
+        assert_eq!(detail.manifest_id, "pm.test.commands.archived-detail");
+        assert_eq!(detail.version.as_deref(), Some("1.0.0"));
+        assert!(!detail.removed_at.is_empty());
+        assert!(detail
+            .activities
+            .iter()
+            .any(|item| item.kind == "registration_archived"));
+        assert!(detail
+            .activities
+            .iter()
+            .all(|item| item.registration_id.as_deref() == Some(registration_id.as_str())
+                || item.entity_id == registration_id));
+
+        let missing = env
+            .app
+            .get_archived_registration_detail("missing-id", None, None)
+            .unwrap_err();
         assert_eq!(missing.code, IpcErrorCode::NotFound);
     }
 

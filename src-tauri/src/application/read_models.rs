@@ -406,6 +406,29 @@ pub struct ActivityPage {
     pub latest_notification_id: Option<i64>,
 }
 
+/// Read-only archived registration snapshot (`registered_scripts` row with
+/// `removed_at IS NOT NULL`) plus one page of its related activities. Display
+/// metadata comes from the archived row itself and its stored manifest
+/// (`icon` / `description`); no speculative values are produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedRegistrationDetail {
+    pub revision: i64,
+    pub registration_id: String,
+    pub name: String,
+    pub kind: String,
+    pub manifest_id: String,
+    pub version: Option<String>,
+    pub path: String,
+    pub removed_at: String,
+    pub icon: Option<String>,
+    pub description: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub activities: Vec<ActivityItem>,
+    pub next_cursor: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationReadState {
@@ -1309,6 +1332,115 @@ impl ReadModels {
             next_cursor,
             unread_notifications: u32_from(unread),
             latest_notification_id: latest,
+        })
+    }
+
+    // -- Archived registration snapshot -------------------------------------
+
+    /// Single indexed read of an archived (`removed_at IS NOT NULL`)
+    /// registration snapshot plus its related activities ordered newest first.
+    /// Live or missing registrations are reported as `not_found`.
+    pub fn archived_registration_detail(
+        &self,
+        registration_id: &str,
+        activity_cursor: Option<i64>,
+        activity_limit: Option<u32>,
+    ) -> Result<ArchivedRegistrationDetail, ReadModelError> {
+        if let Some(cursor) = activity_cursor {
+            if cursor < 0 {
+                return Err(ReadModelError::validation(
+                    "activityCursor must be a non-negative activity id",
+                ));
+            }
+        }
+        let snapshot_rows = self.db.read_json(
+            "SELECT id, path, manifest_id, name, version, kind, manifest_json,
+                    removed_at, created_at, updated_at
+             FROM registered_scripts
+             WHERE id = ?1 AND removed_at IS NOT NULL",
+            &[&registration_id],
+        )?;
+        let Some(reg) = snapshot_rows.first() else {
+            return Err(ReadModelError::not_found(format!(
+                "archived registration `{registration_id}` was not found"
+            )));
+        };
+        let manifest = opt_text(reg, "manifest_json")
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let manifest_text = |key: &str| {
+            manifest
+                .as_ref()
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let icon = manifest_text("icon");
+        let description = manifest_text("description");
+
+        let limit = activity_limit
+            .unwrap_or(DEFAULT_ACTIVITY_PAGE_LIMIT)
+            .clamp(1, MAX_ACTIVITY_PAGE_LIMIT) as usize;
+        let fetch = (limit + 1) as i64;
+        let activity_rows = self.db.read_json(
+            "SELECT id, entity_type, entity_id, kind, message, payload_json, created_at
+             FROM activities
+             WHERE (?2 IS NULL OR id < ?2)
+               AND (
+                   entity_id = ?1
+                   OR (entity_type = 'service' AND entity_id IN (
+                       SELECT id FROM service_definitions WHERE registration_id = ?1))
+                   OR (entity_type = 'request' AND entity_id IN (
+                       SELECT id FROM task_requests WHERE registration_id = ?1))
+                   OR (entity_type = 'execution' AND entity_id IN (
+                       SELECT e.id FROM executions e
+                       JOIN task_definitions t ON t.id = e.task_id
+                       WHERE t.registration_id = ?1))
+                   OR (entity_type = 'attempt' AND entity_id IN (
+                       SELECT a.id FROM attempts a
+                       JOIN executions e ON e.id = a.execution_id
+                       JOIN task_definitions t ON t.id = e.task_id
+                       WHERE t.registration_id = ?1))
+                   OR (entity_type IN ('notify', 'notification')
+                       AND (CASE WHEN json_valid(payload_json)
+                                 THEN json_extract(payload_json, '$.entityId') END) = ?1)
+                   OR (entity_type IN ('notify', 'notification')
+                       AND (CASE WHEN json_valid(payload_json)
+                                 THEN json_extract(payload_json, '$.entityId') END) IN (
+                           SELECT id FROM service_definitions WHERE registration_id = ?1))
+               )
+             ORDER BY id DESC
+             LIMIT ?3",
+            &[&registration_id, &activity_cursor, &fetch],
+        )?;
+        let truncated = activity_rows.len() > limit;
+        let mut resolver = ActivityResolver::new(&self.db)?;
+        let mut activities = Vec::with_capacity(activity_rows.len().min(limit));
+        for row in activity_rows.iter().take(limit) {
+            activities.push(resolver.map_row(row)?);
+        }
+        let next_cursor = if truncated {
+            activities.last().map(|item| item.id)
+        } else {
+            None
+        };
+        let revision = self.db.current_revision()?;
+        Ok(ArchivedRegistrationDetail {
+            revision,
+            registration_id: text_or(reg, "id"),
+            name: text_or(reg, "name"),
+            kind: text_or(reg, "kind"),
+            manifest_id: text_or(reg, "manifest_id"),
+            version: opt_text(reg, "version"),
+            path: text_or(reg, "path"),
+            removed_at: text_or(reg, "removed_at"),
+            icon,
+            description,
+            created_at: text_or(reg, "created_at"),
+            updated_at: text_or(reg, "updated_at"),
+            activities,
+            next_cursor,
         })
     }
 
@@ -3504,6 +3636,121 @@ mod tests {
         assert_eq!(older.items.len(), 2);
         assert!(older.items.iter().all(|item| item.id < newest));
         assert_eq!(older.next_cursor, Some(older.items[1].id));
+    }
+
+    #[test]
+    fn archived_registration_detail_returns_snapshot_and_paginated_activities() {
+        let models = models();
+        let db = models.database();
+        insert_script(
+            &db,
+            "reg-arch",
+            "task",
+            "demo.backup",
+            "Daily Backup",
+            Some(json!({ "icon": "bolt", "description": "Nightly backup" })),
+            true,
+        );
+        insert_script(&db, "reg-other", "task", "demo.other", "Other", None, true);
+        insert_script(&db, "reg-live", "task", "demo.live", "Live", None, false);
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO task_requests
+                    (id, registration_id, trigger_type, principal_type, principal_id,
+                     package_generation, outcome, status, created_at, updated_at)
+                 VALUES ('req-arch', 'reg-arch', 'manual', 'user', 'local', 0,
+                         'started', 'started', '2026-01-01T00:00:00.000Z',
+                         '2026-01-01T00:00:00.000Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        insert_activity_message(
+            &db,
+            "task",
+            "reg-arch",
+            "registration_created",
+            "Registered",
+            Some(json!({ "manifestId": "demo.backup", "version": "1.0.0" })),
+        );
+        insert_activity_message(
+            &db,
+            "request",
+            "req-arch",
+            "request_admitted",
+            "Admitted",
+            Some(json!({ "registrationId": "reg-arch" })),
+        );
+        insert_activity_message(
+            &db,
+            "task",
+            "reg-arch",
+            "registration_archived",
+            "Archived",
+            Some(json!({ "kind": "task", "manifestId": "demo.backup" })),
+        );
+        insert_activity_message(
+            &db,
+            "task",
+            "reg-other",
+            "registration_archived",
+            "Other archived",
+            None,
+        );
+
+        let detail = models
+            .archived_registration_detail("reg-arch", None, Some(2))
+            .unwrap();
+        assert_eq!(detail.registration_id, "reg-arch");
+        assert_eq!(detail.name, "Daily Backup");
+        assert_eq!(detail.kind, "task");
+        assert_eq!(detail.manifest_id, "demo.backup");
+        assert_eq!(detail.version.as_deref(), Some("1.0.0"));
+        assert_eq!(detail.path, "C:\\Scripts\\reg-arch");
+        assert_eq!(detail.removed_at, "2026-01-02T00:00:00.000Z");
+        assert_eq!(detail.created_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(detail.updated_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(detail.icon.as_deref(), Some("bolt"));
+        assert_eq!(detail.description.as_deref(), Some("Nightly backup"));
+
+        // Only activities tied to this registration, newest first.
+        assert_eq!(detail.activities.len(), 2);
+        assert_eq!(detail.activities[0].kind, "registration_archived");
+        assert_eq!(detail.activities[1].kind, "request_admitted");
+        assert_eq!(
+            detail.activities[1].registration_id.as_deref(),
+            Some("reg-arch")
+        );
+        assert!(detail
+            .activities
+            .iter()
+            .all(|item| item.kind != "Other archived" && item.entity_id != "reg-other"));
+
+        // Cursor pagination continues with `id < cursor`.
+        let cursor = detail.next_cursor.expect("next cursor");
+        assert_eq!(cursor, detail.activities.last().unwrap().id);
+        let second = models
+            .archived_registration_detail("reg-arch", Some(cursor), Some(2))
+            .unwrap();
+        assert_eq!(second.activities.len(), 1);
+        assert_eq!(second.activities[0].kind, "registration_created");
+        assert_eq!(second.next_cursor, None);
+
+        // Live and missing registrations are rejected as not_found.
+        let live = models
+            .archived_registration_detail("reg-live", None, None)
+            .unwrap_err();
+        assert_eq!(live.code, ReadModelErrorCode::NotFound);
+        let missing = models
+            .archived_registration_detail("missing", None, None)
+            .unwrap_err();
+        assert_eq!(missing.code, ReadModelErrorCode::NotFound);
+        let negative = models
+            .archived_registration_detail("reg-arch", Some(-1), None)
+            .unwrap_err();
+        assert_eq!(negative.code, ReadModelErrorCode::Validation);
     }
 
     #[test]
