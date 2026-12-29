@@ -14,8 +14,8 @@
 
 ## 阶段二：响应式失效推流与插件桥能力补齐（约 1 周）
 
-- [x] 2.1 `pm-invalidation` 推送总线 `b3e0b47`：`with_write_txn` 提交后 80ms 节流合并发射（锁外、回滚不发射）；前端 `subscribeInvalidation` 订阅就绪
-- [x] 2.2 后端事件化 `edb4ca0`：插件动作四终态事件 `pm-plugin-action`；日志增量流 `pm-log-append`（按需订阅命令 + 100ms 批合并，未订阅零开销）
+- [x] 2.1 `pm-invalidation` 推送总线 `b3e0b47`（后端，80ms 节流合并、锁外发射、回滚不发射）+ `1282288`（前端，`useBackendInvalidation` revision 单调去重并入现有 pageRevision 刷新链）
+- [x] 2.2 去轮询与实时流 `edb4ca0`（后端：插件动作四终态事件、按需订阅式 `pm-log-append` 批合并增量流）+ `5973a4b`/`26790a6`（前端：actionRunner 事件唤醒+权威回读、ManagedLog 增量流衔接游标去重退订）
 - [ ] 2.3 补齐 window.pm 桥：PluginKvStore 读写 IPC、`notify.send`、`host.openExternalUrl/revealPath`、`capabilities.*`、`ai.*` 宿主桥路由，清空 `bridge.ts` 26 处 `notWired`；规划外方法在能力协商阶段显式拦截
 - [x] 2.4 根治 `request_watch::callback_can_reenter_pump_and_unsubscribe_without_deadlock` 全量并行负载下的偶发失败 `a47e13c`：三处时序测试（request_watch 重入/慢回调/panic、notification_router 窗口限流、management_service 调度 CRUD）改为 Condvar 事件驱动等待，保留原回归强度；连续 8 次全量 lib 测试全绿；其余同类脆弱模式已记录待后续批次
 
