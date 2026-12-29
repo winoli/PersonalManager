@@ -43,11 +43,8 @@ pub fn run() {
         }
     };
     let setup_lifecycle = lifecycle.clone();
-    let media_protocol = Arc::new(
-        interfaces::tauri::media_protocol::MediaProtocol::new(lifecycle.database()),
-    );
-    let plugin_protocol = Arc::clone(&media_protocol);
-    let media_protocol_async = Arc::clone(&media_protocol);
+    let plugin_protocol = lifecycle.media_protocol();
+    let media_protocol_async = lifecycle.media_protocol();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol(
@@ -63,11 +60,7 @@ pub fn run() {
                 });
             },
         )
-        .manage(AppState::with_media_protocol(
-            lifecycle,
-            data_dir.clone(),
-            Arc::clone(&media_protocol),
-        ))
+        .manage(AppState::new(lifecycle, data_dir.clone()))
         .invoke_handler(tauri::generate_handler![
             commands::get_shell_navigation,
             commands::get_dashboard,

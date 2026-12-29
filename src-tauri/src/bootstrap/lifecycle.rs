@@ -9,6 +9,7 @@ use crate::application::ai_gateway::{
 };
 use crate::application::capabilities::{CapabilitiesService, GatewayTaskAuthorizer};
 use crate::application::notification_router::{NotificationRouter, NotificationRouterOptions};
+use crate::application::plugins::{PluginActionExecutor, PluginActionManager};
 use crate::application::registration_service::RegistrationService;
 use crate::application::request_repository::insert_activity_tx;
 use crate::application::service_service::{ServiceComponents, ServiceError, ServiceService};
@@ -19,6 +20,7 @@ use crate::application::task_service::{
 use crate::infrastructure::channels::{HttpTransport, WinHttpTransport};
 use crate::infrastructure::db::{Database, DbError};
 use crate::interfaces::http::GatewayHttpServer;
+use crate::interfaces::tauri::media_protocol::MediaProtocol;
 use crate::platform::windows::credentials::{
     DpapiProtector, DpapiSecretProtector, RequestKeyStore, SecretProtector,
 };
@@ -131,6 +133,7 @@ pub struct LifecycleComponents {
     pub notification_protector: Option<Arc<dyn SecretProtector>>,
     pub ai_transport: Option<Arc<dyn HttpTransport>>,
     pub ai_protector: Option<Arc<dyn SecretProtector>>,
+    pub plugin_action_executor: Option<Arc<dyn PluginActionExecutor>>,
 }
 
 impl LifecycleComponents {
@@ -147,6 +150,7 @@ impl LifecycleComponents {
             notification_protector: None,
             ai_transport: None,
             ai_protector: None,
+            plugin_action_executor: None,
         }
     }
 
@@ -202,6 +206,14 @@ impl LifecycleComponents {
 
     pub fn with_ai_secret_protector(mut self, protector: Arc<dyn SecretProtector>) -> Self {
         self.ai_protector = Some(protector);
+        self
+    }
+
+    pub fn with_plugin_action_executor(
+        mut self,
+        executor: Arc<dyn PluginActionExecutor>,
+    ) -> Self {
+        self.plugin_action_executor = Some(executor);
         self
     }
 }
@@ -868,7 +880,8 @@ struct LifecycleInner {
     navigation: Mutex<NavigationState>,
     scheduler_thread: Mutex<Option<BackgroundThread>>,
     activation_thread: Mutex<Option<BackgroundThread>>,
-    plugin_actions: Mutex<Option<Arc<crate::application::plugins::PluginActionManager>>>,
+    plugin_actions: Arc<PluginActionManager>,
+    media_protocol: Arc<MediaProtocol>,
 }
 
 #[derive(Clone)]
@@ -939,6 +952,25 @@ impl Lifecycle {
             ai_protector,
             AiGatewayOptions::default(),
         );
+
+        // 3c. Plugin action manager and media protocol (including the shared
+        //     media token store) are created and owned by the lifecycle so
+        //     IPC commands, URI scheme handlers and shutdown operate on the
+        //     same instances without reverse registration.
+        let plugin_actions = Arc::new(
+            match components.plugin_action_executor.clone() {
+                Some(executor) => PluginActionManager::with_executor(
+                    db.clone(),
+                    data_dir.clone(),
+                    executor,
+                    crate::application::plugins::DEFAULT_HOST_GATEWAY_PORT,
+                ),
+                None => PluginActionManager::new(db.clone(), data_dir.clone()),
+            }
+            .with_ai_gateway(ai_gateway.clone()),
+        );
+        let _ = plugin_actions.recover_interrupted_runs();
+        let media_protocol = Arc::new(MediaProtocol::new(db.clone()));
 
         // 4. Construct services.
         let key_store = components.key_store.unwrap_or_else(|| {
@@ -1111,7 +1143,8 @@ impl Lifecycle {
                 }),
                 scheduler_thread: Mutex::new(None),
                 activation_thread: Mutex::new(None),
-                plugin_actions: Mutex::new(None),
+                plugin_actions,
+                media_protocol,
             }),
         };
         if let Some(activation) = activation {
@@ -1201,17 +1234,16 @@ impl Lifecycle {
         self.inner.gateway_http.clone()
     }
 
-    /// Registers the plugin action registry so application shutdown can request
-    /// cooperative cancellation before run directories are scrubbed.
-    pub fn register_plugin_actions(
-        &self,
-        manager: Arc<crate::application::plugins::PluginActionManager>,
-    ) {
-        *self
-            .inner
-            .plugin_actions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(manager);
+    /// Shared plugin action registry owned by the lifecycle.
+    pub fn plugin_actions(&self) -> Arc<PluginActionManager> {
+        self.inner.plugin_actions.clone()
+    }
+
+    /// Shared media protocol (with its in-memory token store) owned by the
+    /// lifecycle; the same instance serves `pm-plugin`/`pm-media` URI schemes
+    /// and IPC media resolution.
+    pub fn media_protocol(&self) -> Arc<MediaProtocol> {
+        self.inner.media_protocol.clone()
     }
 
     pub fn startup_report(&self) -> StartupReport {
@@ -1373,17 +1405,13 @@ impl Lifecycle {
         self.inner.gateway_http.shutdown();
         self.inner.tasks.begin_shutdown();
         self.inner.services.begin_shutdown();
+        // Revoke every in-memory media token immediately on shutdown
+        // (doc/02 §4, doc/03 §27) so no late media request can resolve while
+        // draining.
+        let _ = self.inner.media_protocol.revoke_all();
         // Stop plugin actions right after listeners close and before run
         // directories are scrubbed (doc/02 §9.2, §14.5).
-        if let Some(manager) = self
-            .inner
-            .plugin_actions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
-            manager.request_shutdown();
-        }
+        self.inner.plugin_actions.request_shutdown();
 
         // 3. Stop scheduler/activation workers before draining.
         if let Some(thread) = self
@@ -1419,7 +1447,8 @@ impl Lifecycle {
         loop {
             let tasks_active = self.active_execution_count();
             let services_active = self.live_service_session_count();
-            if tasks_active == 0 && services_active == 0 {
+            let plugins_active = self.inner.plugin_actions.active_run_count();
+            if tasks_active == 0 && services_active == 0 && plugins_active == 0 {
                 break;
             }
             let now = Instant::now();
@@ -1432,13 +1461,21 @@ impl Lifecycle {
         }
 
         // 7. Force termination after the deadline, then scrub contexts.
-        if forced || self.active_execution_count() > 0 || self.live_service_session_count() > 0 {
+        if forced
+            || self.active_execution_count() > 0
+            || self.live_service_session_count() > 0
+            || self.inner.plugin_actions.active_run_count() > 0
+        {
             forced = true;
             self.inner.tasks.force_shutdown();
             self.inner.services.force_shutdown();
+            self.inner.plugin_actions.force_shutdown();
             let cleanup_deadline = Instant::now() + StdDuration::from_millis(200);
             loop {
-                if self.active_execution_count() == 0 && self.live_service_session_count() == 0 {
+                if self.active_execution_count() == 0
+                    && self.live_service_session_count() == 0
+                    && self.inner.plugin_actions.active_run_count() == 0
+                {
                     break;
                 }
                 if Instant::now() >= cleanup_deadline {
@@ -3016,6 +3053,11 @@ mod tests {
         let executor = ScriptedExecutor::new();
         let factory = FakeServiceFactory::new();
         let bus = Arc::new(InstanceBus::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let plugin_executor = Arc::new(CancelAwarePluginExecutor {
+            started: Mutex::new(Some(started_tx)),
+            observed_cancel: AtomicBool::new(false),
+        });
         let comps = components(
             clock,
             Arc::new(FakeSingleInstance::new(bus)),
@@ -3023,25 +3065,13 @@ mod tests {
             executor,
             factory,
             &data_dir,
-        );
+        )
+        .with_plugin_action_executor(plugin_executor.clone());
         let lifecycle = match Lifecycle::start(quiet_config(&data_dir), comps, None).unwrap() {
             StartupOutcome::Started(lifecycle) => lifecycle,
             other => panic!("expected started, got {other:?}"),
         };
-        let (started_tx, started_rx) = mpsc::channel();
-        let plugin_executor = Arc::new(CancelAwarePluginExecutor {
-            started: Mutex::new(Some(started_tx)),
-            observed_cancel: AtomicBool::new(false),
-        });
-        let manager = Arc::new(
-            crate::application::plugins::PluginActionManager::with_executor(
-                lifecycle.database(),
-                data_dir.clone(),
-                plugin_executor.clone(),
-                17890,
-            ),
-        );
-        lifecycle.register_plugin_actions(manager.clone());
+        let manager = lifecycle.plugin_actions();
         let run = manager
             .start(
                 crate::application::plugins::StartPluginActionRequest::new(
@@ -3065,5 +3095,247 @@ mod tests {
             let view = manager.get_run(&run.id).ok()?;
             (view.state != crate::application::plugins::PluginActionState::Running).then_some(view)
         });
+    }
+
+    fn plugin_package_for_shutdown(label: &str) -> TempPackage {
+        TempPackage::with_manifest(
+            label,
+            serde_json::json!({
+                "manifestVersion": 1,
+                "protocolVersion": "1.2",
+                "id": format!("pm.test.lifecycle.{label}"),
+                "name": "Shutdown Plugin",
+                "version": "1.0.0",
+                "kind": "plugin",
+                "permissions": ["actions"],
+                "actions": [{"id": "act", "label": "Act", "executable": "./run.exe"}],
+                "contributions": {
+                    "sidebarPages": [{
+                        "id": "main",
+                        "title": "Main",
+                        "renderer": "declarative",
+                        "actionId": "act"
+                    }]
+                }
+            }),
+        )
+    }
+
+    fn start_plugin_lifecycle(
+        label: &str,
+        deadline: StdDuration,
+        plugin_executor: Arc<dyn crate::application::plugins::PluginActionExecutor>,
+    ) -> (TempRoot, TempPackage, Lifecycle, String) {
+        let root = TempRoot::new(label);
+        let data_dir = root.data_dir();
+        fs::create_dir_all(&data_dir).unwrap();
+        let plugin_pkg = plugin_package_for_shutdown(label);
+        let plugin_id = {
+            let db = Database::open_file(&data_dir.join("app.db")).unwrap();
+            RegistrationService::new(&db)
+                .register(RegisterRequest::new(&plugin_pkg.root).with_trust_confirmed(true))
+                .unwrap()
+                .id
+        };
+        let clock = Arc::new(TestClock::new(t0()));
+        let sink = FakeSink::new();
+        let executor = ScriptedExecutor::new();
+        let factory = FakeServiceFactory::new();
+        let bus = Arc::new(InstanceBus::default());
+        let comps = components(
+            clock,
+            Arc::new(FakeSingleInstance::new(bus)),
+            sink,
+            executor,
+            factory,
+            &data_dir,
+        )
+        .with_plugin_action_executor(plugin_executor);
+        let lifecycle = match Lifecycle::start(
+            quiet_config(&data_dir).with_shutdown_deadline(deadline),
+            comps,
+            None,
+        )
+        .unwrap()
+        {
+            StartupOutcome::Started(lifecycle) => lifecycle,
+            other => panic!("expected started, got {other:?}"),
+        };
+        (root, plugin_pkg, lifecycle, plugin_id)
+    }
+
+    struct BlockingPluginExecutor {
+        started: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl crate::application::plugins::PluginActionExecutor for BlockingPluginExecutor {
+        fn execute(
+            &self,
+            _job: crate::application::plugins::PluginActionJob,
+            _control: Arc<crate::application::plugins::PluginActionControl>,
+        ) -> Result<
+            crate::application::plugins::PluginActionOutcome,
+            crate::application::plugins::PluginActionExecError,
+        > {
+            if let Some(sender) = self.started.lock().unwrap().as_ref() {
+                let _ = sender.send(());
+            }
+            let release = self.release.lock().unwrap();
+            loop {
+                match release.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                        return Ok(crate::application::plugins::PluginActionOutcome::exited(0));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_active_plugin_action_before_scrubbing_runs() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let plugin_executor = Arc::new(BlockingPluginExecutor {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let (root, _plugin_pkg, lifecycle, plugin_id) = start_plugin_lifecycle(
+            "plugin-drain",
+            StdDuration::from_secs(5),
+            plugin_executor,
+        );
+        let manager = lifecycle.plugin_actions();
+        let run = manager
+            .start(
+                crate::application::plugins::StartPluginActionRequest::new(
+                    &plugin_id,
+                    "act",
+                    "sidebarPage:main",
+                ),
+            )
+            .unwrap();
+        started_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("plugin action started");
+        assert_eq!(manager.active_run_count(), 1);
+        let run_context = root
+            .data_dir()
+            .join("runs")
+            .join(&run.id)
+            .join("context.json");
+        assert!(run_context.is_file(), "run context must exist while active");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown_lifecycle = lifecycle.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            let report = shutdown_lifecycle.shutdown();
+            let _ = done_tx.send(report);
+        });
+        assert!(
+            done_rx.recv_timeout(StdDuration::from_millis(150)).is_err(),
+            "shutdown must not complete while a plugin action is still active"
+        );
+        assert!(
+            run_context.is_file(),
+            "shutdown must not scrub run directories before active plugin actions drain"
+        );
+        release_tx.send(()).unwrap();
+        let report = done_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("shutdown completes after the plugin action exits")
+            .unwrap();
+        let _ = shutdown_thread.join();
+        assert!(!report.forced, "cooperative drain must not be forced");
+        assert_eq!(manager.active_run_count(), 0);
+        assert!(!run_context.exists(), "run context must be scrubbed at exit");
+    }
+
+    struct ForceAwarePluginExecutor {
+        started: Mutex<Option<mpsc::Sender<()>>>,
+        force_observed: AtomicBool,
+    }
+
+    impl crate::application::plugins::PluginActionExecutor for ForceAwarePluginExecutor {
+        fn execute(
+            &self,
+            _job: crate::application::plugins::PluginActionJob,
+            control: Arc<crate::application::plugins::PluginActionControl>,
+        ) -> Result<
+            crate::application::plugins::PluginActionOutcome,
+            crate::application::plugins::PluginActionExecError,
+        > {
+            if let Some(sender) = self.started.lock().unwrap().as_ref() {
+                let _ = sender.send(());
+            }
+            let give_up = Instant::now() + StdDuration::from_secs(5);
+            loop {
+                if control.force_terminate_requested() {
+                    self.force_observed.store(true, Ordering::SeqCst);
+                    return Ok(crate::application::plugins::PluginActionOutcome::exited(0));
+                }
+                if Instant::now() >= give_up {
+                    return Ok(crate::application::plugins::PluginActionOutcome::exited(0));
+                }
+                std::thread::sleep(StdDuration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_force_terminates_uncooperative_plugin_action_after_deadline() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let plugin_executor = Arc::new(ForceAwarePluginExecutor {
+            started: Mutex::new(Some(started_tx)),
+            force_observed: AtomicBool::new(false),
+        });
+        let (root, _plugin_pkg, lifecycle, plugin_id) = start_plugin_lifecycle(
+            "plugin-force",
+            StdDuration::from_millis(120),
+            plugin_executor.clone(),
+        );
+        let manager = lifecycle.plugin_actions();
+        let run = manager
+            .start(
+                crate::application::plugins::StartPluginActionRequest::new(
+                    &plugin_id,
+                    "act",
+                    "sidebarPage:main",
+                ),
+            )
+            .unwrap();
+        started_rx
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("plugin action started");
+        let run_dir = root.data_dir().join("runs").join(&run.id);
+        assert!(run_dir.join("context.json").is_file());
+
+        let started = Instant::now();
+        let report = lifecycle.shutdown().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < StdDuration::from_secs(3),
+            "bounded shutdown deadline must be enforced; took {elapsed:?}"
+        );
+        assert!(
+            report.forced,
+            "uncooperative plugin action must mark forced shutdown"
+        );
+        assert!(
+            plugin_executor.force_observed.load(Ordering::SeqCst),
+            "force termination must be requested after the shutdown deadline"
+        );
+        assert_eq!(
+            manager.active_run_count(),
+            0,
+            "forced shutdown must drain active plugin runs before scrubbing"
+        );
+        assert!(
+            !run_dir.join("context.json").exists(),
+            "forced plugin action run context must be scrubbed"
+        );
     }
 }

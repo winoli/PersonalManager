@@ -4566,6 +4566,14 @@ impl PluginActionManager {
         self.db.clone()
     }
 
+    /// Number of plugin action runs currently owned by this host generation.
+    pub fn active_run_count(&self) -> usize {
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     fn revoke_run_gateway(&self, run_id: &str) {
         if let Some(gateway) = &self.ai_gateway {
             gateway.revoke_run(run_id);
@@ -5102,6 +5110,20 @@ impl PluginActionManager {
         for run_id in run_ids {
             self.revoke_run_gateway(&run_id);
         }
+    }
+
+    /// Force-terminates plugin action runs that did not exit after their
+    /// cooperative shutdown grace period elapsed (bounded shutdown deadline).
+    pub fn force_shutdown(&self) -> usize {
+        let controls = self
+            .controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for control in controls.values() {
+            control.request_cancel(CancelReason::Shutdown);
+            control.request_force_terminate();
+        }
+        controls.len()
     }
 
     pub fn recover_interrupted_runs(&self) -> Result<usize, PluginError> {

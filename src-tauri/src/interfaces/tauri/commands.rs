@@ -724,23 +724,10 @@ pub struct AppState {
 impl AppState {
     #[allow(dead_code)]
     pub fn new(lifecycle: Lifecycle, data_dir: PathBuf) -> Self {
-        let media_protocol = std::sync::Arc::new(MediaProtocol::new(lifecycle.database()));
-        Self::with_media_protocol(lifecycle, data_dir, media_protocol)
-    }
-
-    pub fn with_media_protocol(
-        lifecycle: Lifecycle,
-        data_dir: PathBuf,
-        media_protocol: std::sync::Arc<MediaProtocol>,
-    ) -> Self {
         let read_models = ReadModels::new(lifecycle.database());
-        let history = HistoryService::new(lifecycle.database(), data_dir.clone());
-        let plugin_actions = std::sync::Arc::new(
-            PluginActionManager::new(lifecycle.database(), data_dir)
-                .with_ai_gateway(lifecycle.ai_gateway()),
-        );
-        let _ = plugin_actions.recover_interrupted_runs();
-        lifecycle.register_plugin_actions(plugin_actions.clone());
+        let history = HistoryService::new(lifecycle.database(), data_dir);
+        let plugin_actions = lifecycle.plugin_actions();
+        let media_protocol = lifecycle.media_protocol();
         Self {
             lifecycle,
             read_models,
@@ -1486,6 +1473,9 @@ impl AppState {
         if !detail.permissions.iter().any(|permission| permission == "actions") {
             self.plugin_actions.cancel_all_for_registration(registration_id);
         }
+        // Permission changes revoke every in-memory media token issued for
+        // this registration (doc/02 §4, doc/03 §27).
+        self.media_protocol.revoke_registration(registration_id);
         Ok(detail)
     }
 
@@ -1506,9 +1496,11 @@ impl AppState {
         roots: Vec<String>,
     ) -> Result<PluginPackageDetail, IpcError> {
         let db = self.lifecycle.database();
-        PluginHostService::new(&db)
+        let detail = PluginHostService::new(&db)
             .set_allowed_media_roots(registration_id, &roots)
-            .map_err(Into::into)
+            .map_err(IpcError::from)?;
+        self.media_protocol.revoke_registration(registration_id);
+        Ok(detail)
     }
 
     pub fn set_plugin_dev_ui_url(
@@ -1543,9 +1535,12 @@ impl AppState {
         request: PluginReloadRequest,
     ) -> Result<PluginReloadOutcome, IpcError> {
         let db = self.lifecycle.database();
-        PluginHostService::new(&db)
+        let outcome = PluginHostService::new(&db)
             .reload_plugin(&request)
-            .map_err(Into::into)
+            .map_err(IpcError::from)?;
+        self.media_protocol
+            .revoke_registration(&request.registration_id);
+        Ok(outcome)
     }
 
     pub fn list_plugin_action_runs(
@@ -1674,6 +1669,7 @@ impl AppState {
         RegistrationService::new(&db)
             .archive_with_options(registration_id, clear_kv)
             .map_err(IpcError::from)?;
+        self.media_protocol.revoke_registration(registration_id);
         let revision = db.current_revision().map_err(IpcError::from)?;
         Ok(ArchiveRegistrationResult {
             registration_id: registration_id.to_string(),
@@ -6279,5 +6275,183 @@ mod tests {
             .list_plugin_action_runs(&registration_id, None)
             .unwrap_err();
         assert_eq!(runs.detail.as_deref(), Some("registration_archived"));
+    }
+
+    struct MediaPluginFixture {
+        env: TestEnv,
+        _plugin_pkg: TempPackage,
+        _media_root: TempRoot,
+        registration_id: String,
+        media_root: String,
+        file: PathBuf,
+    }
+
+    fn media_plugin_fixture(label: &str) -> MediaPluginFixture {
+        let env = TestEnv::new(label);
+        let media_root = TempRoot::new(label);
+        let root_dir = media_root.path.join("media");
+        fs::create_dir_all(&root_dir).unwrap();
+        let file = root_dir.join("pic.png");
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(b"media");
+        fs::write(&file, png).unwrap();
+        let plugin_pkg = TempPackage::with_manifest(
+            label,
+            json!({
+                "manifestVersion": 2,
+                "protocolVersion": "1.2",
+                "id": format!("pm.test.commands.{label}"),
+                "name": "Media Plugin",
+                "version": "1.0.0",
+                "kind": "plugin",
+                "permissions": ["actions", "storage", "notify", "media.read"],
+                "storageVersion": 1,
+                "actions": [{
+                    "id": "act",
+                    "label": "Act",
+                    "executable": "./run.exe",
+                    "args": ["--fixture"],
+                    "workingDirectory": "."
+                }],
+                "contributions": {
+                    "sidebarPages": [{
+                        "id": "main",
+                        "title": "Main",
+                        "renderer": "declarative",
+                        "actionId": "act"
+                    }]
+                }
+            }),
+        );
+        let registered = env
+            .app
+            .register_package(RegisterPackageRequest {
+                directory: plugin_pkg.root.to_string_lossy().into_owned(),
+                display_name: Some("Media Plugin".to_string()),
+                trust_confirmed: true,
+                task_policy: None,
+                service_policy: None,
+            })
+            .unwrap();
+        let media_root_path = root_dir.to_string_lossy().into_owned();
+        env.app
+            .set_plugin_media_roots(&registered.registration_id, vec![media_root_path.clone()])
+            .unwrap();
+        MediaPluginFixture {
+            env,
+            _plugin_pkg: plugin_pkg,
+            _media_root: media_root,
+            registration_id: registered.registration_id,
+            media_root: media_root_path,
+            file,
+        }
+    }
+
+    impl MediaPluginFixture {
+        fn issue_token(&self) -> String {
+            let resolution = self
+                .env
+                .app
+                .resolve_plugin_media(
+                    &self.registration_id,
+                    &self.file.to_string_lossy(),
+                )
+                .unwrap();
+            resolution.url.rsplit('/').next().unwrap().to_string()
+        }
+
+        fn media_status(&self, token: &str) -> tauri::http::StatusCode {
+            let request = tauri::http::Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "http://{}/{token}",
+                    crate::interfaces::tauri::media_protocol::PM_MEDIA_HOST
+                ))
+                .body(Vec::new())
+                .unwrap();
+            self.env.app.media_protocol().handle_media(&request).status()
+        }
+
+        fn token_alive(&self, token: &str) -> bool {
+            self.env
+                .app
+                .media_protocol()
+                .tokens()
+                .lookup(token, &self.registration_id)
+                .is_ok()
+        }
+    }
+
+    #[test]
+    fn plugin_media_tokens_revoked_on_roots_permissions_reload_and_archive() {
+        let fx = media_plugin_fixture("plugin-media-revoke");
+
+        // Control: the token resolves and serves while nothing changed.
+        let token = fx.issue_token();
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::OK);
+
+        // Re-setting media roots must revoke previously issued tokens even
+        // when the resulting root set is identical.
+        fx.env
+            .app
+            .set_plugin_media_roots(&fx.registration_id, vec![fx.media_root.clone()])
+            .unwrap();
+        assert!(!fx.token_alive(&token));
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::FORBIDDEN);
+
+        // Revoking an unrelated declared permission must revoke tokens while
+        // media.read itself remains granted.
+        let token = fx.issue_token();
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::OK);
+        fx.env
+            .app
+            .set_plugin_permissions(
+                &fx.registration_id,
+                vec![
+                    "actions".to_string(),
+                    "storage".to_string(),
+                    "media.read".to_string(),
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(!fx.token_alive(&token));
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::FORBIDDEN);
+
+        // Hot reload invalidates tokens issued for the previous generation.
+        let token = fx.issue_token();
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::OK);
+        fx.env
+            .app
+            .reload_plugin(PluginReloadRequest {
+                registration_id: fx.registration_id.clone(),
+                trust_confirmed: true,
+                approve_authorization_changes: true,
+                clear_kv_on_downgrade: false,
+            })
+            .unwrap();
+        assert!(!fx.token_alive(&token));
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::FORBIDDEN);
+
+        // Archiving removes issued tokens from the in-memory store.
+        let token = fx.issue_token();
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::OK);
+        fx.env
+            .app
+            .archive_registration(&fx.registration_id, false)
+            .unwrap();
+        assert!(!fx.token_alive(&token));
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn lifecycle_shutdown_revokes_all_media_tokens() {
+        let fx = media_plugin_fixture("plugin-media-shutdown");
+        let token = fx.issue_token();
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::OK);
+        fx.env.lifecycle.shutdown().unwrap();
+        assert!(!fx.token_alive(&token));
+        assert_eq!(fx.media_status(&token), tauri::http::StatusCode::FORBIDDEN);
     }
 }

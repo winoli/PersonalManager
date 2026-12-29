@@ -680,6 +680,10 @@ impl MediaProtocol {
     pub fn revoke_registration(&self, registration_id: &str) -> usize {
         self.tokens.revoke_registration(registration_id)
     }
+
+    pub fn revoke_all(&self) -> usize {
+        self.tokens.revoke_all()
+    }
 }
 
 fn media_error(code: MediaResolveErrorCode, message: &str) -> MediaResolveError {
