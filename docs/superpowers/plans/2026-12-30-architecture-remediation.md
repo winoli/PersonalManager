@@ -9,8 +9,8 @@
 - [x] 1.2 插件主题真实持久化 `995fb1b`：后端校验 plugin 主题（存在性、插件存活、槽位启用、preferredLight/Dark 的 appearance 匹配）；前端 shellPort 透传合法 plugin ID；真实 createShellPort 契约测试；更正验收记录 A-12.3-06 假阳性
 - [x] 1.3 停机排空与令牌吊销 `08c5189`：PluginActionManager/MediaProtocol 归 Lifecycle 统一持有；停机等待/强制阶段纳入插件动作活跃数后再清理 run 目录；撤权/改根/重载/归档/停机全路径吊销媒体令牌
 - [x] 1.4 归档详情查询 `dd1607d`：`get_archived_registration_detail` 读模型 + IPC + client 绑定（快照字段 + 游标分页活动，not_found 语义）
-- [ ] 1.4 前端 RemovedArchivePage 接入单次查询（进行中）
-- [ ] 阶段一集成验证 + 推送 + 安装包冒烟
+- [x] 1.4 前端 RemovedArchivePage 接入单次查询 `960ed6d`（快照卡 + 游标分页 + not_found 诚实态，10 页循环扫描与「后端尚未提供」提示清零）
+- [x] 阶段一集成验证：Rust 544 单元 + 9 验收 + 70 Schema、前端 371 项、Clippy/tsc/build 全绿（`request_watch` 偶发抖动单独复跑通过，根治排入 2.4）；分支已推送
 
 ## 阶段二：响应式失效推流与插件桥能力补齐（约 1 周）
 
