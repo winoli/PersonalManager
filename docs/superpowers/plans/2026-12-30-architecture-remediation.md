@@ -12,11 +12,13 @@
 - [x] 1.4 前端 RemovedArchivePage 接入单次查询 `960ed6d`（快照卡 + 游标分页 + not_found 诚实态，10 页循环扫描与「后端尚未提供」提示清零）
 - [x] 阶段一集成验证：Rust 544 单元 + 9 验收 + 70 Schema、前端 371 项、Clippy/tsc/build 全绿（`request_watch` 偶发抖动单独复跑通过，根治排入 2.4）；分支已推送
 
-## 阶段二：响应式失效推流与插件桥能力补齐（约 1 周）
+## 阶段二：响应式失效推流与插件桥能力补齐（约 1 周）——✅ 完成
+
+阶段二收官验证：Rust 559 单元 + 9 验收 + 70 Schema、前端 406 项、Clippy/tsc/构建全绿。
 
 - [x] 2.1 `pm-invalidation` 推送总线 `b3e0b47`（后端，80ms 节流合并、锁外发射、回滚不发射）+ `1282288`（前端，`useBackendInvalidation` revision 单调去重并入现有 pageRevision 刷新链）
 - [x] 2.2 去轮询与实时流 `edb4ca0`（后端：插件动作四终态事件、按需订阅式 `pm-log-append` 批合并增量流）+ `5973a4b`/`26790a6`（前端：actionRunner 事件唤醒+权威回读、ManagedLog 增量流衔接游标去重退订）
-- [ ] 2.3 补齐 window.pm 桥：PluginKvStore 读写 IPC、`notify.send`、`host.openExternalUrl/revealPath`、`capabilities.*`、`ai.*` 宿主桥路由，清空 `bridge.ts` 26 处 `notWired`；规划外方法在能力协商阶段显式拦截
+- [x] 2.3 补齐 window.pm 桥：第一批 `c1dbc6c`（storage.* 配额 CRUD、notify.send 走路由双层限流、host.openExternalUrl/revealPath 受限根目录）；第二批 `3775ea4`/`5688444`（ai.models/chat/chatStream/abortStream 按 ScriptAiPolicy 配额与审计、capabilities.* 15 方法走能力门面 ACL、流式帧与 watch 订阅按 pm-bridge.js 契约）——33 个方法全部接通，notWired 清零
 - [x] 2.4 根治 `request_watch::callback_can_reenter_pump_and_unsubscribe_without_deadlock` 全量并行负载下的偶发失败 `a47e13c`：三处时序测试（request_watch 重入/慢回调/panic、notification_router 窗口限流、management_service 调度 CRUD）改为 Condvar 事件驱动等待，保留原回归强度；连续 8 次全量 lib 测试全绿；其余同类脆弱模式已记录待后续批次
 
 ## 阶段三：模块化拆解与 IPC 类型契约自动化（1–2 周）
