@@ -169,7 +169,7 @@ describe('按帧绑定 MessageChannel 与 window.pm Bridge', () => {
     expect(channel.port1.messages.find((m: any) => m.id === 'height')).toMatchObject({ result: null })
   })
 
-  it('action.start 真实调用 8.1 IPC，终态结果通过 runId 推送；缺失的 storage/AI/notify/host 能力明确尚未接入', async () => {
+  it('action.start 真实调用 8.1 IPC，终态结果通过 runId 推送；尚未接入的 AI/capabilities 明确返回 unsupported_capability', async () => {
     const { bridge, channel, port, detail } = createBridge()
     bridge.start()
     channel.port1.receive({
@@ -190,10 +190,7 @@ describe('按帧绑定 MessageChannel 与 window.pm Bridge', () => {
     })
 
     for (const [id, method] of [
-      ['storage', 'storage.get'],
       ['ai', 'ai.chat'],
-      ['notify', 'notify.send'],
-      ['host', 'host.openExternalUrl'],
       ['capability', 'capabilities.runTask'],
     ] as const) {
       channel.port1.receive({ type: 'pm:rpc', id, method, args: [] })
@@ -316,5 +313,223 @@ describe('media.resolve / media.resolveArtifact 走真实受控命令（PMSP §2
         error: { code: 'invalid_argument' },
       })
     }
+  })
+})
+
+async function rpcResponse(bridge: FrameBridge, channel: FakeMessageChannel, id: string, method: string, args: unknown[]) {
+  bridge.start()
+  channel.port1.receive({ type: 'pm:rpc', id, method, args })
+  await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === id)).toBe(true))
+  return channel.port1.messages.find((m: any) => m.id === id) as { result?: unknown; error?: { code: string; message: string } }
+}
+
+describe('storage.* 走真实受控命令（PMSP §27.3）', () => {
+  it('有 storage 权限时 get/set/delete/listKeys 经 port 透传并返回结果', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['storage'] })
+    port.getPluginKv = vi.fn().mockResolvedValue({ q: '灯塔' })
+    port.setPluginKv = vi.fn().mockResolvedValue(undefined)
+    port.deletePluginKv = vi.fn().mockResolvedValue(undefined)
+    port.listPluginKvKeys = vi.fn().mockResolvedValue(['lastQuery', 'count'])
+
+    const got = await rpcResponse(bridge, channel, 's1', 'storage.get', ['lastQuery'])
+    expect(got.result).toEqual({ q: '灯塔' })
+    expect(port.getPluginKv).toHaveBeenCalledWith(detail.registrationId, 'lastQuery')
+
+    const set = await rpcResponse(bridge, channel, 's2', 'storage.set', ['lastQuery', { q: '灯塔' }])
+    expect(set.result).toBeNull()
+    expect(port.setPluginKv).toHaveBeenCalledWith(detail.registrationId, 'lastQuery', { q: '灯塔' })
+
+    const del = await rpcResponse(bridge, channel, 's3', 'storage.delete', ['lastQuery'])
+    expect(del.result).toBeNull()
+    expect(port.deletePluginKv).toHaveBeenCalledWith(detail.registrationId, 'lastQuery')
+
+    const keys = await rpcResponse(bridge, channel, 's4', 'storage.listKeys', [])
+    expect(keys.result).toEqual(['lastQuery', 'count'])
+    expect(port.listPluginKvKeys).toHaveBeenCalledWith(detail.registrationId)
+  })
+
+  it('未授 storage 时在请求前阻止为 forbidden，不触发 IPC', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['actions'] })
+    port.getPluginKv = vi.fn()
+    port.setPluginKv = vi.fn()
+    port.deletePluginKv = vi.fn()
+    port.listPluginKvKeys = vi.fn()
+    bridge.start()
+    for (const [id, method, args] of [
+      ['f1', 'storage.get', ['k']],
+      ['f2', 'storage.set', ['k', 1]],
+      ['f3', 'storage.delete', ['k']],
+      ['f4', 'storage.listKeys', []],
+    ] as const) {
+      channel.port1.receive({ type: 'pm:rpc', id, method, args })
+    }
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'f4')).toBe(true))
+    for (const id of ['f1', 'f2', 'f3', 'f4']) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'forbidden', message: expect.stringContaining('storage') },
+      })
+    }
+    expect(port.getPluginKv).not.toHaveBeenCalled()
+    expect(port.setPluginKv).not.toHaveBeenCalled()
+    expect(port.deletePluginKv).not.toHaveBeenCalled()
+    expect(port.listPluginKvKeys).not.toHaveBeenCalled()
+  })
+
+  it('参数非法返 invalid_argument，缺少端口命令仍为 unsupported_capability，后端错误码原样映射', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['storage'] })
+    port.getPluginKv = vi.fn()
+    port.setPluginKv = vi.fn().mockRejectedValue({ code: 'quota_exceeded', message: '超出 10 MiB 上限' })
+    port.deletePluginKv = vi.fn()
+    port.listPluginKvKeys = vi.fn()
+    bridge.start()
+    channel.port1.receive({ type: 'pm:rpc', id: 'v1', method: 'storage.get', args: [] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'v2', method: 'storage.set', args: ['k'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'v3', method: 'storage.delete', args: [42] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'v3')).toBe(true))
+    for (const id of ['v1', 'v2', 'v3']) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'invalid_argument' },
+      })
+    }
+    expect(port.getPluginKv).not.toHaveBeenCalled()
+    expect(port.setPluginKv).not.toHaveBeenCalled()
+    expect(port.deletePluginKv).not.toHaveBeenCalled()
+
+    channel.port1.receive({ type: 'pm:rpc', id: 'q1', method: 'storage.set', args: ['huge', 'x'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'q1')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'q1')).toMatchObject({
+      error: { code: 'quota_exceeded', message: '超出 10 MiB 上限' },
+    })
+
+    const missing = createBridge({ permissions: ['storage'] })
+    const response = await rpcResponse(missing.bridge, missing.channel, 'n1', 'storage.get', ['k'])
+    expect(response.error).toMatchObject({
+      code: 'unsupported_capability',
+      message: expect.stringContaining('尚未接入'),
+    })
+  })
+})
+
+describe('notify.send 走真实受控命令（PMSP §27.3）', () => {
+  const payload = { level: 'warning', title: '备份完成', message: '1250 个文件已备份' }
+
+  it('有 notify 权限时透传 payload 并 resolve null', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['notify'] })
+    port.sendPluginNotification = vi.fn().mockResolvedValue(undefined)
+    const response = await rpcResponse(bridge, channel, 'n1', 'notify.send', [payload])
+    expect(response.result).toBeNull()
+    expect(port.sendPluginNotification).toHaveBeenCalledWith(detail.registrationId, payload)
+  })
+
+  it('未授 notify 时请求前阻止为 forbidden，不触发 IPC', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['storage'] })
+    port.sendPluginNotification = vi.fn()
+    const response = await rpcResponse(bridge, channel, 'n2', 'notify.send', [payload])
+    expect(response.error).toMatchObject({
+      code: 'forbidden',
+      message: expect.stringContaining('notify'),
+    })
+    expect(port.sendPluginNotification).not.toHaveBeenCalled()
+  })
+
+  it('payload 形状/长度非法返 invalid_argument；缺少端口命令为 unsupported_capability；错误码映射', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['notify'] })
+    port.sendPluginNotification = vi.fn().mockRejectedValue({ code: 'validation', message: '标题过长' })
+    bridge.start()
+    const invalid: Array<[string, unknown[]]> = [
+      ['i1', []],
+      ['i2', ['text']],
+      ['i3', [{ level: 'debug', title: 't', message: 'm' }]],
+      ['i4', [{ level: 'info', title: '   ', message: 'm' }]],
+      ['i5', [{ level: 'info', title: '标'.repeat(121), message: 'm' }]],
+      ['i6', [{ level: 'info', title: 't', message: '文'.repeat(1001) }]],
+    ]
+    for (const [id, args] of invalid) {
+      channel.port1.receive({ type: 'pm:rpc', id, method: 'notify.send', args })
+    }
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'i6')).toBe(true))
+    for (const [id] of invalid) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'invalid_argument' },
+      })
+    }
+    expect(port.sendPluginNotification).not.toHaveBeenCalled()
+
+    channel.port1.receive({ type: 'pm:rpc', id: 'e1', method: 'notify.send', args: [payload] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'e1')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'e1')).toMatchObject({
+      error: { code: 'invalid_argument', message: '标题过长' },
+    })
+
+    const missing = createBridge({ permissions: ['notify'] })
+    const response = await rpcResponse(missing.bridge, missing.channel, 'e2', 'notify.send', [payload])
+    expect(response.error).toMatchObject({ code: 'unsupported_capability' })
+  })
+})
+
+describe('host.openExternalUrl / host.revealPath 走真实受控命令（PMSP §27.3）', () => {
+  it('有 host.open 时打开 http/https URL 并定位本机路径', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['host.open'] })
+    port.openPluginExternalUrl = vi.fn().mockResolvedValue(undefined)
+    port.revealPluginPath = vi.fn().mockResolvedValue(undefined)
+
+    const opened = await rpcResponse(bridge, channel, 'h1', 'host.openExternalUrl', ['https://example.com/docs'])
+    expect(opened.result).toBeNull()
+    expect(port.openPluginExternalUrl).toHaveBeenCalledWith(detail.registrationId, 'https://example.com/docs')
+
+    const revealed = await rpcResponse(bridge, channel, 'h2', 'host.revealPath', ['D:\\Outputs\\a.png'])
+    expect(revealed.result).toBeNull()
+    expect(port.revealPluginPath).toHaveBeenCalledWith(detail.registrationId, 'D:\\Outputs\\a.png')
+  })
+
+  it('未授 host.open 时请求前阻止为 forbidden，不触发 IPC', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['actions'] })
+    port.openPluginExternalUrl = vi.fn()
+    port.revealPluginPath = vi.fn()
+    bridge.start()
+    channel.port1.receive({ type: 'pm:rpc', id: 'h3', method: 'host.openExternalUrl', args: ['https://example.com'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'h4', method: 'host.revealPath', args: ['D:\\Outputs\\a.png'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'h4')).toBe(true))
+    for (const id of ['h3', 'h4']) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'forbidden', message: expect.stringContaining('host.open') },
+      })
+    }
+    expect(port.openPluginExternalUrl).not.toHaveBeenCalled()
+    expect(port.revealPluginPath).not.toHaveBeenCalled()
+  })
+
+  it('非法 URL 与非空参数校验先于 IPC；缺少端口为 unsupported_capability；后端错误码原样映射', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['host.open'] })
+    port.openPluginExternalUrl = vi.fn().mockRejectedValue({ code: 'forbidden', message: '越界目标' })
+    port.revealPluginPath = vi.fn().mockRejectedValue({ code: 'not_found', message: '文件不存在' })
+    bridge.start()
+    const badUrls = ['', 'javascript:alert(1)', 'file:///C:/x', 'ftp://example.com', 'example.com', 'https://example.com/a b']
+    badUrls.forEach((url, index) => {
+      channel.port1.receive({ type: 'pm:rpc', id: `u${index}`, method: 'host.openExternalUrl', args: [url] })
+    })
+    channel.port1.receive({ type: 'pm:rpc', id: 'u-empty', method: 'host.revealPath', args: [] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'u-empty')).toBe(true))
+    for (const id of [...badUrls.map((_, index) => `u${index}`), 'u-empty']) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'invalid_argument' },
+      })
+    }
+    expect(port.openPluginExternalUrl).not.toHaveBeenCalled()
+    expect(port.revealPluginPath).not.toHaveBeenCalled()
+
+    channel.port1.receive({ type: 'pm:rpc', id: 'h5', method: 'host.openExternalUrl', args: ['https://example.com/x'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'h6', method: 'host.revealPath', args: ['D:\\Other\\x.png'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'h6')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'h5')).toMatchObject({
+      error: { code: 'forbidden', message: '越界目标' },
+    })
+    expect(channel.port1.messages.find((m: any) => m.id === 'h6')).toMatchObject({
+      error: { code: 'not_found', message: '文件不存在' },
+    })
+
+    const missing = createBridge({ permissions: ['host.open'] })
+    const response = await rpcResponse(missing.bridge, missing.channel, 'h7', 'host.openExternalUrl', ['https://example.com'])
+    expect(response.error).toMatchObject({ code: 'unsupported_capability' })
   })
 })

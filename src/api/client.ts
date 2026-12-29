@@ -139,6 +139,7 @@ export type IpcErrorCode =
   | 'forbidden'
   | 'unavailable'
   | 'idempotency_unavailable'
+  | 'quota_exceeded'
   | 'storage'
   | 'internal'
 
@@ -159,6 +160,7 @@ const IPC_ERROR_CODES: readonly IpcErrorCode[] = [
   'forbidden',
   'unavailable',
   'idempotency_unavailable',
+  'quota_exceeded',
   'storage',
   'internal',
 ]
@@ -1703,6 +1705,12 @@ export interface PluginResolvedMedia {
   sizeBytes: number
 }
 
+export interface PluginNotificationPayload {
+  level: 'info' | 'warning' | 'error'
+  title: string
+  message: string
+}
+
 export interface PluginServiceDependency {
   manifestId: string
   minVersion?: string | null
@@ -2011,6 +2019,13 @@ export const IPC_COMMANDS = {
   listPluginActionRuns: 'list_plugin_action_runs',
   startPluginAction: 'start_plugin_action',
   cancelPluginAction: 'cancel_plugin_action',
+  getPluginKv: 'get_plugin_kv',
+  setPluginKv: 'set_plugin_kv',
+  deletePluginKv: 'delete_plugin_kv',
+  listPluginKvKeys: 'list_plugin_kv_keys',
+  sendPluginNotification: 'send_plugin_notification',
+  openPluginExternalUrl: 'open_plugin_external_url',
+  revealPluginPath: 'reveal_plugin_path',
   getPluginKvUsage: 'get_plugin_kv_usage',
   clearPluginKv: 'clear_plugin_kv',
   getPluginThemeCatalog: 'get_plugin_theme_catalog',
@@ -2572,6 +2587,50 @@ export function startPluginAction(
 
 export function cancelPluginAction(runId: string): Promise<PluginActionRunView> {
   return call<PluginActionRunView>(IPC_COMMANDS.cancelPluginAction, { runId })
+}
+
+export function getPluginKv(
+  registrationId: string,
+  key: string,
+): Promise<unknown | null> {
+  return call<unknown | null>(IPC_COMMANDS.getPluginKv, { registrationId, key })
+}
+
+export function setPluginKv(
+  registrationId: string,
+  key: string,
+  value: unknown,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.setPluginKv, { registrationId, key, value })
+}
+
+export function deletePluginKv(registrationId: string, key: string): Promise<void> {
+  return call<void>(IPC_COMMANDS.deletePluginKv, { registrationId, key })
+}
+
+export function listPluginKvKeys(registrationId: string): Promise<string[]> {
+  return call<string[]>(IPC_COMMANDS.listPluginKvKeys, { registrationId })
+}
+
+export function sendPluginNotification(
+  registrationId: string,
+  payload: PluginNotificationPayload,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.sendPluginNotification, { registrationId, payload })
+}
+
+export function openPluginExternalUrl(
+  registrationId: string,
+  url: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.openPluginExternalUrl, { registrationId, url })
+}
+
+export function revealPluginPath(
+  registrationId: string,
+  localPath: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.revealPluginPath, { registrationId, localPath })
 }
 
 export function getPluginKvUsage(registrationId: string): Promise<PluginKvUsage> {

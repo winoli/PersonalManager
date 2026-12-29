@@ -43,7 +43,9 @@ use crate::application::read_models::{
     ServiceDetail, ShellNavigationSnapshot, ShellSearchResponse, TaskDetail,
     UpdateAppearanceSettingsRequest,
 };
-use crate::application::plugin_kv::{KvUsage, PluginKvStore};
+use crate::application::plugin_kv::{
+    KvUsage, PluginKvError, PluginKvErrorCode, PluginKvStore,
+};
 use crate::application::plugins::{
     AuthorizedTarget, BoundServiceAction, PluginActionManager, PluginActionRunView,
     PluginContributionsForTarget, PluginError, PluginErrorCode, PluginHostService,
@@ -66,6 +68,10 @@ use crate::interfaces::tauri::media_protocol::{
 use crate::domain::schedule::ScheduleSpec;
 use crate::domain::service_state::ServiceState;
 use crate::infrastructure::db::DbError;
+use crate::platform::windows::notifications::{
+    NotificationActivation, NotificationEntityType, NotificationEvent, NotificationLevel,
+    NotificationSource,
+};
 use crate::protocol::event_parser::ScriptKind;
 use crate::runtime::service_supervisor::{ServiceSnapshot, ServiceTrigger};
 use chrono::SecondsFormat;
@@ -73,6 +79,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use tauri_plugin_opener::OpenerExt;
 
 // ---------------------------------------------------------------------------
 // IPC error envelope
@@ -87,6 +94,7 @@ pub enum IpcErrorCode {
     Forbidden,
     Unavailable,
     IdempotencyUnavailable,
+    QuotaExceeded,
     Storage,
     Internal,
 }
@@ -100,6 +108,7 @@ impl IpcErrorCode {
             Self::Forbidden => "forbidden",
             Self::Unavailable => "unavailable",
             Self::IdempotencyUnavailable => "idempotency_unavailable",
+            Self::QuotaExceeded => "quota_exceeded",
             Self::Storage => "storage",
             Self::Internal => "internal",
         }
@@ -411,6 +420,39 @@ fn plugin_error_code_str(code: PluginErrorCode) -> String {
     }
 }
 
+impl From<PluginKvError> for IpcError {
+    fn from(error: PluginKvError) -> Self {
+        let (code, detail, retryable) = match error.code {
+            PluginKvErrorCode::RegistrationNotFound => {
+                (IpcErrorCode::NotFound, "registration_not_found", false)
+            }
+            PluginKvErrorCode::RegistrationArchived => {
+                (IpcErrorCode::Conflict, "registration_archived", false)
+            }
+            PluginKvErrorCode::PermissionDenied => (IpcErrorCode::Forbidden, "forbidden", false),
+            PluginKvErrorCode::InvalidKey | PluginKvErrorCode::InvalidValue => {
+                (IpcErrorCode::Validation, "invalid_argument", false)
+            }
+            PluginKvErrorCode::QuotaExceeded | PluginKvErrorCode::MigrationOverflow => {
+                (IpcErrorCode::QuotaExceeded, "quota_exceeded", false)
+            }
+            PluginKvErrorCode::MigrationStepMissing => {
+                (IpcErrorCode::Conflict, "migration_step_missing", false)
+            }
+            PluginKvErrorCode::MigrationConflict => {
+                (IpcErrorCode::Conflict, "migration_conflict", false)
+            }
+            PluginKvErrorCode::DowngradeRequiresClear => {
+                (IpcErrorCode::Conflict, "downgrade_requires_clear", false)
+            }
+            PluginKvErrorCode::Storage => (IpcErrorCode::Storage, "storage", false),
+        };
+        Self::new(code, error.message)
+            .with_detail(detail)
+            .retryable(retryable)
+    }
+}
+
 impl From<MediaResolveError> for IpcError {
     fn from(error: MediaResolveError) -> Self {
         let code = match error.code {
@@ -707,6 +749,60 @@ fn script_kind_str(kind: ScriptKind) -> &'static str {
         ScriptKind::Service => "service",
         ScriptKind::Plugin => "plugin",
     }
+}
+
+/// `window.pm.notify.send` payload (PMSP §6.2 / doc/03 §27.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginNotificationPayload {
+    pub level: String,
+    pub title: String,
+    pub message: String,
+}
+
+fn plugin_bridge_invalid_argument(message: impl Into<String>) -> IpcError {
+    IpcError::new(IpcErrorCode::Validation, message).with_detail("invalid_argument")
+}
+
+fn validate_notification_title(title: &str) -> Result<(), IpcError> {
+    let count = title.chars().count();
+    if title.trim().is_empty() || count > 120 {
+        return Err(plugin_bridge_invalid_argument(
+            "notification title must contain 1..=120 characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_notification_message(message: &str) -> Result<(), IpcError> {
+    let count = message.chars().count();
+    if message.trim().is_empty() || count > 1000 {
+        return Err(plugin_bridge_invalid_argument(
+            "notification message must contain 1..=1000 characters",
+        ));
+    }
+    Ok(())
+}
+
+const MAX_EXTERNAL_URL_CHARS: usize = 2048;
+
+fn validate_external_open_url(raw: &str) -> Result<String, IpcError> {
+    if raw.is_empty()
+        || raw.chars().count() > MAX_EXTERNAL_URL_CHARS
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(plugin_bridge_invalid_argument(
+            "external URL must be a single http/https URL up to 2048 characters",
+        ));
+    }
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| plugin_bridge_invalid_argument("external URL is not a valid absolute URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(plugin_bridge_invalid_argument(
+            "openExternalUrl only allows http:// and https:// URLs",
+        ));
+    }
+    Ok(parsed.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,6 +1690,145 @@ impl AppState {
             .map_err(PluginError::from)
             .map_err(IpcError::from)?;
         Ok(removed)
+    }
+
+    // -- window.pm host bridge (PMSP §6.2 / doc/03 §27.3) -------------------
+
+    pub fn get_plugin_kv(
+        &self,
+        registration_id: &str,
+        key: &str,
+    ) -> Result<Option<Value>, IpcError> {
+        let db = self.lifecycle.database();
+        PluginKvStore::new(&db)
+            .get(registration_id, key)
+            .map_err(IpcError::from)
+    }
+
+    pub fn set_plugin_kv(
+        &self,
+        registration_id: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<(), IpcError> {
+        let db = self.lifecycle.database();
+        PluginKvStore::new(&db)
+            .set(registration_id, key, &value)
+            .map(|_| ())
+            .map_err(IpcError::from)
+    }
+
+    pub fn delete_plugin_kv(&self, registration_id: &str, key: &str) -> Result<(), IpcError> {
+        let db = self.lifecycle.database();
+        PluginKvStore::new(&db)
+            .delete(registration_id, key)
+            .map_err(IpcError::from)
+    }
+
+    pub fn list_plugin_kv_keys(&self, registration_id: &str) -> Result<Vec<String>, IpcError> {
+        let db = self.lifecycle.database();
+        PluginKvStore::new(&db)
+            .list_keys(registration_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn send_plugin_notification(
+        &self,
+        registration_id: &str,
+        payload: PluginNotificationPayload,
+    ) -> Result<(), IpcError> {
+        let db = self.lifecycle.database();
+        let detail = PluginHostService::new(&db)
+            .package_detail(registration_id)
+            .map_err(IpcError::from)?;
+        if detail.kind != "plugin" || !detail.trusted || !detail.available {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "registration is not an available plugin",
+            )
+            .with_detail("forbidden"));
+        }
+        if !detail
+            .permissions
+            .iter()
+            .any(|permission| permission == "notify")
+        {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "notify permission is required",
+            )
+            .with_detail("forbidden"));
+        }
+        let level = match payload.level.as_str() {
+            "info" => NotificationLevel::Info,
+            "warning" => NotificationLevel::Warning,
+            "error" => NotificationLevel::Error,
+            _ => {
+                return Err(plugin_bridge_invalid_argument(
+                    "notification level must be one of info, warning, error",
+                ))
+            }
+        };
+        validate_notification_title(&payload.title)?;
+        validate_notification_message(&payload.message)?;
+        let event = NotificationEvent {
+            source: NotificationSource::Registration(registration_id.to_string()),
+            level,
+            title: payload.title,
+            message: payload.message,
+            activation: NotificationActivation::new(
+                NotificationEntityType::Activity,
+                registration_id,
+                None,
+            ),
+        };
+        self.lifecycle
+            .publish_notification(event)
+            .map_err(|error| {
+                IpcError::new(IpcErrorCode::Storage, error.to_string())
+                    .with_detail("notification_publish_failed")
+            })?;
+        Ok(())
+    }
+
+    pub fn validate_plugin_open_url(
+        &self,
+        registration_id: &str,
+        url: &str,
+    ) -> Result<String, IpcError> {
+        let db = self.lifecycle.database();
+        let detail = PluginHostService::new(&db)
+            .package_detail(registration_id)
+            .map_err(IpcError::from)?;
+        if detail.kind != "plugin" || !detail.trusted || !detail.available {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "registration is not an available plugin",
+            )
+            .with_detail("forbidden"));
+        }
+        if !detail
+            .permissions
+            .iter()
+            .any(|permission| permission == "host.open")
+        {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "host.open permission is required",
+            )
+            .with_detail("forbidden"));
+        }
+        validate_external_open_url(url)
+    }
+
+    pub fn validate_plugin_reveal_path(
+        &self,
+        registration_id: &str,
+        local_path: &str,
+    ) -> Result<PathBuf, IpcError> {
+        self.media_protocol
+            .validate_reveal_path(registration_id, local_path)
+            .map_err(Into::into)
     }
 
     pub fn get_plugin_theme_catalog(&self) -> Result<PluginThemeCatalog, IpcError> {
@@ -2706,6 +2941,102 @@ pub async fn clear_plugin_kv(
     registration_id: String,
 ) -> Result<usize, IpcError> {
     run_blocking(state, move |app| app.clear_plugin_kv(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn get_plugin_kv(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    key: String,
+) -> Result<Option<Value>, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_kv(&registration_id, &key)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_plugin_kv(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    key: String,
+    value: Value,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.set_plugin_kv(&registration_id, &key, value)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_plugin_kv(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    key: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.delete_plugin_kv(&registration_id, &key)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_plugin_kv_keys(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<Vec<String>, IpcError> {
+    run_blocking(state, move |app| {
+        app.list_plugin_kv_keys(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn send_plugin_notification(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    payload: PluginNotificationPayload,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.send_plugin_notification(&registration_id, payload)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_plugin_external_url(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    url: String,
+) -> Result<(), IpcError> {
+    let validated = run_blocking(state, move |state| {
+        state.validate_plugin_open_url(&registration_id, &url)
+    })
+    .await?;
+    app.opener()
+        .open_url(validated, None::<&str>)
+        .map_err(|error| {
+            IpcError::new(IpcErrorCode::Internal, error.to_string()).with_detail("open_failed")
+        })
+}
+
+#[tauri::command]
+pub async fn reveal_plugin_path(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    local_path: String,
+) -> Result<(), IpcError> {
+    let validated = run_blocking(state, move |state| {
+        state.validate_plugin_reveal_path(&registration_id, &local_path)
+    })
+    .await?;
+    app.opener()
+        .reveal_item_in_dir(&validated)
+        .map_err(|error| {
+            IpcError::new(IpcErrorCode::Internal, error.to_string()).with_detail("reveal_failed")
+        })
 }
 
 #[tauri::command]
@@ -6521,5 +6852,506 @@ mod tests {
         fx.env.lifecycle.shutdown().unwrap();
         assert!(!fx.token_alive(&token));
         assert_eq!(fx.media_status(&token), tauri::http::StatusCode::FORBIDDEN);
+    }
+
+    fn bridge_plugin_fixture(
+        env: &TestEnv,
+        label: &str,
+        permissions: &[&str],
+    ) -> (TempPackage, String) {
+        let mut manifest_permissions = vec!["actions"];
+        manifest_permissions.extend_from_slice(permissions);
+        let mut manifest = json!({
+            "manifestVersion": 2,
+            "protocolVersion": "1.2",
+            "id": format!("pm.test.commands.{label}"),
+            "name": "Bridge Plugin",
+            "version": "1.0.0",
+            "kind": "plugin",
+            "permissions": manifest_permissions,
+            "actions": [{
+                "id": "act",
+                "label": "Act",
+                "executable": "./run.exe",
+                "args": ["--fixture"],
+                "workingDirectory": "."
+            }],
+            "contributions": {
+                "sidebarPages": [{
+                    "id": "main",
+                    "title": "Main",
+                    "renderer": "declarative",
+                    "actionId": "act"
+                }]
+            }
+        });
+        if permissions.contains(&"storage") {
+            manifest["storageVersion"] = json!(1);
+        }
+        let pkg = TempPackage::with_manifest(label, manifest);
+        let registered = env
+            .app
+            .register_package(RegisterPackageRequest {
+                directory: pkg.root.to_string_lossy().into_owned(),
+                display_name: Some("Bridge Plugin".to_string()),
+                trust_confirmed: true,
+                task_policy: None,
+                service_policy: None,
+            })
+            .unwrap();
+        (pkg, registered.registration_id)
+    }
+
+    #[test]
+    fn plugin_kv_commands_enforce_permissions_quota_and_round_trip() {
+        let env = TestEnv::new("plugin-kv-commands");
+        let (_pkg, registration_id) = bridge_plugin_fixture(&env, "kv", &["storage"]);
+
+        assert_eq!(env.app.get_plugin_kv(&registration_id, "missing").unwrap(), None);
+        assert!(env.app.list_plugin_kv_keys(&registration_id).unwrap().is_empty());
+
+        env.app
+            .set_plugin_kv(&registration_id, "lastQuery", json!({"q": "灯塔"}))
+            .unwrap();
+        assert_eq!(
+            env.app.get_plugin_kv(&registration_id, "lastQuery").unwrap(),
+            Some(json!({"q": "灯塔"}))
+        );
+        env.app.set_plugin_kv(&registration_id, "count", json!(3)).unwrap();
+        assert_eq!(
+            env.app.list_plugin_kv_keys(&registration_id).unwrap(),
+            vec!["count".to_string(), "lastQuery".to_string()]
+        );
+        env.app.set_plugin_kv(&registration_id, "count", json!(4)).unwrap();
+        assert_eq!(
+            env.app.get_plugin_kv(&registration_id, "count").unwrap(),
+            Some(json!(4))
+        );
+        // Deleting a missing key is idempotent.
+        env.app.delete_plugin_kv(&registration_id, "count").unwrap();
+        env.app.delete_plugin_kv(&registration_id, "count").unwrap();
+        assert_eq!(env.app.get_plugin_kv(&registration_id, "count").unwrap(), None);
+
+        // Invalid keys map to validation/invalid_argument.
+        let empty_key = env.app.get_plugin_kv(&registration_id, "").unwrap_err();
+        assert_eq!(empty_key.code, IpcErrorCode::Validation);
+        assert_eq!(empty_key.detail.as_deref(), Some("invalid_argument"));
+        let long_key = "k".repeat(129);
+        assert_eq!(
+            env.app
+                .set_plugin_kv(&registration_id, &long_key, json!(1))
+                .unwrap_err()
+                .code,
+            IpcErrorCode::Validation
+        );
+
+        // Quota is enforced through PluginKvStore without loosening the 10 MiB cap.
+        let huge = "x".repeat(crate::application::plugin_kv::MAX_KV_TOTAL_BYTES as usize);
+        let quota = env
+            .app
+            .set_plugin_kv(&registration_id, "huge", json!(huge))
+            .unwrap_err();
+        assert_eq!(quota.code, IpcErrorCode::QuotaExceeded);
+        assert_eq!(quota.detail.as_deref(), Some("quota_exceeded"));
+        assert_eq!(env.app.get_plugin_kv(&registration_id, "huge").unwrap(), None);
+
+        // Revoking storage blocks every KV command immediately and keeps rows.
+        env.app
+            .set_plugin_permissions(&registration_id, Vec::new(), false)
+            .unwrap();
+        let denied_get = env.app.get_plugin_kv(&registration_id, "lastQuery").unwrap_err();
+        assert_eq!(denied_get.code, IpcErrorCode::Forbidden);
+        assert_eq!(denied_get.detail.as_deref(), Some("forbidden"));
+        let denied_set = env
+            .app
+            .set_plugin_kv(&registration_id, "x", json!(1))
+            .unwrap_err();
+        assert_eq!(denied_set.code, IpcErrorCode::Forbidden);
+        let denied_delete = env.app.delete_plugin_kv(&registration_id, "lastQuery").unwrap_err();
+        assert_eq!(denied_delete.code, IpcErrorCode::Forbidden);
+        let denied_list = env.app.list_plugin_kv_keys(&registration_id).unwrap_err();
+        assert_eq!(denied_list.code, IpcErrorCode::Forbidden);
+        // Re-granting exposes the retained value again.
+        env.app
+            .set_plugin_permissions(&registration_id, vec!["storage".to_string()], true)
+            .unwrap();
+        assert_eq!(
+            env.app.get_plugin_kv(&registration_id, "lastQuery").unwrap(),
+            Some(json!({"q": "灯塔"}))
+        );
+
+        // Missing and archived registrations map to stable codes.
+        let missing = env.app.get_plugin_kv("missing-reg", "k").unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+        assert_eq!(missing.detail.as_deref(), Some("registration_not_found"));
+        env.app
+            .archive_registration(&registration_id, false)
+            .unwrap();
+        let archived = env.app.get_plugin_kv(&registration_id, "lastQuery").unwrap_err();
+        assert_eq!(archived.code, IpcErrorCode::Conflict);
+        assert_eq!(archived.detail.as_deref(), Some("registration_archived"));
+    }
+
+    #[test]
+    fn send_plugin_notification_enforces_permission_validation_routing_and_rate_limit() {
+        use chrono::Timelike;
+
+        let env = TestEnv::new("plugin-notify");
+        let (_pkg, registration_id) = bridge_plugin_fixture(&env, "notify", &["notify"]);
+        let activity_count = || -> i64 {
+            env.app
+                .lifecycle()
+                .database()
+                .read_json(
+                    "SELECT COUNT(*) AS n FROM activities WHERE entity_type = 'notify'",
+                    &[],
+                )
+                .unwrap()[0]["n"]
+                .as_i64()
+                .unwrap()
+        };
+        let payload = |level: &str, title: &str, message: &str| PluginNotificationPayload {
+            level: level.to_string(),
+            title: title.to_string(),
+            message: message.to_string(),
+        };
+
+        // Payload validation (level, title 1..=120, message 1..=1000).
+        for bad in [
+            payload("debug", "标题", "正文"),
+            payload("info", "   ", "正文"),
+            payload("info", &"标".repeat(121), "正文"),
+            payload("warning", "标题", "  "),
+            payload("error", "标题", &"文".repeat(1001)),
+        ] {
+            let error = env
+                .app
+                .send_plugin_notification(&registration_id, bad)
+                .unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::Validation);
+            assert_eq!(error.detail.as_deref(), Some("invalid_argument"));
+        }
+        assert_eq!(activity_count(), 0);
+
+        // Explicit `notify` permission is required (PMSP §27.3 / doc/03 §27.3).
+        env.app
+            .set_plugin_permissions(&registration_id, Vec::new(), false)
+            .unwrap();
+        let denied = env
+            .app
+            .send_plugin_notification(
+                &registration_id,
+                payload("info", "标题", "正文"),
+            )
+            .unwrap_err();
+        assert_eq!(denied.code, IpcErrorCode::Forbidden);
+        assert_eq!(denied.detail.as_deref(), Some("forbidden"));
+        assert_eq!(activity_count(), 0);
+        env.app
+            .set_plugin_permissions(&registration_id, vec!["notify".to_string()], true)
+            .unwrap();
+
+        // Success registers the plugin registration as the notification source.
+        env.app
+            .send_plugin_notification(
+                &registration_id,
+                payload("warning", "备份完成", "1250 个文件已备份"),
+            )
+            .unwrap();
+        assert_eq!(activity_count(), 1);
+        let activity_rows = env
+            .app
+            .lifecycle()
+            .database()
+            .read_json(
+                "SELECT entity_id, message, payload_json FROM activities
+                 WHERE entity_type = 'notify' ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(activity_rows[0]["entity_id"], json!(registration_id));
+        assert_eq!(activity_rows[0]["message"], json!("备份完成"));
+        let stored: Value =
+            serde_json::from_str(activity_rows[0]["payload_json"].as_str().unwrap()).unwrap();
+        assert_eq!(stored["source"], json!(format!("registration:{registration_id}")));
+        assert_eq!(stored["level"], json!("warning"));
+        assert_eq!(stored["title"], json!("备份完成"));
+        assert_eq!(stored["message"], json!("1250 个文件已备份"));
+        assert_eq!(stored["entityType"], json!("activity"));
+        assert_eq!(stored["route"], json!("/activity"));
+        assert_eq!(stored["activation"]["entityType"], json!("activity"));
+        assert_eq!(stored["activation"]["entityId"], json!(registration_id));
+
+        // Route matching + quiet hours suppress external delivery but keep Activity.
+        let channel = env
+            .app
+            .create_notification_channel(NotificationChannelInput::webhook(
+                "Plugin webhook",
+                "https://hooks.example.test/plugin",
+            ))
+            .unwrap();
+        env.app
+            .create_notification_route(NotificationRouteInput {
+                name: "Plugin source".to_string(),
+                enabled: true,
+                sort_order: 1,
+                source_scope: RouteSourceScope::Registrations,
+                source_registration_ids: vec![registration_id.clone()],
+                min_level: NotificationLevel::Info,
+                target_channel_ids: vec![channel.id.clone()],
+            })
+            .unwrap();
+        let local = t0().with_timezone(&chrono::Local);
+        let hour = local.hour();
+        env.app
+            .update_quiet_hours(QuietHours {
+                enabled: true,
+                start: format!("{:02}:00", (hour + 23) % 24),
+                end: format!("{:02}:00", (hour + 1) % 24),
+                allow_error: false,
+            })
+            .unwrap();
+        env.app
+            .send_plugin_notification(
+                &registration_id,
+                payload("info", "静音通知", "免打扰期间仍写 Activity"),
+            )
+            .unwrap();
+        assert_eq!(activity_count(), 2);
+        std::thread::sleep(StdDuration::from_millis(60));
+        assert_eq!(env.transport.calls().len(), 0, "quiet hours suppress delivery");
+        let deliveries = env
+            .app
+            .get_notification_deliveries(DeliveryQuery {
+                channel_id: Some(channel.id.clone()),
+                ..DeliveryQuery::default()
+            })
+            .unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].status, DeliveryStatus::SuppressedQuietHours);
+
+        // Source-level limit is 5 per 60 seconds per registration: the two
+        // earlier sends already consumed two slots, so only three of the next
+        // five reach the route, while every event stays in Activity.
+        env.app
+            .update_quiet_hours(QuietHours {
+                enabled: false,
+                ..QuietHours::default()
+            })
+            .unwrap();
+        for index in 0..5 {
+            env.app
+                .send_plugin_notification(
+                    &registration_id,
+                    payload("info", &format!("note-{index}"), "rate limit"),
+                )
+                .unwrap();
+        }
+        assert_eq!(activity_count(), 7);
+        wait_until("three routed notifications", || {
+            (env.transport.calls().len() >= 3).then_some(())
+        });
+        std::thread::sleep(StdDuration::from_millis(80));
+        assert_eq!(
+            env.transport.calls().len(),
+            3,
+            "source-level bucket suppresses the 6th and 7th sends"
+        );
+
+        // Unknown registration never publishes.
+        let missing = env
+            .app
+            .send_plugin_notification("missing-reg", payload("info", "标题", "正文"))
+            .unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+        assert_eq!(missing.detail.as_deref(), Some("registration_not_found"));
+    }
+
+    #[test]
+    fn plugin_host_bridge_validates_urls_and_reveal_paths() {
+        let env = TestEnv::new("plugin-host");
+        let (plugin_pkg, registration_id) = bridge_plugin_fixture(&env, "host", &["host.open"]);
+
+        // -- host.openExternalUrl: only http:// and https:// --
+        assert_eq!(
+            env.app
+                .validate_plugin_open_url(&registration_id, "https://example.com/docs?q=1")
+                .unwrap(),
+            "https://example.com/docs?q=1"
+        );
+        assert_eq!(
+            env.app
+                .validate_plugin_open_url(&registration_id, "http://example.com")
+                .unwrap(),
+            "http://example.com/"
+        );
+        let too_long = format!("https://example.com/{}", "a".repeat(2048));
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/secret.txt",
+            "ftp://example.com/x",
+            "",
+            "https://",
+            "example.com/path",
+            "https://example.com/a b",
+            " https://example.com",
+            "https://example.com/\n",
+            too_long.as_str(),
+        ] {
+            let error = env
+                .app
+                .validate_plugin_open_url(&registration_id, bad)
+                .unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::Validation, "url={bad}");
+            assert_eq!(error.detail.as_deref(), Some("invalid_argument"));
+        }
+        env.app
+            .set_plugin_permissions(&registration_id, Vec::new(), false)
+            .unwrap();
+        let denied = env
+            .app
+            .validate_plugin_open_url(&registration_id, "https://example.com")
+            .unwrap_err();
+        assert_eq!(denied.code, IpcErrorCode::Forbidden);
+        assert_eq!(denied.detail.as_deref(), Some("forbidden"));
+        env.app
+            .set_plugin_permissions(&registration_id, vec!["host.open".to_string()], true)
+            .unwrap();
+
+        // -- host.revealPath: package root, allowedMediaRoots, own artifact only --
+        let allowed_root = TempRoot::new("host-reveal-allowed");
+        let allowed_dir = allowed_root.path.join("media");
+        fs::create_dir_all(&allowed_dir).unwrap();
+        let allowed_file = allowed_dir.join("pic.png");
+        fs::write(&allowed_file, b"png").unwrap();
+        let outside_root = TempRoot::new("host-reveal-outside");
+        let outside_file = outside_root.path.join("secret.txt");
+        fs::write(&outside_file, b"secret").unwrap();
+        env.app
+            .set_plugin_media_roots(
+                &registration_id,
+                vec![allowed_dir.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+
+        let package_file = plugin_pkg.root.join("run.exe");
+        assert_eq!(
+            env.app
+                .validate_plugin_reveal_path(&registration_id, &package_file.to_string_lossy())
+                .unwrap(),
+            fs::canonicalize(&package_file).unwrap()
+        );
+        assert_eq!(
+            env.app
+                .validate_plugin_reveal_path(&registration_id, &allowed_file.to_string_lossy())
+                .unwrap(),
+            fs::canonicalize(&allowed_file).unwrap()
+        );
+        let outside_err = env
+            .app
+            .validate_plugin_reveal_path(&registration_id, &outside_file.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(outside_err.code, IpcErrorCode::Forbidden);
+        assert_eq!(outside_err.detail.as_deref(), Some("forbidden"));
+
+        let missing_inside = allowed_dir.join("missing.png");
+        let missing = env
+            .app
+            .validate_plugin_reveal_path(&registration_id, &missing_inside.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(missing.code, IpcErrorCode::NotFound);
+        assert_eq!(missing.detail.as_deref(), Some("not_found"));
+        let missing_outside = outside_root.path.join("missing.txt");
+        let missing_outside_err = env
+            .app
+            .validate_plugin_reveal_path(&registration_id, &missing_outside.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(missing_outside_err.code, IpcErrorCode::Forbidden);
+
+        for bad in [
+            "relative\\path.txt".to_string(),
+            "\\\\server\\share\\a.txt".to_string(),
+            "\\\\?\\C:\\Windows\\win.ini".to_string(),
+            "".to_string(),
+        ] {
+            let error = env
+                .app
+                .validate_plugin_reveal_path(&registration_id, &bad)
+                .unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::Validation, "path={bad}");
+            assert_eq!(error.detail.as_deref(), Some("invalid_argument"));
+        }
+
+        // Own-run artifact outside allowed roots is revealable; another
+        // registration's artifact path is not.
+        let task_pkg = TempPackage::task("host-reveal-target");
+        let (task_registration_id, task_definition_id) =
+            env.register_task(&task_pkg, OverlapPolicy::Skip);
+        let other_root = TempRoot::new("host-reveal-other");
+        let other_artifact_file = other_root.path.join("other.txt");
+        fs::write(&other_artifact_file, b"other").unwrap();
+        let ts = "2026-01-01T00:00:00.000Z";
+        let db = env.lifecycle.database();
+        db.with_write_txn(|tx| {
+            tx.execute(
+                "INSERT INTO task_requests
+                     (id, registration_id, trigger_type, principal_type, principal_id,
+                      package_generation, inputs_digest, outcome, status, created_at, updated_at)
+                 VALUES ('req-host-art', ?1, 'plugin', 'plugin', ?2, 0, '{}', 'started',
+                         'started', ?3, ?3)",
+                params![task_registration_id, registration_id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO executions
+                     (id, task_id, request_id, state, attempt_count, started_at, finished_at,
+                      created_at, updated_at)
+                 VALUES ('exec-host-art', ?1, 'req-host-art', 'succeeded', 1, ?2, ?2, ?2, ?2)",
+                params![task_definition_id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO artifacts
+                     (id, execution_id, run_id, kind, path, label, available, truncated, created_at)
+                 VALUES ('art-own', 'exec-host-art', NULL, 'file', ?1, 'Output', 1, 0, ?2)",
+                params![outside_file.to_string_lossy(), ts],
+            )?;
+            tx.execute(
+                "INSERT INTO task_requests
+                     (id, registration_id, trigger_type, principal_type, principal_id,
+                      package_generation, inputs_digest, outcome, status, created_at, updated_at)
+                 VALUES ('req-host-other', ?1, 'plugin', 'plugin', 'other-plugin', 0, '{}',
+                         'started', 'started', ?2, ?2)",
+                params![task_registration_id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO executions
+                     (id, task_id, request_id, state, attempt_count, started_at, finished_at,
+                      created_at, updated_at)
+                 VALUES ('exec-host-other', ?1, 'req-host-other', 'succeeded', 1, ?2, ?2, ?2, ?2)",
+                params![task_definition_id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO artifacts
+                     (id, execution_id, run_id, kind, path, label, available, truncated, created_at)
+                 VALUES ('art-other', 'exec-host-other', NULL, 'file', ?1, 'Output', 1, 0, ?2)",
+                params![other_artifact_file.to_string_lossy(), ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            env.app
+                .validate_plugin_reveal_path(&registration_id, &outside_file.to_string_lossy())
+                .unwrap(),
+            fs::canonicalize(&outside_file).unwrap()
+        );
+        let foreign = env
+            .app
+            .validate_plugin_reveal_path(
+                &registration_id,
+                &other_artifact_file.to_string_lossy(),
+            )
+            .unwrap_err();
+        assert_eq!(foreign.code, IpcErrorCode::Forbidden);
+        assert_eq!(foreign.detail.as_deref(), Some("forbidden"));
     }
 }

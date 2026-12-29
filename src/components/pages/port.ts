@@ -47,6 +47,7 @@ import type {
   PluginAuthorizedTarget,
   PluginContributionsForTarget,
   PluginKvUsage,
+  PluginNotificationPayload,
   PluginPackageDetail,
   PluginReloadOutcome,
   PluginReloadRequest,
@@ -237,6 +238,17 @@ export interface PagesPort {
     executionId: string,
     artifactId: string,
   ): Promise<PluginResolvedMedia>
+  // window.pm 宿主桥（PMSP §6.2 / doc/03 §27.3）：KV、通知与受控宿主打开。
+  getPluginKv?(registrationId: string, key: string): Promise<unknown | null>
+  setPluginKv?(registrationId: string, key: string, value: unknown): Promise<void>
+  deletePluginKv?(registrationId: string, key: string): Promise<void>
+  listPluginKvKeys?(registrationId: string): Promise<string[]>
+  sendPluginNotification?(
+    registrationId: string,
+    payload: PluginNotificationPayload,
+  ): Promise<void>
+  openPluginExternalUrl?(registrationId: string, url: string): Promise<void>
+  revealPluginPath?(registrationId: string, localPath: string): Promise<void>
   getPluginKvUsage?(registrationId: string): Promise<PluginKvUsage>
   clearPluginKv?(registrationId: string): Promise<number>
   getPluginThemeCatalog?(): Promise<PluginThemeCatalog>

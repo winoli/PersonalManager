@@ -57,6 +57,23 @@ export function frameThemeMessage(theme: PluginFrameTheme): PluginFrameTheme {
   }
 }
 
+function bridgeStringArg(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function requireBridgePermission(
+  permissions: readonly string[],
+  permission: string,
+  method: string,
+): void {
+  if (!permissions.includes(permission)) {
+    throw new PluginBridgeError(
+      'forbidden',
+      `当前插件未授予 ${permission} 权限，${method} 已在请求前阻止。`,
+    )
+  }
+}
+
 function encodeEntry(entry: string): string {
   if (!entry || entry.includes('\\') || entry.startsWith('/') || /%2e|%2f|%5c/i.test(entry)) {
     throw new PluginBridgeError('invalid_argument', '插件入口必须是 uiRoot 内的相对路径。')
@@ -132,7 +149,9 @@ function errorPayload(cause: unknown): { code: string; message: string; details?
         ? 'invalid_argument'
         : source.code === 'unavailable'
           ? 'gateway_unavailable'
-          : source.code
+          : source.code === 'storage' || source.code === 'idempotency_unavailable'
+            ? 'internal_error'
+            : source.code
       : 'internal_error'
     return {
       code,
@@ -313,17 +332,120 @@ export class FrameBridge {
         if (!this.port.resolvePluginMediaArtifact) throw notWired('pm.media.resolveArtifact')
         return this.port.resolvePluginMediaArtifact(this.detail.registrationId, executionId, artifactId)
       }
-      case 'storage.get':
-      case 'storage.set':
-      case 'storage.delete':
-      case 'storage.listKeys':
+      case 'storage.get': {
+        requireBridgePermission(this.detail.permissions, 'storage', 'storage.get')
+        const key = bridgeStringArg(args[0])
+        if (!key) {
+          throw new PluginBridgeError('invalid_argument', 'storage.get 需要 1..128 字符的字符串键。')
+        }
+        if (!this.port.getPluginKv) throw notWired('pm.storage.get')
+        return this.port.getPluginKv(this.detail.registrationId, key)
+      }
+      case 'storage.set': {
+        requireBridgePermission(this.detail.permissions, 'storage', 'storage.set')
+        const key = bridgeStringArg(args[0])
+        if (!key) {
+          throw new PluginBridgeError('invalid_argument', 'storage.set 需要 1..128 字符的字符串键。')
+        }
+        if (args.length < 2 || args[1] === undefined) {
+          throw new PluginBridgeError('invalid_argument', 'storage.set 需要可 JSON 序列化的 value。')
+        }
+        let serialized: string | undefined
+        try {
+          serialized = JSON.stringify(args[1])
+        } catch {
+          throw new PluginBridgeError('invalid_argument', 'storage.set 需要可 JSON 序列化的 value。')
+        }
+        if (serialized === undefined) {
+          throw new PluginBridgeError('invalid_argument', 'storage.set 需要可 JSON 序列化的 value。')
+        }
+        if (!this.port.setPluginKv) throw notWired('pm.storage.set')
+        await this.port.setPluginKv(this.detail.registrationId, key, args[1])
+        return null
+      }
+      case 'storage.delete': {
+        requireBridgePermission(this.detail.permissions, 'storage', 'storage.delete')
+        const key = bridgeStringArg(args[0])
+        if (!key) {
+          throw new PluginBridgeError('invalid_argument', 'storage.delete 需要 1..128 字符的字符串键。')
+        }
+        if (!this.port.deletePluginKv) throw notWired('pm.storage.delete')
+        await this.port.deletePluginKv(this.detail.registrationId, key)
+        return null
+      }
+      case 'storage.listKeys': {
+        requireBridgePermission(this.detail.permissions, 'storage', 'storage.listKeys')
+        if (!this.port.listPluginKvKeys) throw notWired('pm.storage.listKeys')
+        return this.port.listPluginKvKeys(this.detail.registrationId)
+      }
+      case 'notify.send': {
+        // PMSP §27.3：需 notify；标题 1..120 字符、正文 1..1000 字符，
+        // 由宿主通知路由器按来源登记与限流投递，抑制时仍写 Activity 并 resolve。
+        requireBridgePermission(this.detail.permissions, 'notify', 'notify.send')
+        const raw = args[0]
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+          throw new PluginBridgeError('invalid_argument', 'notify.send 需要 payload 对象。')
+        }
+        const payload = raw as Record<string, unknown>
+        const level = payload.level
+        if (level !== 'info' && level !== 'warning' && level !== 'error') {
+          throw new PluginBridgeError('invalid_argument', 'notify.send.level 必须是 info、warning 或 error。')
+        }
+        const title = bridgeStringArg(payload.title)
+        const message = bridgeStringArg(payload.message)
+        if (!title || title.trim().length === 0 || Array.from(title).length > 120) {
+          throw new PluginBridgeError('invalid_argument', 'notify.send.title 必须为 1..120 字符。')
+        }
+        if (!message || message.trim().length === 0 || Array.from(message).length > 1000) {
+          throw new PluginBridgeError('invalid_argument', 'notify.send.message 必须为 1..1000 字符。')
+        }
+        if (!this.port.sendPluginNotification) throw notWired('pm.notify.send')
+        await this.port.sendPluginNotification(this.detail.registrationId, {
+          level,
+          title,
+          message,
+        })
+        return null
+      }
+      case 'host.openExternalUrl': {
+        // PMSP §27.3：需 host.open；仅允许 http/https，后端使用 opener Rust API 打开。
+        requireBridgePermission(this.detail.permissions, 'host.open', 'host.openExternalUrl')
+        const url = bridgeStringArg(args[0])
+        if (
+          !url ||
+          Array.from(url).length > 2048 ||
+          /[\s\u0000-\u001f\u007f]/.test(url)
+        ) {
+          throw new PluginBridgeError('invalid_argument', 'host.openExternalUrl 需要合法的 http/https URL。')
+        }
+        let parsed: URL
+        try {
+          parsed = new URL(url)
+        } catch {
+          throw new PluginBridgeError('invalid_argument', 'host.openExternalUrl 需要合法的 http/https URL。')
+        }
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+          throw new PluginBridgeError('invalid_argument', 'host.openExternalUrl 仅允许 http:// 与 https://。')
+        }
+        if (!this.port.openPluginExternalUrl) throw notWired('pm.host.openExternalUrl')
+        await this.port.openPluginExternalUrl(this.detail.registrationId, url)
+        return null
+      }
+      case 'host.revealPath': {
+        // PMSP §27.3：需 host.open；路径白名单与 UNC/设备路径拒绝由后端复核。
+        requireBridgePermission(this.detail.permissions, 'host.open', 'host.revealPath')
+        const localPath = bridgeStringArg(args[0])
+        if (!localPath) {
+          throw new PluginBridgeError('invalid_argument', 'host.revealPath 需要非空的本机绝对路径。')
+        }
+        if (!this.port.revealPluginPath) throw notWired('pm.host.revealPath')
+        await this.port.revealPluginPath(this.detail.registrationId, localPath)
+        return null
+      }
       case 'ai.models':
       case 'ai.chat':
       case 'ai.chatStream':
       case 'ai.abortStream':
-      case 'notify.send':
-      case 'host.openExternalUrl':
-      case 'host.revealPath':
       case 'capabilities.list':
       case 'capabilities.taskStatus':
       case 'capabilities.runTask':

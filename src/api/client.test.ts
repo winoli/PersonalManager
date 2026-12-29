@@ -22,6 +22,7 @@ import {
   deleteExternalCaller,
   deleteNotificationChannel,
   deleteNotificationRoute,
+  deletePluginKv,
   deleteScriptAiPolicy,
   deleteTaskSchedule,
   exportConfig,
@@ -41,6 +42,7 @@ import {
   getNotificationDeliveries,
   getNotificationPage,
   getPluginContributions,
+  getPluginKv,
   getPluginKvUsage,
   getPluginPackageDetail,
   getPluginThemeCatalog,
@@ -63,9 +65,11 @@ import {
   listNotificationChannels,
   listNotificationRoutes,
   listPluginActionRuns,
+  listPluginKvKeys,
   listPluginServiceDependencies,
   markNotificationIdsRead,
   markNotificationsRead,
+  openPluginExternalUrl,
   parseIpcError,
   precheckRegistration,
   previewConfigImport,
@@ -73,17 +77,20 @@ import {
   registerPackage,
   reloadPlugin,
   restartService,
+  revealPluginPath,
   revokeExternalCallerToken,
   rotateExternalCallerToken,
   runTask,
   saveScriptAiPolicy,
   saveTaskSchedule,
   searchShell,
+  sendPluginNotification,
   setCallerScriptPermission,
   setExternalCallerEnabled,
   setPluginActionConcurrency,
   setPluginAuthorizedTargets,
   setPluginDevUiUrl,
+  setPluginKv,
   setPluginMediaRoots,
   setPluginPermissions,
   setPluginSlotEnabled,
@@ -807,6 +814,49 @@ describe('typed Tauri client', () => {
 
     await cancelPluginAction('run-1')
     expect(invokeMock).toHaveBeenLastCalledWith('cancel_plugin_action', { runId: 'run-1' })
+
+    await getPluginKv('plugin-1', 'lastQuery')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_kv', {
+      registrationId: 'plugin-1',
+      key: 'lastQuery',
+    })
+
+    await setPluginKv('plugin-1', 'lastQuery', { q: '灯塔' })
+    expect(invokeMock).toHaveBeenLastCalledWith('set_plugin_kv', {
+      registrationId: 'plugin-1',
+      key: 'lastQuery',
+      value: { q: '灯塔' },
+    })
+
+    await deletePluginKv('plugin-1', 'lastQuery')
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_plugin_kv', {
+      registrationId: 'plugin-1',
+      key: 'lastQuery',
+    })
+
+    await listPluginKvKeys('plugin-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('list_plugin_kv_keys', {
+      registrationId: 'plugin-1',
+    })
+
+    const notification = { level: 'warning' as const, title: '备份完成', message: '1250 个文件' }
+    await sendPluginNotification('plugin-1', notification)
+    expect(invokeMock).toHaveBeenLastCalledWith('send_plugin_notification', {
+      registrationId: 'plugin-1',
+      payload: notification,
+    })
+
+    await openPluginExternalUrl('plugin-1', 'https://example.com/docs')
+    expect(invokeMock).toHaveBeenLastCalledWith('open_plugin_external_url', {
+      registrationId: 'plugin-1',
+      url: 'https://example.com/docs',
+    })
+
+    await revealPluginPath('plugin-1', 'D:\\Outputs\\a.png')
+    expect(invokeMock).toHaveBeenLastCalledWith('reveal_plugin_path', {
+      registrationId: 'plugin-1',
+      localPath: 'D:\\Outputs\\a.png',
+    })
 
     await getPluginKvUsage('plugin-1')
     expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_kv_usage', {

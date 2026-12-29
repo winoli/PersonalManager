@@ -16,6 +16,7 @@ const clientMocks = vi.hoisted(() => ({
   deleteExternalCaller: vi.fn(),
   deleteNotificationChannel: vi.fn(),
   deleteNotificationRoute: vi.fn(),
+  deletePluginKv: vi.fn(),
   deleteScriptAiPolicy: vi.fn(),
   deleteTaskSchedule: vi.fn(),
   exportConfig: vi.fn(),
@@ -32,6 +33,7 @@ const clientMocks = vi.hoisted(() => ({
   getGatewayStatus: vi.fn(),
   getGatewayUsageSummary: vi.fn(),
   getNotificationDeliveries: vi.fn(),
+  getPluginKv: vi.fn(),
   getQuietHours: vi.fn(),
   getRequestDetail: vi.fn(),
   getRunLogPage: vi.fn(),
@@ -49,6 +51,8 @@ const clientMocks = vi.hoisted(() => ({
   listExternalCallers: vi.fn(),
   listNotificationChannels: vi.fn(),
   listNotificationRoutes: vi.fn(),
+  listPluginKvKeys: vi.fn(),
+  openPluginExternalUrl: vi.fn(),
   precheckRegistration: vi.fn(),
   previewConfigImport: vi.fn(),
   previewTaskSchedule: vi.fn(),
@@ -63,6 +67,9 @@ const clientMocks = vi.hoisted(() => ({
   setExternalCallerEnabled: vi.fn(),
   resolvePluginMedia: vi.fn(),
   resolvePluginMediaArtifact: vi.fn(),
+  revealPluginPath: vi.fn(),
+  sendPluginNotification: vi.fn(),
+  setPluginKv: vi.fn(),
   setTaskScheduleEnabled: vi.fn(),
   startService: vi.fn(),
   stopExecution: vi.fn(),
@@ -744,6 +751,39 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
 
     await expect(port.resolvePluginMediaArtifact!('reg-1', 'exec-1', 'artifact-1')).resolves.toBe(media)
     expect(clientMocks.resolvePluginMediaArtifact).toHaveBeenCalledWith('reg-1', 'exec-1', 'artifact-1')
+  })
+
+  it('window.pm 的 storage / notify / host 方法调用对应 client 函数并原样透传', async () => {
+    const port = createPagesClientPort()
+    clientMocks.getPluginKv.mockResolvedValue({ q: '灯塔' })
+    clientMocks.setPluginKv.mockResolvedValue(undefined)
+    clientMocks.deletePluginKv.mockResolvedValue(undefined)
+    clientMocks.listPluginKvKeys.mockResolvedValue(['lastQuery', 'count'])
+    clientMocks.sendPluginNotification.mockResolvedValue(undefined)
+    clientMocks.openPluginExternalUrl.mockResolvedValue(undefined)
+    clientMocks.revealPluginPath.mockResolvedValue(undefined)
+
+    await expect(port.getPluginKv!('reg-1', 'lastQuery')).resolves.toEqual({ q: '灯塔' })
+    expect(clientMocks.getPluginKv).toHaveBeenCalledWith('reg-1', 'lastQuery')
+
+    await expect(port.setPluginKv!('reg-1', 'lastQuery', { q: '灯塔' })).resolves.toBeUndefined()
+    expect(clientMocks.setPluginKv).toHaveBeenCalledWith('reg-1', 'lastQuery', { q: '灯塔' })
+
+    await expect(port.deletePluginKv!('reg-1', 'lastQuery')).resolves.toBeUndefined()
+    expect(clientMocks.deletePluginKv).toHaveBeenCalledWith('reg-1', 'lastQuery')
+
+    await expect(port.listPluginKvKeys!('reg-1')).resolves.toEqual(['lastQuery', 'count'])
+    expect(clientMocks.listPluginKvKeys).toHaveBeenCalledWith('reg-1')
+
+    const payload = { level: 'warning' as const, title: '备份完成', message: '1250 个文件' }
+    await expect(port.sendPluginNotification!('reg-1', payload)).resolves.toBeUndefined()
+    expect(clientMocks.sendPluginNotification).toHaveBeenCalledWith('reg-1', payload)
+
+    await expect(port.openPluginExternalUrl!('reg-1', 'https://example.com')).resolves.toBeUndefined()
+    expect(clientMocks.openPluginExternalUrl).toHaveBeenCalledWith('reg-1', 'https://example.com')
+
+    await expect(port.revealPluginPath!('reg-1', 'D:\\Outputs\\a.png')).resolves.toBeUndefined()
+    expect(clientMocks.revealPluginPath).toHaveBeenCalledWith('reg-1', 'D:\\Outputs\\a.png')
   })
 })
 

@@ -144,6 +144,81 @@ impl MediaProtocol {
         self.issue_media_resolution(registration_id, &canonical)
     }
 
+    /// `pm.host.revealPath` (doc/03 §27.3): a local drive absolute path that
+    /// exists and stays inside the package root, `allowedMediaRoots`, or an
+    /// artifact produced by this registration's own runs. Requires `host.open`.
+    pub fn validate_reveal_path(
+        &self,
+        registration_id: &str,
+        local_path: &str,
+    ) -> Result<PathBuf, MediaResolveError> {
+        if validate_local_drive_absolute_path(local_path).is_err() {
+            return Err(media_error(
+                MediaResolveErrorCode::InvalidArgument,
+                "localPath must be a local drive absolute path",
+            ));
+        }
+        let detail = PluginHostService::new(&self.db)
+            .package_detail(registration_id)
+            .map_err(|_| {
+                media_error(
+                    MediaResolveErrorCode::Forbidden,
+                    "registration is not an available plugin",
+                )
+            })?;
+        if detail.kind != "plugin"
+            || !detail.trusted
+            || !detail.available
+            || !detail
+                .permissions
+                .iter()
+                .any(|permission| permission == "host.open")
+        {
+            return Err(media_error(
+                MediaResolveErrorCode::Forbidden,
+                "host.open permission is required",
+            ));
+        }
+        let package_root = std::fs::canonicalize(&detail.path).map_err(|_| {
+            media_error(
+                MediaResolveErrorCode::Forbidden,
+                "plugin package root cannot be resolved",
+            )
+        })?;
+        let allowed_roots = allowed_roots(&detail.allowed_media_roots);
+        let raw_path = Path::new(local_path);
+        match std::fs::canonicalize(raw_path) {
+            Ok(path) => {
+                let inside_roots = is_within_any(&path, &package_root, &allowed_roots);
+                let owned_artifact = if inside_roots {
+                    true
+                } else {
+                    self.path_is_owned_artifact(registration_id, &path)?
+                };
+                if !owned_artifact {
+                    return Err(media_error(
+                        MediaResolveErrorCode::Forbidden,
+                        "path is outside the allowed roots",
+                    ));
+                }
+                Ok(path)
+            }
+            Err(_) => {
+                if nearest_existing_ancestor_is_allowed(raw_path, &package_root, &allowed_roots) {
+                    Err(media_error(
+                        MediaResolveErrorCode::NotFound,
+                        "path was not found",
+                    ))
+                } else {
+                    Err(media_error(
+                        MediaResolveErrorCode::Forbidden,
+                        "path is outside the allowed roots",
+                    ))
+                }
+            }
+        }
+    }
+
     /// `pm.media.resolveArtifact` (doc/03 §28.4): only the last attempt's
     /// recorded single media file of an execution the caller may query, and
     /// only inside the caller's explicit `allowedMediaRoots`.
