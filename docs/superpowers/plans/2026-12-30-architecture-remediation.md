@@ -23,7 +23,7 @@
 
 ## 阶段三：模块化拆解与 IPC 类型契约自动化（1–2 周）
 
-- [ ] 3.1 `config_service.rs`（8,111 行）按 `ConfigSectionCodec` Trait 拆解至 application/config/{schema_v1_v3,registrations,notifications,gateway,plugins}_codec.rs，消除跨模块常量复制
+- [x] 3.1 `config_service.rs`（8,111 行）拆解 `79b68ea`：根 846 行（ConfigSectionCodec Trait + 注册表 + 编排器）+ schema_v1_v3/registrations/notifications/gateway/plugins/theme/preview/apply_plan 等子模块（最大 996 行）+ tests/ 七文件；跨模块常量复制消除（改从源模块导入，常量本为 pub）
 - [x] 3.2a `task_service.rs`（7,040 行）拆分 `97bb5a1`：根 207 生产行 + admission/execution/queue/retry/repo/state/types/cleanup 八子模块（最大 960 行）+ tests/ 五子域文件，41 测试不减，"TASKERR:" 协议集中至 admission（强类型化属阶段四）
 - [ ] 3.3 `lib.rs` 收敛为 `pub(crate) mod` + 窄门面（testing_facade）；分批移除 36 处 `#![allow(dead_code)]`
 - [ ] 3.4 specta/tauri-specta 自动生成 `src/api/generated.ts`，替代 2,704 行手写 client.ts DTO
