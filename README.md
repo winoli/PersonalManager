@@ -37,8 +37,8 @@ git clone https://github.com/winoli/PersonalManager.git
 cd PersonalManager
 npm install
 
-# 开发模式（热重载前端 + 调试构建后端）
-npm run tauri dev
+# 开发模式（热重载前端 + 调试构建后端；带开发期 CSP 配置）
+npm run tauri:dev
 ```
 
 ## 构建安装包
