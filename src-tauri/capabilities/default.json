@@ -6,7 +6,12 @@
   "permissions": [
     "core:default",
     "core:event:default",
-    "opener:allow-open-url",
-    "opener:allow-open-path"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "http://*" },
+        { "url": "https://*" }
+      ]
+    }
   ]
 }
