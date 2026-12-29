@@ -8,6 +8,7 @@
 import type {
   ActivityPage,
   ActivityQuery,
+  ArchivedRegistrationDetail,
   BoundServiceAction,
   AiProviderInput,
   AiProviderView,
@@ -85,6 +86,12 @@ import type {
 export interface PagesPort {
   getDashboard(): Promise<DashboardSnapshot>
   getActivityPage(query?: ActivityQuery): Promise<ActivityPage>
+  /** /history/removed/:id 只读归档快照与该登记项的活动分页（游标为活动 id）。 */
+  getArchivedRegistrationDetail(
+    registrationId: string,
+    activityCursor?: number | null,
+    activityLimit?: number | null,
+  ): Promise<ArchivedRegistrationDetail>
   getTaskDetail(registrationId: string): Promise<TaskDetail>
   getServiceDetail(registrationId: string): Promise<ServiceDetail>
   getExecutionDetail(executionId: string): Promise<ExecutionDetail>

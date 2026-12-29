@@ -16,6 +16,7 @@ import type {
   ExecutionHistoryItem,
   ExecutionHistoryPage,
   ExecutionResultDto,
+  ArchivedRegistrationDetail,
   GatewayPrincipalUsage,
   GatewayUsageSummary,
   ExecutionSnapshot,
@@ -967,6 +968,28 @@ export function logEntry(overrides: Partial<LogEntryDto> = {}): LogEntryDto {
   }
 }
 
+export function archivedRegistrationDetail(
+  overrides: Partial<ArchivedRegistrationDetail> = {},
+): ArchivedRegistrationDetail {
+  return {
+    revision: 3,
+    registrationId: 't1',
+    name: '订单同步',
+    kind: 'task',
+    manifestId: 'demo.orders',
+    version: '1.0.0',
+    path: 'C:\\Scripts\\orders',
+    removedAt: SAMPLE_TIME,
+    icon: null,
+    description: null,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-20T00:00:00.000Z',
+    activities: [],
+    nextCursor: null,
+    ...overrides,
+  }
+}
+
 export function gatewayPrincipalUsage(
   overrides: Partial<GatewayPrincipalUsage> = {},
 ): GatewayPrincipalUsage {
@@ -1020,6 +1043,9 @@ export function pagesPort(overrides: Partial<PagesPort> = {}): PagesPort {
   return {
     getDashboard: vi.fn().mockResolvedValue(dashboardSnapshot()),
     getActivityPage: vi.fn().mockResolvedValue(activityPage()),
+    getArchivedRegistrationDetail: vi
+      .fn()
+      .mockResolvedValue(archivedRegistrationDetail()),
     getTaskDetail: vi.fn().mockResolvedValue(taskDetail()),
     getServiceDetail: vi.fn().mockResolvedValue(serviceDetail()),
     getExecutionDetail: vi.fn().mockResolvedValue(executionDetail()),

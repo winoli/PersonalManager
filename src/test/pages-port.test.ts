@@ -23,6 +23,7 @@ const clientMocks = vi.hoisted(() => ({
   getAiModelRoute: vi.fn(),
   getAiProvider: vi.fn(),
   getDashboard: vi.fn(),
+  getArchivedRegistrationDetail: vi.fn(),
   getExecutionDetail: vi.fn(),
   getExecutionHistory: vi.fn(),
   getExternalCaller: vi.fn(),
@@ -110,6 +111,28 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
 
     await expect(port.getDashboard()).resolves.toBe(values.get('getDashboard'))
     expect(clientMocks.getDashboard).toHaveBeenCalledWith()
+
+    const archivedDetail = {
+      revision: 3,
+      registrationId: 't1',
+      name: '订单同步',
+      kind: 'task' as const,
+      manifestId: 'demo.orders',
+      version: '1.0.0',
+      path: 'C:\\Scripts\\orders',
+      removedAt: '2026-12-26T01:02:03.000Z',
+      icon: null,
+      description: null,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      activities: [],
+      nextCursor: null,
+    }
+    clientMocks.getArchivedRegistrationDetail.mockResolvedValue(archivedDetail)
+    await expect(port.getArchivedRegistrationDetail('t1')).resolves.toBe(archivedDetail)
+    expect(clientMocks.getArchivedRegistrationDetail).toHaveBeenLastCalledWith('t1', null, null)
+    await port.getArchivedRegistrationDetail('t1', 20, 50)
+    expect(clientMocks.getArchivedRegistrationDetail).toHaveBeenLastCalledWith('t1', 20, 50)
 
     await expect(port.getActivityPage()).resolves.toBe(values.get('getActivityPage'))
     expect(clientMocks.getActivityPage).toHaveBeenLastCalledWith({})

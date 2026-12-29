@@ -1,18 +1,21 @@
 /**
  * /history/removed/:registrationId 只读归档页（doc/04 §4.9、doc/01 §6.14）：
- * - 归档快照：从真实 `registration_archived` Activity 取显示名、类型、
- *   Manifest ID 与归档时间；版本 / 路径等需要归档快照读取命令的字段，
- *   后端尚未提供，明确说明且不显示推测数据。
+ * - 归档快照：挂载时单次调用 `getArchivedRegistrationDetail`（P1-1 1.4），
+ *   展示名称、类型、Manifest ID、版本、原始路径、移除时间与创建/更新时间；
+ *   不再前端循环翻页扫描全局活动。
  * - 历史摘要：复用现有历史 IPC（请求 / 执行 / 服务会话 / 插件动作运行），
  *   只读展示；`logAvailable` 为 false 显示日志已清理，不显示加载错误。
- * - 归档原因与活动：该登记项在全局活动中的真实记录。
- * - 重新登记入口：跳转 /scripts/register；目录可预填时预填，否则诚实说明。
+ * - 归档原因与活动：后端返回的活动分页；`加载更多` 按 `nextCursor`
+ *   续读（activityCursor），null 表示没有更多，分页失败真实报错可重试。
+ * - 重新登记入口：跳转 /scripts/register，按真实归档路径预填目录。
+ * - 登记项不存在或未移除（not_found）显示诚实错误态；读取失败可重试。
  * - 不显示任何运行、启动或设置操作。
  */
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type {
   ActivityItem,
+  ArchivedRegistrationDetail,
   ExecutionHistoryPage,
   PluginActionRunView,
   RegistrationKind,
@@ -45,121 +48,29 @@ import {
   RefreshNotice,
   Section,
   StatusBadge,
+  type KeyValueItem,
 } from './ui'
 import { usePageResource } from './usePageResource'
 
-const ACTIVITY_PAGE_SIZE = 100
-const MAX_ACTIVITY_PAGES = 10
 const HISTORY_LIMIT = 10
 const ACTION_RUN_LIMIT = 20
 
-interface RemovedArchiveData {
-  archive: ActivityItem | null
-  activities: ActivityItem[]
-  kind: RegistrationKind | null
+interface HistoryState {
   requestHistory: RequestHistoryPage | null
   executionHistory: ExecutionHistoryPage | null
   sessionHistory: ServiceSessionHistoryPage | null
   actionRuns: PluginActionRunView[] | null
-  historyError: string | null
+  error: string | null
 }
 
-function isRegistrationKind(value: unknown): value is RegistrationKind {
-  return value === 'task' || value === 'service' || value === 'plugin'
+function detailRevision(detail: ArchivedRegistrationDetail): number {
+  return detail.revision
 }
 
-function archivePayloadOf(item: ActivityItem | null): Record<string, unknown> | null {
-  if (!item || typeof item.payload !== 'object' || item.payload === null) return null
-  return item.payload as Record<string, unknown>
-}
-
-/** 翻页读取全局活动（包含已移除记录），收集该登记项的全部记录。 */
-async function loadRelevantActivities(
-  port: PagesPort,
-  registrationId: string,
-): Promise<{ items: ActivityItem[]; archive: ActivityItem | null }> {
-  const items: ActivityItem[] = []
-  let archive: ActivityItem | null = null
-  let cursor: number | null = null
-  for (let page = 0; page < MAX_ACTIVITY_PAGES; page += 1) {
-    const result = await port.getActivityPage({
-      includeRemoved: true,
-      limit: ACTIVITY_PAGE_SIZE,
-      ...(cursor !== null ? { beforeId: cursor } : {}),
-    })
-    for (const item of result.items) {
-      if (item.registrationId !== registrationId && item.entityId !== registrationId) continue
-      items.push(item)
-      if (item.kind === 'registration_archived' && archive === null) archive = item
-    }
-    cursor = result.nextCursor
-    if (cursor === null) break
-  }
-  return { items, archive }
-}
-
-async function loadArchiveData(port: PagesPort, registrationId: string): Promise<RemovedArchiveData> {
-  const { items, archive } = await loadRelevantActivities(port, registrationId)
-
-  let kind: RegistrationKind | null = null
-  const payloadKind = archivePayloadOf(archive)?.kind
-  if (isRegistrationKind(payloadKind)) {
-    kind = payloadKind
-  } else {
-    for (const item of items) {
-      if (isRegistrationKind(item.entityType)) {
-        kind = item.entityType
-        break
-      }
-    }
-  }
-
-  let requestHistory: RequestHistoryPage | null = null
-  let executionHistory: ExecutionHistoryPage | null = null
-  let sessionHistory: ServiceSessionHistoryPage | null = null
-  let actionRuns: PluginActionRunView[] | null = null
-  const failures: string[] = []
-  if (kind === 'task') {
-    const [requests, executions] = await Promise.allSettled([
-      port.getTaskRequestHistory(registrationId, { limit: HISTORY_LIMIT }),
-      port.getExecutionHistory(registrationId, { limit: HISTORY_LIMIT }),
-    ])
-    if (requests.status === 'fulfilled') requestHistory = requests.value
-    else failures.push(describeFailure(requests.reason).message)
-    if (executions.status === 'fulfilled') executionHistory = executions.value
-    else failures.push(describeFailure(executions.reason).message)
-  } else if (kind === 'service') {
-    try {
-      sessionHistory = await port.getServiceSessionHistory(registrationId, { limit: HISTORY_LIMIT })
-    } catch (cause) {
-      failures.push(describeFailure(cause).message)
-    }
-  } else if (kind === 'plugin') {
-    if (port.listPluginActionRuns) {
-      try {
-        actionRuns = await port.listPluginActionRuns(registrationId, ACTION_RUN_LIMIT)
-      } catch (cause) {
-        failures.push(describeFailure(cause).message)
-      }
-    }
-  }
-
-  return {
-    archive,
-    activities: items,
-    kind,
-    requestHistory,
-    executionHistory,
-    sessionHistory,
-    actionRuns,
-    historyError: failures.length > 0 ? failures.join('；') : null,
-  }
-}
-
-function archivedAt(item: ActivityItem) {
+function timeValue(value: string | null): KeyValueItem['value'] {
   return (
-    <span className="pm-tabular" title={isoTitle(item.createdAt)}>
-      {formatDateTime(item.createdAt)}
+    <span className="pm-tabular" title={isoTitle(value)}>
+      {value ? formatDateTime(value) : t('common.dash')}
     </span>
   )
 }
@@ -177,17 +88,105 @@ export function RemovedArchivePage({
   navigate,
   refreshToken,
 }: RemovedArchivePageProps) {
-  const load = useCallback(
-    () => loadArchiveData(port, registrationId),
-    [port, registrationId],
-  )
-  const resource = usePageResource(load, { refreshToken })
-  const data = resource.data
+  const notFoundRef = useRef(false)
+  const load = useCallback(async (): Promise<ArchivedRegistrationDetail> => {
+    notFoundRef.current = false
+    try {
+      return await port.getArchivedRegistrationDetail(registrationId)
+    } catch (cause) {
+      if (describeFailure(cause).code === 'not_found') notFoundRef.current = true
+      throw cause
+    }
+  }, [port, registrationId])
+  const resource = usePageResource(load, { refreshToken, getRevision: detailRevision })
+  const detail = resource.data
+
+  // 活动分页：首屏来自详情快照；「加载更多」以 nextCursor 续读并累加。
+  const [activities, setActivities] = useState<ActivityItem[]>([])
+  const [nextCursor, setNextCursor] = useState<number | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!detail) return
+    setActivities(detail.activities)
+    setNextCursor(detail.nextCursor)
+    setLoadMoreError(null)
+  }, [detail])
+
+  // 历史摘要：按详情里的 kind 复用现有历史 IPC（任务 / 服务 / 插件）。
+  const [history, setHistory] = useState<HistoryState | null>(null)
+  const [historyLoading, setHistoryLoading] = useState(false)
+
+  useEffect(() => {
+    if (!detail) return
+    let alive = true
+    setHistoryLoading(true)
+    setHistory(null)
+    void (async () => {
+      let requestHistory: RequestHistoryPage | null = null
+      let executionHistory: ExecutionHistoryPage | null = null
+      let sessionHistory: ServiceSessionHistoryPage | null = null
+      let actionRuns: PluginActionRunView[] | null = null
+      const failures: string[] = []
+      if (detail.kind === 'task') {
+        const [requests, executions] = await Promise.allSettled([
+          port.getTaskRequestHistory(registrationId, { limit: HISTORY_LIMIT }),
+          port.getExecutionHistory(registrationId, { limit: HISTORY_LIMIT }),
+        ])
+        if (requests.status === 'fulfilled') requestHistory = requests.value
+        else failures.push(describeFailure(requests.reason).message)
+        if (executions.status === 'fulfilled') executionHistory = executions.value
+        else failures.push(describeFailure(executions.reason).message)
+      } else if (detail.kind === 'service') {
+        try {
+          sessionHistory = await port.getServiceSessionHistory(registrationId, {
+            limit: HISTORY_LIMIT,
+          })
+        } catch (cause) {
+          failures.push(describeFailure(cause).message)
+        }
+      } else if (detail.kind === 'plugin' && port.listPluginActionRuns) {
+        try {
+          actionRuns = await port.listPluginActionRuns(registrationId, ACTION_RUN_LIMIT)
+        } catch (cause) {
+          failures.push(describeFailure(cause).message)
+        }
+      }
+      if (!alive) return
+      setHistory({
+        requestHistory,
+        executionHistory,
+        sessionHistory,
+        actionRuns,
+        error: failures.length > 0 ? failures.join('；') : null,
+      })
+      setHistoryLoading(false)
+    })()
+    return () => {
+      alive = false
+    }
+  }, [detail, port, registrationId])
+
+  const handleLoadMore = async () => {
+    if (loadingMore || nextCursor === null) return
+    setLoadingMore(true)
+    setLoadMoreError(null)
+    try {
+      const page = await port.getArchivedRegistrationDetail(registrationId, nextCursor)
+      setActivities((previous) => [...previous, ...page.activities])
+      setNextCursor(page.nextCursor)
+    } catch (cause) {
+      setLoadMoreError(describeFailure(cause).message)
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   const [logRunId, setLogRunId] = useState<string | null>(null)
   const [logSessionId, setLogSessionId] = useState<string | null>(null)
 
-  if (resource.status === 'loading' && !data) {
+  if (resource.status === 'loading' && !detail) {
     return (
       <div className="pm-page">
         <LoadingState label={t('removed.loading')} />
@@ -195,78 +194,62 @@ export function RemovedArchivePage({
     )
   }
 
-  if (!data) {
+  if (!detail) {
+    const notFound = resource.status === 'error' && notFoundRef.current
     return (
       <div className="pm-page">
         <PageErrorState
-          title={t('removed.loadErrorTitle')}
-          body={t('removed.loadErrorBody', {
-            id: registrationId,
-            message: resource.error ?? t('common.dash'),
-          })}
+          title={notFound ? t('removed.notFoundTitle') : t('removed.loadErrorTitle')}
+          body={
+            notFound
+              ? t('removed.notFoundBody', { id: registrationId })
+              : t('removed.loadErrorBody', {
+                  id: registrationId,
+                  message: resource.error ?? t('common.dash'),
+                })
+          }
           onRetry={resource.reload}
         />
       </div>
     )
   }
 
-  // 活动里完全没有该登记项的痕迹：诚实的“没有归档记录”空态。
-  if (data.activities.length === 0) {
-    return (
-      <div className="pm-page">
-        <div className="pm-page__state" data-state="empty">
-          <h2 className="pm-page__title">{t('removed.notFoundTitle')}</h2>
-          <p className="pm-page__text">{t('removed.notFoundBody', { id: registrationId })}</p>
-          <div className="pm-page__actions">
-            <ActionButton variant="primary" onClick={resource.reload}>
-              {t('common.retry')}
-            </ActionButton>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  const payload = archivePayloadOf(data.archive)
-  const snapshotItems = [
+  const snapshotItems: KeyValueItem[] = [
     {
       label: t('removed.snapshotName'),
-      value:
-        typeof payload?.name === 'string' && payload.name.length > 0 ? (
-          payload.name
-        ) : (
-          <Mono>{registrationId}</Mono>
-        ),
+      value: detail.name.length > 0 ? detail.name : <Mono>{registrationId}</Mono>,
     },
-    {
-      label: t('removed.snapshotKind'),
-      value: data.kind ? kindLabel(data.kind) : t('common.dash'),
-    },
-    {
-      label: t('removed.snapshotManifestId'),
-      value: typeof payload?.manifestId === 'string' ? <Mono>{payload.manifestId}</Mono> : t('common.dash'),
-    },
-    {
-      label: t('removed.snapshotArchivedAt'),
-      value: data.archive ? archivedAt(data.archive) : t('common.dash'),
-    },
-    {
-      label: t('removed.snapshotClearKv'),
-      value: payload?.clearKv === true ? t('common.yes') : t('common.no'),
-    },
+    { label: t('removed.snapshotKind'), value: kindLabel(detail.kind) },
+    { label: t('removed.snapshotManifestId'), value: <Mono>{detail.manifestId}</Mono> },
   ]
+  if (detail.version) {
+    snapshotItems.push({ label: t('removed.snapshotVersion'), value: detail.version })
+  }
+  snapshotItems.push({
+    label: t('removed.snapshotPath'),
+    value: <Mono>{detail.path}</Mono>,
+  })
+  snapshotItems.push({ label: t('removed.snapshotRemovedAt'), value: timeValue(detail.removedAt) })
+  snapshotItems.push({ label: t('removed.snapshotCreatedAt'), value: timeValue(detail.createdAt) })
+  snapshotItems.push({ label: t('removed.snapshotUpdatedAt'), value: timeValue(detail.updatedAt) })
+  if (detail.icon) {
+    snapshotItems.push({ label: t('removed.snapshotIcon'), value: detail.icon })
+  }
+  if (detail.description) {
+    snapshotItems.push({ label: t('removed.snapshotDescription'), value: detail.description })
+  }
 
-  const directory =
-    typeof payload?.directory === 'string' && payload.directory.length > 0 ? payload.directory : null
+  const kind: RegistrationKind = detail.kind
   const registerQuery = new URLSearchParams()
-  if (data.kind) registerQuery.set('kind', data.kind)
-  if (directory) registerQuery.set('directory', directory)
-  const registerPath = `/scripts/register${registerQuery.size > 0 ? `?${registerQuery.toString()}` : ''}`
+  registerQuery.set('kind', kind)
+  if (detail.path.length > 0) registerQuery.set('directory', detail.path)
+  const registerPath = `/scripts/register?${registerQuery.toString()}`
 
-  const executions = data.executionHistory?.items ?? []
-  const requests = data.requestHistory?.items ?? []
-  const sessions = data.sessionHistory?.items ?? []
-  const runs = data.actionRuns ?? []
+  const historyReady = history !== null
+  const executions = history?.executionHistory?.items ?? []
+  const requests = history?.requestHistory?.items ?? []
+  const sessions = history?.sessionHistory?.items ?? []
+  const runs = history?.actionRuns ?? []
   // 请求历史里的尝试记录带有 logAvailable；执行摘要按 runId 对齐使用。
   const requestLogState = new Map<string, boolean>()
   for (const request of requests) {
@@ -281,19 +264,11 @@ export function RemovedArchivePage({
 
       <Section title={t('removed.snapshotTitle')}>
         <KeyValueList items={snapshotItems} />
-        {data.archive ? null : (
-          <InlineNotice tone="warning">{t('removed.noArchiveActivity')}</InlineNotice>
-        )}
-        <p className="pm-page__stateText">{t('removed.snapshotMissing')}</p>
       </Section>
 
-      {data.historyError ? <InlineNotice tone="error">{data.historyError}</InlineNotice> : null}
-      {data.kind === null ? (
-        <Section title={t('removed.historyTitle')}>
-          <p className="pm-page__text">{t('removed.noArchiveActivity')}</p>
-        </Section>
-      ) : null}
-      {data.kind === 'task' ? (
+      {history?.error ? <InlineNotice tone="error">{history.error}</InlineNotice> : null}
+      {historyLoading ? <LoadingState label={t('removed.historyLoading')} /> : null}
+      {historyReady && kind === 'task' ? (
         <Section title={t('history.requestTitle')}>
             {requests.length === 0 ? (
               <p className="pm-page__stateText">{t('history.requestsEmpty')}</p>
@@ -320,7 +295,7 @@ export function RemovedArchivePage({
             )}
         </Section>
       ) : null}
-      {data.kind === 'task' ? (
+      {historyReady && kind === 'task' ? (
         <Section title={t('history.executionTitle')}>
           {executions.length === 0 ? (
             <p className="pm-page__stateText">{t('history.executionsEmpty')}</p>
@@ -370,7 +345,7 @@ export function RemovedArchivePage({
           )}
         </Section>
       ) : null}
-      {data.kind === 'service' ? (
+      {historyReady && kind === 'service' ? (
         <Section title={t('history.sessionTitle')}>
           {sessions.length === 0 ? (
             <p className="pm-page__stateText">{t('history.sessionsEmpty')}</p>
@@ -410,7 +385,7 @@ export function RemovedArchivePage({
           )}
         </Section>
       ) : null}
-      {data.kind === 'plugin' ? (
+      {historyReady && kind === 'plugin' ? (
         <Section title={t('removed.actionRunsTitle')}>
           {runs.length === 0 ? (
             <p className="pm-page__stateText">{t('plugin.manage.noRuns')}</p>
@@ -463,11 +438,11 @@ export function RemovedArchivePage({
       </Section>
 
       <Section title={t('removed.activityTitle')}>
-        {data.activities.length === 0 ? (
+        {activities.length === 0 ? (
           <p className="pm-page__stateText">{t('removed.activityEmpty')}</p>
         ) : (
           <ul className="pm-list">
-            {data.activities.map((item) => (
+            {activities.map((item) => (
               <li
                 key={item.id}
                 className="pm-list__row pm-row pm-row--wrap"
@@ -484,6 +459,19 @@ export function RemovedArchivePage({
             ))}
           </ul>
         )}
+        {loadMoreError ? <InlineNotice tone="error">{t('removed.loadMoreError', { message: loadMoreError })}</InlineNotice> : null}
+        {nextCursor !== null ? (
+          <div className="pm-page__actions">
+            <ActionButton
+              size="sm"
+              onClick={() => void handleLoadMore()}
+              pending={loadingMore}
+              pendingLabel={t('removed.loadingMore')}
+            >
+              {t('removed.loadMore')}
+            </ActionButton>
+          </div>
+        ) : null}
       </Section>
 
       <Section title={t('removed.registerTitle')}>
@@ -493,9 +481,9 @@ export function RemovedArchivePage({
             {t('removed.registerAction')}
           </ActionButton>
         </div>
-        <p className="pm-page__stateText">
-          {directory ? t('removed.registerPrefilled') : t('removed.registerNote')}
-        </p>
+        {detail.path.length > 0 ? (
+          <p className="pm-page__stateText">{t('removed.registerPrefilled')}</p>
+        ) : null}
       </Section>
     </div>
   )

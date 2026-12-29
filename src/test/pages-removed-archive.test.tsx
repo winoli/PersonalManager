@@ -2,10 +2,15 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { ShellPort } from '@/components/shell/contracts'
-import type { ActivityItem, ExecutionHistoryPage, RequestHistoryPage, ServiceSessionHistoryPage } from '@/api/client'
+import type {
+  ActivityItem,
+  ExecutionHistoryPage,
+  RequestHistoryPage,
+  ServiceSessionHistoryPage,
+} from '@/api/client'
 import {
   activityItem,
-  activityPage,
+  archivedRegistrationDetail,
   executionHistoryItem,
   executionHistoryPage,
   navSnapshot,
@@ -23,21 +28,6 @@ function basePort(): ShellPort {
   return {
     loadNavigation: vi.fn().mockResolvedValue(navSnapshot()),
   }
-}
-
-function archivedActivity(registrationId: string, kind: string, overrides: Partial<ActivityItem> = {}): ActivityItem {
-  return activityItem(10, {
-    category: kind as ActivityItem['category'],
-    entityType: kind,
-    entityId: registrationId,
-    registrationId,
-    kind: 'registration_archived',
-    message: `Archived ${kind} registration \`demo.reg\``,
-    createdAt: SAMPLE_TIME,
-    navigateTo: `/history/removed/${registrationId}`,
-    payload: { manifestId: 'demo.reg', kind, name: '订单同步', clearKv: false },
-    ...overrides,
-  })
 }
 
 function otherActivity(id: number, registrationId: string): ActivityItem {
@@ -58,26 +48,119 @@ function renderRemoved(port: ReturnType<typeof pagesPort>, id = 't1') {
   return renderApp(basePort(), `/history/removed/${id}`, { pagesPort: port })
 }
 
+const notFoundError = () =>
+  Object.assign(new Error('registration `t1` not found or not archived'), { code: 'not_found' })
+
 describe('/history/removed/:registrationId 只读归档页（doc/04 §4.9）', () => {
-  it('用 registration_archived Activity 展示归档快照，并诚实标注后端未提供的字段', async () => {
-    const getActivityPage = vi.fn().mockResolvedValue(
-      activityPage([otherActivity(11, 't1'), archivedActivity('t1', 'task')], { revision: 7 }),
-    )
-    const port = pagesPort({ getActivityPage })
+  it('挂载时单次调用 getArchivedRegistrationDetail，渲染完整归档快照（含版本与路径）', async () => {
+    const detail = archivedRegistrationDetail({
+      revision: 5,
+      registrationId: 't1',
+      name: '订单同步',
+      kind: 'task',
+      manifestId: 'demo.orders',
+      version: '1.0.0',
+      path: 'C:\\Scripts\\orders',
+      removedAt: SAMPLE_TIME,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      icon: '📦',
+      description: '定时同步订单数据',
+      activities: [otherActivity(11, 't1')],
+      nextCursor: null,
+    })
+    const getArchivedRegistrationDetail = vi.fn().mockResolvedValue(detail)
+    const port = pagesPort({ getArchivedRegistrationDetail })
     renderRemoved(port)
 
     const snapshot = await screen.findByRole('region', { name: '归档快照' })
-    expect(getActivityPage).toHaveBeenCalledWith({ includeRemoved: true, limit: 100 })
+    expect(getArchivedRegistrationDetail).toHaveBeenCalledTimes(1)
+    expect(getArchivedRegistrationDetail).toHaveBeenCalledWith('t1')
+    expect(port.getActivityPage).not.toHaveBeenCalled()
+
     expect(within(snapshot).getByText('订单同步')).toBeInTheDocument()
-    expect(within(snapshot).getByText('demo.reg')).toBeInTheDocument()
     expect(within(snapshot).getByText('任务')).toBeInTheDocument()
+    expect(within(snapshot).getByText('demo.orders')).toBeInTheDocument()
+    expect(within(snapshot).getByText('1.0.0')).toBeInTheDocument()
+    expect(within(snapshot).getByText('C:\\Scripts\\orders')).toBeInTheDocument()
     expect(within(snapshot).getByText('2026-12-26 09:02:03')).toBeInTheDocument()
-    expect(within(snapshot).getByText('否')).toBeInTheDocument()
-    expect(within(snapshot).getByText(/归档快照读取命令/)).toBeInTheDocument()
+    expect(within(snapshot).getByText('📦')).toBeInTheDocument()
+    expect(within(snapshot).getByText('定时同步订单数据')).toBeInTheDocument()
+
+    // 「后端尚未提供」类提示文案全部移除
+    expect(screen.queryByText(/归档快照读取命令/)).toBeNull()
+    expect(screen.queryByText(/归档事件/)).toBeNull()
+  })
+
+  it('活动列表渲染返回的 activities，加载更多按 nextCursor 分页，null 时无按钮', async () => {
+    const first = archivedRegistrationDetail({
+      activities: [otherActivity(30, 't1')],
+      nextCursor: 20,
+    })
+    const second = archivedRegistrationDetail({
+      revision: 4,
+      activities: [otherActivity(10, 't1')],
+      nextCursor: null,
+    })
+    const getArchivedRegistrationDetail = vi
+      .fn()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+    const port = pagesPort({ getArchivedRegistrationDetail })
+    renderRemoved(port)
+
+    const activity = await screen.findByRole('region', { name: '归档原因与活动' })
+    expect(await within(activity).findByText('执行结束 30')).toBeInTheDocument()
+    expect(getArchivedRegistrationDetail).toHaveBeenCalledTimes(1)
+    expect(within(activity).getByRole('button', { name: '加载更多' })).toBeEnabled()
+
+    fireEvent.click(within(activity).getByRole('button', { name: '加载更多' }))
+    await waitFor(() =>
+      expect(getArchivedRegistrationDetail).toHaveBeenLastCalledWith('t1', 20),
+    )
+    expect(await within(activity).findByText('执行结束 10')).toBeInTheDocument()
+    expect(within(activity).getByText('执行结束 30')).toBeInTheDocument()
+    expect(within(activity).queryByRole('button', { name: '加载更多' })).toBeNull()
+  })
+
+  it('加载更多失败显示真实错误，可再次加载；已有活动保留', async () => {
+    const first = archivedRegistrationDetail({
+      activities: [otherActivity(30, 't1')],
+      nextCursor: 20,
+    })
+    const second = archivedRegistrationDetail({
+      activities: [otherActivity(10, 't1')],
+      nextCursor: null,
+    })
+    const getArchivedRegistrationDetail = vi
+      .fn()
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error('数据库忙'))
+      .mockResolvedValueOnce(second)
+    const port = pagesPort({ getArchivedRegistrationDetail })
+    renderRemoved(port)
+
+    const activity = await screen.findByRole('region', { name: '归档原因与活动' })
+    expect(await within(activity).findByText('执行结束 30')).toBeInTheDocument()
+
+    fireEvent.click(within(activity).getByRole('button', { name: '加载更多' }))
+    expect(
+      await within(activity).findByText('加载更多活动失败：数据库忙'),
+    ).toBeInTheDocument()
+    expect(within(activity).getByText('执行结束 30')).toBeInTheDocument()
+
+    fireEvent.click(within(activity).getByRole('button', { name: '加载更多' }))
+    await waitFor(() =>
+      expect(getArchivedRegistrationDetail).toHaveBeenLastCalledWith('t1', 20),
+    )
+    expect(await within(activity).findByText('执行结束 10')).toBeInTheDocument()
+    expect(within(activity).queryByText(/加载更多活动失败/)).toBeNull()
   })
 
   it('任务归档：复用现有历史 IPC 展示请求 / 执行摘要与日志状态，不显示运行入口', async () => {
-    const getActivityPage = vi.fn().mockResolvedValue(activityPage([archivedActivity('t1', 'task')]))
+    const getArchivedRegistrationDetail = vi
+      .fn()
+      .mockResolvedValue(archivedRegistrationDetail({ kind: 'task' }))
     const getTaskRequestHistory = vi.fn().mockResolvedValue(
       requestHistoryPage([
         requestHistoryItem({
@@ -99,7 +182,7 @@ describe('/history/removed/:registrationId 只读归档页（doc/04 §4.9）', (
         }),
       ]) satisfies ExecutionHistoryPage,
     )
-    const port = pagesPort({ getActivityPage, getTaskRequestHistory, getExecutionHistory })
+    const port = pagesPort({ getArchivedRegistrationDetail, getTaskRequestHistory, getExecutionHistory })
     renderRemoved(port)
 
     const requests = await screen.findByRole('region', { name: '请求历史' })
@@ -119,13 +202,23 @@ describe('/history/removed/:registrationId 只读归档页（doc/04 §4.9）', (
   })
 
   it('服务归档：读取服务会话历史；日志已清理时不提供日志按钮', async () => {
-    const getActivityPage = vi.fn().mockResolvedValue(activityPage([archivedActivity('s1', 'service')]))
+    const getArchivedRegistrationDetail = vi
+      .fn()
+      .mockResolvedValue(
+        archivedRegistrationDetail({
+          registrationId: 's1',
+          name: '资料库',
+          kind: 'service',
+          manifestId: 'demo.web',
+          path: 'C:\\Services\\web',
+        }),
+      )
     const getServiceSessionHistory = vi.fn().mockResolvedValue(
       serviceSessionHistoryPage([
         serviceSessionHistoryItem({ sessionId: 'sess-1', registrationId: 's1', logAvailable: false }),
       ]) satisfies ServiceSessionHistoryPage,
     )
-    const port = pagesPort({ getActivityPage, getServiceSessionHistory })
+    const port = pagesPort({ getArchivedRegistrationDetail, getServiceSessionHistory })
     renderRemoved(port, 's1')
 
     const sessions = await screen.findByRole('region', { name: '历史会话' })
@@ -136,11 +229,19 @@ describe('/history/removed/:registrationId 只读归档页（doc/04 §4.9）', (
   })
 
   it('插件归档：读取插件动作运行记录', async () => {
-    const getActivityPage = vi.fn().mockResolvedValue(activityPage([archivedActivity('reg1', 'plugin')]))
+    const getArchivedRegistrationDetail = vi.fn().mockResolvedValue(
+      archivedRegistrationDetail({
+        registrationId: 'reg1',
+        name: '演示插件',
+        kind: 'plugin',
+        manifestId: 'demo.plugin',
+        path: 'C:\\Plugins\\demo',
+      }),
+    )
     const listPluginActionRuns = vi.fn().mockResolvedValue([
       pluginActionRun({ id: 'run-1', actionId: 'load', state: 'succeeded' }),
     ])
-    const port = pagesPort({ getActivityPage, listPluginActionRuns })
+    const port = pagesPort({ getArchivedRegistrationDetail, listPluginActionRuns })
     renderRemoved(port, 'reg1')
 
     const runs = await screen.findByRole('region', { name: '插件动作运行' })
@@ -148,52 +249,53 @@ describe('/history/removed/:registrationId 只读归档页（doc/04 §4.9）', (
     expect(await within(runs).findByText('run-1')).toBeInTheDocument()
   })
 
-  it('展示归档原因与活动，并提供重新登记入口（预填类型，目录诚实说明）', async () => {
-    const getActivityPage = vi.fn().mockResolvedValue(
-      activityPage([otherActivity(11, 't1'), archivedActivity('t1', 'task')]),
+  it('重新登记入口按真实归档路径预填目录', async () => {
+    const getArchivedRegistrationDetail = vi.fn().mockResolvedValue(
+      archivedRegistrationDetail({ path: 'C:\\Scripts\\orders' }),
     )
-    const port = pagesPort({ getActivityPage })
+    const port = pagesPort({ getArchivedRegistrationDetail })
     renderRemoved(port)
 
-    const activity = await screen.findByRole('region', { name: '归档原因与活动' })
-    expect(await within(activity).findByText(/Archived task registration/)).toBeInTheDocument()
-    expect(await within(activity).findByText('执行结束 11')).toBeInTheDocument()
-    expect(
-      screen.getByText(/后端暂未提供归档目录读取/),
-    ).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: '去重新登记' }))
+    fireEvent.click(await screen.findByRole('button', { name: '去重新登记' }))
     await waitFor(() => {
       expect(window.location.pathname).toBe('/scripts/register')
       expect(window.location.search).toContain('kind=task')
+      expect(window.location.search).toContain('directory=C%3A%5CScripts%5Corders')
     })
     const directory = (await screen.findByLabelText('扩展包目录')) as HTMLInputElement
-    expect(directory).toHaveValue('')
+    expect(directory).toHaveValue('C:\\Scripts\\orders')
   })
 
-  it('找不到归档 Activity 时显示诚实空态与重试', async () => {
-    const getActivityPage = vi.fn().mockResolvedValue(activityPage([]))
-    const port = pagesPort({ getActivityPage })
+  it('not_found（登记项不存在或未移除）显示诚实错误态', async () => {
+    const getArchivedRegistrationDetail = vi.fn().mockRejectedValue(notFoundError())
+    const port = pagesPort({ getArchivedRegistrationDetail })
     renderRemoved(port)
 
+    expect(await screen.findByText('没有找到归档记录')).toBeInTheDocument()
     expect(
-      await screen.findByText(/全局活动中没有登记项 t1 的归档或历史记录/),
+      screen.getByText('登记项 t1 不存在，或尚未被移除归档；请确认登记项 ID 是否正确。'),
     ).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: '归档快照' })).toBeNull()
-
-    getActivityPage.mockResolvedValue(
-      activityPage([archivedActivity('t1', 'task')]),
-    )
-    fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    expect(await screen.findByRole('region', { name: '归档快照' })).toBeInTheDocument()
   })
 
-  it('活动读取失败时显示页面级错误', async () => {
-    const getActivityPage = vi.fn().mockRejectedValue(new Error('db unavailable'))
-    const port = pagesPort({ getActivityPage })
+  it('加载失败显示页面级错误并可重试，重试仍是单次查询', async () => {
+    const detail = archivedRegistrationDetail({ activities: [otherActivity(11, 't1')] })
+    const getArchivedRegistrationDetail = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('db unavailable'))
+      .mockResolvedValue(detail)
+    const port = pagesPort({ getArchivedRegistrationDetail })
     renderRemoved(port)
 
     expect(await screen.findByText(/归档记录读取失败/)).toBeInTheDocument()
     expect(await screen.findByText(/db unavailable/)).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: '归档快照' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByRole('region', { name: '归档快照' })).toBeInTheDocument()
+    expect(getArchivedRegistrationDetail).toHaveBeenCalledTimes(2)
+    for (const call of getArchivedRegistrationDetail.mock.calls) {
+      expect(call[0]).toBe('t1')
+    }
   })
 })

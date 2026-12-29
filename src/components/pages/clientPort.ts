@@ -26,6 +26,7 @@ import {
   getActivityPage,
   getAiModelRoute,
   getAiProvider,
+  getArchivedRegistrationDetail,
   getDashboard,
   getExecutionDetail,
   getExecutionHistory,
@@ -108,6 +109,8 @@ export function createPagesClientPort(): PagesPort {
   return {
     getDashboard: () => getDashboard(),
     getActivityPage: (query = {}) => getActivityPage(query),
+    getArchivedRegistrationDetail: (registrationId, activityCursor, activityLimit) =>
+      getArchivedRegistrationDetail(registrationId, activityCursor ?? null, activityLimit ?? null),
     getTaskDetail: (registrationId) => getTaskDetail(registrationId),
     getServiceDetail: (registrationId) => getServiceDetail(registrationId),
     getExecutionDetail: (executionId) => getExecutionDetail(executionId),
