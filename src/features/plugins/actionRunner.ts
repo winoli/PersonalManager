@@ -3,6 +3,7 @@ import type {
   PluginPackageDetail,
   StartPluginActionRequest,
 } from '@/api/client'
+import { subscribePluginActionEvents } from '@/events'
 import type { PagesPort } from '@/components/pages/port'
 
 export class PluginBridgeError extends Error {
@@ -69,6 +70,18 @@ export async function startPluginAction(
   return port.startPluginAction(request)
 }
 
+/** 兜底轮询间隔：`pm-plugin-action` 事件不可用或迟迟不到时的节奏。 */
+export const PLUGIN_ACTION_POLL_INTERVAL_MS = 400
+
+/**
+ * 等待插件动作终态（评审 2.2 前端）：
+ * - 优先订阅 `pm-plugin-action` 按 registrationId + runId 过滤；终态事件只负责
+ *   提前唤醒，终态本身以一次权威 `listPluginActionRuns` 回读为准（不信任事件
+ *   载荷构造运行记录），resolve/reject 语义与轮询实现完全一致；
+ * - 事件桥不可用时静默回退现有 400ms 兜底轮询（保留原节奏）；
+ * - 每次等待建立自己的订阅（按 runId 过滤），多个并发等待互不干扰；
+ * - 订阅在等待开始时建立，终态、中断或异常返回时退订。
+ */
 export async function waitForPluginAction(
   port: PagesPort,
   registrationId: string,
@@ -76,21 +89,45 @@ export async function waitForPluginAction(
   shouldStop: () => boolean = () => false,
 ): Promise<PluginActionRunView> {
   let current = initial
-  while (!terminalAction(current)) {
-    if (shouldStop()) {
-      throw new PluginBridgeError('cancelled', '插件视图已卸载或授权已撤销，本次等待已中断。')
+  let wake: (() => void) | null = null
+  const unlistenEvents = subscribePluginActionEvents((event) => {
+    if (event.registrationId !== registrationId || event.runId !== initial.id) return
+    wake?.()
+  })
+  try {
+    while (!terminalAction(current)) {
+      if (shouldStop()) {
+        throw new PluginBridgeError('cancelled', '插件视图已卸载或授权已撤销，本次等待已中断。')
+      }
+      if (!port.listPluginActionRuns) throw notWired('插件动作终态查询')
+      await new Promise<void>((resolve) => {
+        let settled = false
+        const settle = () => {
+          if (settled) return
+          settled = true
+          wake = null
+          resolve()
+        }
+        // 终态事件或兜底计时器（事件不可用/未达）二者先到先唤醒。
+        const timer = setTimeout(settle, PLUGIN_ACTION_POLL_INTERVAL_MS)
+        wake = () => {
+          clearTimeout(timer)
+          settle()
+        }
+      })
+      if (shouldStop()) {
+        throw new PluginBridgeError('cancelled', '插件视图已卸载或授权已撤销，本次等待已中断。')
+      }
+      const runs = await port.listPluginActionRuns(registrationId, 200)
+      const next = runs.find((run) => run.id === initial.id)
+      if (!next) {
+        throw new PluginBridgeError('not_found', `动作运行 ${initial.id} 已不在可读取的记录中。`)
+      }
+      current = next
     }
-    if (!port.listPluginActionRuns) throw notWired('插件动作终态查询')
-    await new Promise<void>((resolve) => setTimeout(resolve, 400))
-    if (shouldStop()) {
-      throw new PluginBridgeError('cancelled', '插件视图已卸载或授权已撤销，本次等待已中断。')
-    }
-    const runs = await port.listPluginActionRuns(registrationId, 200)
-    const next = runs.find((run) => run.id === initial.id)
-    if (!next) {
-      throw new PluginBridgeError('not_found', `动作运行 ${initial.id} 已不在可读取的记录中。`)
-    }
-    current = next
+    return current
+  } finally {
+    wake = null
+    unlistenEvents()
   }
-  return current
 }
