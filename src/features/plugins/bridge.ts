@@ -96,6 +96,56 @@ function bridgeErrorCode(source: { code?: unknown; detail?: unknown }): string {
   return source.code
 }
 
+function requiredBridgeString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new PluginBridgeError('invalid_argument', `${label} 必须是非空字符串。`)
+  }
+  return value
+}
+
+function optionalBridgeString(value: unknown, label: string): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new PluginBridgeError('invalid_argument', `${label} 必须是字符串。`)
+  }
+  if (value.trim().length === 0) {
+    throw new PluginBridgeError('invalid_argument', `${label} 必须是非空字符串。`)
+  }
+  return value
+}
+
+function optionalBridgeRecord(
+  value: unknown,
+  label: string,
+): Record<string, unknown> | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new PluginBridgeError('invalid_argument', `${label} 必须是对象。`)
+  }
+  return value as Record<string, unknown>
+}
+
+const TERMINAL_EXECUTION_STATES = new Set([
+  'succeeded',
+  'failed',
+  'timed_out',
+  'cancelled',
+  'interrupted',
+])
+
+const WATCH_POLL_INTERVAL_MS = 200
+const MAX_WATCHES_PER_BRIDGE = 32
+const MAX_WATCHES_GLOBAL = 512
+let activeWatchSubscriptions = 0
+
+interface ActiveWatch {
+  executionId: string
+  subscriptionId: string
+  timer: ReturnType<typeof setTimeout> | null
+  lastRevision: number
+  active: boolean
+}
+
 function validateBridgeAiChatRequest(value: unknown): PluginAiChatRequest {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new PluginBridgeError('invalid_argument', 'AI chat 请求必须是对象。')
@@ -277,6 +327,8 @@ export class FrameBridge {
     { timer: ReturnType<typeof setTimeout> | null; cancelled: boolean }
   >()
   private streamSequence = 0
+  private readonly watches = new Map<string, ActiveWatch>()
+  private watchSequence = 0
 
   constructor(options: FrameBridgeOptions) {
     this.channel = options.channel
@@ -609,25 +661,256 @@ export class FrameBridge {
         await this.port.abortPluginAiStream(this.detail.registrationId, streamId)
         return null
       }
-      case 'capabilities.list':
-      case 'capabilities.taskStatus':
-      case 'capabilities.runTask':
-      case 'capabilities.getRequest':
-      case 'capabilities.cancelRequest':
-      case 'capabilities.getExecution':
-      case 'capabilities.watchExecution':
-      case 'capabilities.getExecutionResult':
-      case 'capabilities.getArtifacts':
-      case 'capabilities.stopTask':
-      case 'capabilities.serviceStatus':
-      case 'capabilities.serviceDependency':
-      case 'capabilities.startService':
-      case 'capabilities.restartService':
-      case 'capabilities.stopService':
-        throw notWired(`window.pm.${method}`)
+      case 'capabilities.list': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.list')
+        if (!this.port.listPluginCapabilityTargets) throw notWired('pm.capabilities.list')
+        return this.port.listPluginCapabilityTargets(this.detail.registrationId)
+      }
+      case 'capabilities.taskStatus': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.taskStatus')
+        const targetId = requiredBridgeString(args[0], 'capabilities.taskStatus.registrationId')
+        if (!this.port.getPluginCapabilityTaskStatus) {
+          throw notWired('pm.capabilities.taskStatus')
+        }
+        return this.port.getPluginCapabilityTaskStatus(this.detail.registrationId, targetId)
+      }
+      case 'capabilities.runTask': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.runTask')
+        const targetId = requiredBridgeString(args[0], 'capabilities.runTask.registrationId')
+        const inputs = optionalBridgeRecord(args[1], 'capabilities.runTask.inputs')
+        const options = optionalBridgeRecord(args[2], 'capabilities.runTask.options')
+        let idempotencyKey: string | undefined
+        if (options !== undefined) {
+          for (const key of Object.keys(options)) {
+            if (key !== 'idempotencyKey') {
+              throw new PluginBridgeError('invalid_argument', `capabilities.runTask.options 包含未知字段 ${key}。`)
+            }
+          }
+          if (options.idempotencyKey !== undefined && options.idempotencyKey !== null) {
+            if (
+              typeof options.idempotencyKey !== 'string' ||
+              !/^[A-Za-z0-9_-]{1,64}$/.test(options.idempotencyKey)
+            ) {
+              throw new PluginBridgeError(
+                'invalid_argument',
+                'capabilities.runTask.options.idempotencyKey 必须匹配 ^[A-Za-z0-9_-]{1,64}$。',
+              )
+            }
+            idempotencyKey = options.idempotencyKey
+          }
+        }
+        if (!this.port.runPluginCapabilityTask) throw notWired('pm.capabilities.runTask')
+        return this.port.runPluginCapabilityTask(
+          this.detail.registrationId,
+          targetId,
+          inputs,
+          idempotencyKey,
+        )
+      }
+      case 'capabilities.getRequest': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.getRequest')
+        const requestId = requiredBridgeString(args[0], 'capabilities.getRequest.requestId')
+        if (!this.port.getPluginCapabilityRequest) {
+          throw notWired('pm.capabilities.getRequest')
+        }
+        return this.port.getPluginCapabilityRequest(this.detail.registrationId, requestId)
+      }
+      case 'capabilities.cancelRequest': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.cancelRequest')
+        const requestId = requiredBridgeString(args[0], 'capabilities.cancelRequest.requestId')
+        if (!this.port.cancelPluginCapabilityRequest) {
+          throw notWired('pm.capabilities.cancelRequest')
+        }
+        return this.port.cancelPluginCapabilityRequest(this.detail.registrationId, requestId)
+      }
+      case 'capabilities.getExecution': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.getExecution')
+        const executionId = requiredBridgeString(args[0], 'capabilities.getExecution.executionId')
+        if (!this.port.getPluginCapabilityExecution) {
+          throw notWired('pm.capabilities.getExecution')
+        }
+        return this.port.getPluginCapabilityExecution(this.detail.registrationId, executionId)
+      }
+      case 'capabilities.watchExecution': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.watchExecution')
+        const executionId = requiredBridgeString(args[0], 'capabilities.watchExecution.executionId')
+        if (!this.port.getPluginCapabilityExecution) {
+          throw notWired('pm.capabilities.watchExecution')
+        }
+        if (
+          this.watches.size >= MAX_WATCHES_PER_BRIDGE ||
+          activeWatchSubscriptions >= MAX_WATCHES_GLOBAL
+        ) {
+          throw new PluginBridgeError(
+            'concurrency_limit',
+            '活动执行订阅数超出每挂载 32 / 全局 512 上限。',
+          )
+        }
+        const initial = await this.port.getPluginCapabilityExecution(
+          this.detail.registrationId,
+          executionId,
+        )
+        if (!this.active) throw new PluginBridgeError('cancelled', '插件视图已卸载或授权已撤销。')
+        const subscriptionId = `pm-watch-${++this.watchSequence}`
+        const watcher: ActiveWatch = {
+          executionId,
+          subscriptionId,
+          timer: null,
+          lastRevision: initial.revision,
+          active: true,
+        }
+        this.watches.set(subscriptionId, watcher)
+        activeWatchSubscriptions += 1
+        const emitFrame = (frame: unknown) => {
+          if (!this.active) return
+          this.channel.port1.postMessage({
+            type: 'pm:execution.frame',
+            executionId,
+            subscriptionId,
+            frame,
+          })
+        }
+        const registrationId = this.detail.registrationId
+        const poll = async (): Promise<void> => {
+          watcher.timer = null
+          if (!watcher.active || !this.active) return
+          try {
+            const snapshot = await this.port.getPluginCapabilityExecution!(
+              registrationId,
+              executionId,
+            )
+            if (!watcher.active || !this.active) return
+            if (snapshot.revision > watcher.lastRevision) {
+              watcher.lastRevision = snapshot.revision
+              emitFrame({ type: 'snapshot', execution: snapshot })
+              if (TERMINAL_EXECUTION_STATES.has(snapshot.status)) {
+                this.stopWatch(subscriptionId)
+                return
+              }
+            }
+            watcher.timer = setTimeout(() => {
+              void poll()
+            }, WATCH_POLL_INTERVAL_MS)
+          } catch (cause) {
+            if (!watcher.active || !this.active) return
+            const error = errorPayload(cause)
+            emitFrame({ type: 'error', code: error.code, message: error.message })
+            this.stopWatch(subscriptionId)
+          }
+        }
+        watcher.timer = setTimeout(() => {
+          watcher.timer = null
+          if (!watcher.active || !this.active) return
+          emitFrame({ type: 'snapshot', execution: initial })
+          if (TERMINAL_EXECUTION_STATES.has(initial.status)) {
+            this.stopWatch(subscriptionId)
+            return
+          }
+          watcher.timer = setTimeout(() => {
+            void poll()
+          }, WATCH_POLL_INTERVAL_MS)
+        }, 0)
+        return { subscriptionId }
+      }
+      case 'capabilities.getExecutionResult': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.getExecutionResult')
+        const executionId = requiredBridgeString(
+          args[0],
+          'capabilities.getExecutionResult.executionId',
+        )
+        const cursor = optionalBridgeString(args[1], 'capabilities.getExecutionResult.cursor')
+        if (!this.port.getPluginCapabilityExecutionResult) {
+          throw notWired('pm.capabilities.getExecutionResult')
+        }
+        return this.port.getPluginCapabilityExecutionResult(
+          this.detail.registrationId,
+          executionId,
+          cursor,
+        )
+      }
+      case 'capabilities.getArtifacts': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.getArtifacts')
+        const executionId = requiredBridgeString(args[0], 'capabilities.getArtifacts.executionId')
+        const cursor = optionalBridgeString(args[1], 'capabilities.getArtifacts.cursor')
+        if (!this.port.getPluginCapabilityArtifacts) {
+          throw notWired('pm.capabilities.getArtifacts')
+        }
+        return this.port.getPluginCapabilityArtifacts(
+          this.detail.registrationId,
+          executionId,
+          cursor,
+        )
+      }
+      case 'capabilities.stopTask': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.stopTask')
+        const executionId = requiredBridgeString(args[0], 'capabilities.stopTask.executionId')
+        if (!this.port.stopPluginCapabilityExecution) {
+          throw notWired('pm.capabilities.stopTask')
+        }
+        await this.port.stopPluginCapabilityExecution(this.detail.registrationId, executionId)
+        return null
+      }
+      case 'capabilities.serviceStatus': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.serviceStatus')
+        const targetId = requiredBridgeString(
+          args[0],
+          'capabilities.serviceStatus.registrationId',
+        )
+        if (!this.port.getPluginCapabilityServiceStatus) {
+          throw notWired('pm.capabilities.serviceStatus')
+        }
+        return this.port.getPluginCapabilityServiceStatus(this.detail.registrationId, targetId)
+      }
+      case 'capabilities.serviceDependency': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.serviceDependency')
+        const manifestId = requiredBridgeString(args[0], 'capabilities.serviceDependency.manifestId')
+        if (!this.port.getPluginCapabilityServiceDependency) {
+          throw notWired('pm.capabilities.serviceDependency')
+        }
+        return this.port.getPluginCapabilityServiceDependency(
+          this.detail.registrationId,
+          manifestId,
+        )
+      }
+      case 'capabilities.startService': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.startService')
+        const targetId = requiredBridgeString(args[0], 'capabilities.startService.registrationId')
+        if (!this.port.startPluginCapabilityService) {
+          throw notWired('pm.capabilities.startService')
+        }
+        await this.port.startPluginCapabilityService(this.detail.registrationId, targetId)
+        return null
+      }
+      case 'capabilities.restartService': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.restartService')
+        const targetId = requiredBridgeString(args[0], 'capabilities.restartService.registrationId')
+        if (!this.port.restartPluginCapabilityService) {
+          throw notWired('pm.capabilities.restartService')
+        }
+        await this.port.restartPluginCapabilityService(this.detail.registrationId, targetId)
+        return null
+      }
+      case 'capabilities.stopService': {
+        requireBridgePermission(this.detail.permissions, 'capabilities', 'capabilities.stopService')
+        const targetId = requiredBridgeString(args[0], 'capabilities.stopService.registrationId')
+        if (!this.port.stopPluginCapabilityService) {
+          throw notWired('pm.capabilities.stopService')
+        }
+        await this.port.stopPluginCapabilityService(this.detail.registrationId, targetId)
+        return null
+      }
       default:
         throw new PluginBridgeError('unsupported_capability', `window.pm.${method} 尚未接入或不存在。`)
     }
+  }
+
+  private stopWatch(subscriptionId: string): void {
+    const watcher = this.watches.get(subscriptionId)
+    if (!watcher) return
+    watcher.active = false
+    if (watcher.timer !== null) clearTimeout(watcher.timer)
+    this.watches.delete(subscriptionId)
+    activeWatchSubscriptions = Math.max(0, activeWatchSubscriptions - 1)
   }
 
   private async monitor(started: PluginActionRunView): Promise<void> {
@@ -671,6 +954,9 @@ export class FrameBridge {
       if (stream.timer !== null) clearTimeout(stream.timer)
     }
     this.aiStreams.clear()
+    for (const subscriptionId of [...this.watches.keys()]) {
+      this.stopWatch(subscriptionId)
+    }
     this.channel.port1.onmessage = null
     const runIds = [...this.runs]
     this.runs.clear()

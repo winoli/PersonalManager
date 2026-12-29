@@ -1758,6 +1758,70 @@ export interface PluginAiStreamResult {
   response: PluginAiChatResponse
 }
 
+export interface PluginCapabilityGrants {
+  read: boolean
+  trigger: boolean
+  stop: boolean
+}
+
+export interface PluginCapabilityTarget {
+  registrationId: string
+  manifestId: string
+  name: string
+  kind: string
+  status: string
+  grants: PluginCapabilityGrants
+}
+
+export interface PluginCapabilityRunOutcome {
+  requestId: string
+  outcome: 'started' | 'queued' | 'skipped'
+  executionId?: string
+}
+
+export interface PluginCapabilityExecutionResultPage {
+  executionId: string
+  runId: string | null
+  items: unknown[]
+  nextCursor: string | null
+  truncated: boolean
+}
+
+export interface PluginCapabilityArtifact {
+  artifactId: string
+  kind: string
+  label?: string
+  description?: string
+  available: boolean
+}
+
+export interface PluginCapabilityArtifactPage {
+  executionId: string
+  runId: string | null
+  items: PluginCapabilityArtifact[]
+  nextCursor: string | null
+  truncated: boolean
+}
+
+export interface PluginCapabilityServiceStatus {
+  registrationId: string
+  manifestId: string
+  name: string
+  kind: string
+  state: string
+  sessionId: string | null
+  readyUrl: string | null
+}
+
+export interface PluginServiceDependencyView {
+  manifestId: string
+  state: string
+  registrationId: string | null
+  version: string | null
+  sessionId: string | null
+  url: string | null
+}
+
 export interface PluginServiceDependency {
   manifestId: string
   minVersion?: string | null
@@ -2077,6 +2141,20 @@ export const IPC_COMMANDS = {
   pluginAiChat: 'plugin_ai_chat',
   pluginAiChatStream: 'plugin_ai_chat_stream',
   abortPluginAiStream: 'abort_plugin_ai_stream',
+  listPluginCapabilityTargets: 'list_plugin_capability_targets',
+  getPluginCapabilityTaskStatus: 'get_plugin_capability_task_status',
+  runPluginCapabilityTask: 'run_plugin_capability_task',
+  getPluginCapabilityRequest: 'get_plugin_capability_request',
+  cancelPluginCapabilityRequest: 'cancel_plugin_capability_request',
+  getPluginCapabilityExecution: 'get_plugin_capability_execution',
+  getPluginCapabilityExecutionResult: 'get_plugin_capability_execution_result',
+  getPluginCapabilityArtifacts: 'get_plugin_capability_artifacts',
+  stopPluginCapabilityExecution: 'stop_plugin_capability_execution',
+  getPluginCapabilityServiceStatus: 'get_plugin_capability_service_status',
+  getPluginCapabilityServiceDependency: 'get_plugin_capability_service_dependency',
+  startPluginCapabilityService: 'start_plugin_capability_service',
+  restartPluginCapabilityService: 'restart_plugin_capability_service',
+  stopPluginCapabilityService: 'stop_plugin_capability_service',
   getPluginKvUsage: 'get_plugin_kv_usage',
   clearPluginKv: 'clear_plugin_kv',
   getPluginThemeCatalog: 'get_plugin_theme_catalog',
@@ -2713,6 +2791,151 @@ export function abortPluginAiStream(
   streamId: string,
 ): Promise<void> {
   return call<void>(IPC_COMMANDS.abortPluginAiStream, { registrationId, streamId })
+}
+
+export function listPluginCapabilityTargets(
+  registrationId: string,
+): Promise<PluginCapabilityTarget[]> {
+  return call<PluginCapabilityTarget[]>(IPC_COMMANDS.listPluginCapabilityTargets, {
+    registrationId,
+  })
+}
+
+export function getPluginCapabilityTaskStatus(
+  registrationId: string,
+  targetRegistrationId: string,
+): Promise<PluginCapabilityTarget> {
+  return call<PluginCapabilityTarget>(IPC_COMMANDS.getPluginCapabilityTaskStatus, {
+    registrationId,
+    targetRegistrationId,
+  })
+}
+
+export function runPluginCapabilityTask(
+  registrationId: string,
+  targetRegistrationId: string,
+  inputs?: Record<string, unknown> | null,
+  idempotencyKey?: string | null,
+): Promise<PluginCapabilityRunOutcome> {
+  return call<PluginCapabilityRunOutcome>(IPC_COMMANDS.runPluginCapabilityTask, {
+    registrationId,
+    targetRegistrationId,
+    inputs: inputs ?? null,
+    idempotencyKey: idempotencyKey ?? null,
+  })
+}
+
+export function getPluginCapabilityRequest(
+  registrationId: string,
+  requestId: string,
+): Promise<RequestView> {
+  return call<RequestView>(IPC_COMMANDS.getPluginCapabilityRequest, {
+    registrationId,
+    requestId,
+  })
+}
+
+export function cancelPluginCapabilityRequest(
+  registrationId: string,
+  requestId: string,
+): Promise<RequestView> {
+  return call<RequestView>(IPC_COMMANDS.cancelPluginCapabilityRequest, {
+    registrationId,
+    requestId,
+  })
+}
+
+export function getPluginCapabilityExecution(
+  registrationId: string,
+  executionId: string,
+): Promise<ExecutionSnapshot> {
+  return call<ExecutionSnapshot>(IPC_COMMANDS.getPluginCapabilityExecution, {
+    registrationId,
+    executionId,
+  })
+}
+
+export function getPluginCapabilityExecutionResult(
+  registrationId: string,
+  executionId: string,
+  cursor?: string | null,
+): Promise<PluginCapabilityExecutionResultPage> {
+  return call<PluginCapabilityExecutionResultPage>(
+    IPC_COMMANDS.getPluginCapabilityExecutionResult,
+    { registrationId, executionId, cursor: cursor ?? null },
+  )
+}
+
+export function getPluginCapabilityArtifacts(
+  registrationId: string,
+  executionId: string,
+  cursor?: string | null,
+): Promise<PluginCapabilityArtifactPage> {
+  return call<PluginCapabilityArtifactPage>(IPC_COMMANDS.getPluginCapabilityArtifacts, {
+    registrationId,
+    executionId,
+    cursor: cursor ?? null,
+  })
+}
+
+export function stopPluginCapabilityExecution(
+  registrationId: string,
+  executionId: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.stopPluginCapabilityExecution, {
+    registrationId,
+    executionId,
+  })
+}
+
+export function getPluginCapabilityServiceStatus(
+  registrationId: string,
+  targetRegistrationId: string,
+): Promise<PluginCapabilityServiceStatus> {
+  return call<PluginCapabilityServiceStatus>(
+    IPC_COMMANDS.getPluginCapabilityServiceStatus,
+    { registrationId, targetRegistrationId },
+  )
+}
+
+export function getPluginCapabilityServiceDependency(
+  registrationId: string,
+  manifestId: string,
+): Promise<PluginServiceDependencyView> {
+  return call<PluginServiceDependencyView>(
+    IPC_COMMANDS.getPluginCapabilityServiceDependency,
+    { registrationId, manifestId },
+  )
+}
+
+export function startPluginCapabilityService(
+  registrationId: string,
+  targetRegistrationId: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.startPluginCapabilityService, {
+    registrationId,
+    targetRegistrationId,
+  })
+}
+
+export function restartPluginCapabilityService(
+  registrationId: string,
+  targetRegistrationId: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.restartPluginCapabilityService, {
+    registrationId,
+    targetRegistrationId,
+  })
+}
+
+export function stopPluginCapabilityService(
+  registrationId: string,
+  targetRegistrationId: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.stopPluginCapabilityService, {
+    registrationId,
+    targetRegistrationId,
+  })
 }
 
 export function getPluginKvUsage(registrationId: string): Promise<PluginKvUsage> {

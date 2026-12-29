@@ -7,6 +7,7 @@ import {
   applyConfigImport,
   bindPluginService,
   cancelPluginAction,
+  cancelPluginCapabilityRequest,
   cancelQueuedRequest,
   clearPluginKv,
   controlPluginService,
@@ -38,6 +39,13 @@ import {
   getGatewayStatus,
   getGatewayUsageSummary,
   getNotificationDeliveries,
+  getPluginCapabilityArtifacts,
+  getPluginCapabilityExecution,
+  getPluginCapabilityExecutionResult,
+  getPluginCapabilityRequest,
+  getPluginCapabilityServiceDependency,
+  getPluginCapabilityServiceStatus,
+  getPluginCapabilityTaskStatus,
   getPluginContributions,
   getPluginKv,
   getPluginKvUsage,
@@ -61,6 +69,7 @@ import {
   listNotificationChannels,
   listNotificationRoutes,
   listPluginActionRuns,
+  listPluginCapabilityTargets,
   listPluginKvKeys,
   listPluginServiceDependencies,
   openPluginExternalUrl,
@@ -72,12 +81,14 @@ import {
   previewTaskSchedule,
   registerPackage,
   reloadPlugin,
+  restartPluginCapabilityService,
   restartService,
   resolvePluginMedia,
   resolvePluginMediaArtifact,
   revealPluginPath,
   revokeExternalCallerToken,
   rotateExternalCallerToken,
+  runPluginCapabilityTask,
   runTask,
   saveScriptAiPolicy,
   saveTaskSchedule,
@@ -94,8 +105,11 @@ import {
   setPluginWidgetOrder,
   setTaskScheduleEnabled,
   startPluginAction,
+  startPluginCapabilityService,
   startService,
   stopExecution,
+  stopPluginCapabilityExecution,
+  stopPluginCapabilityService,
   stopService,
   stopTaskExecutions,
   tailRunLog,
@@ -241,6 +255,34 @@ export function createPagesClientPort(): PagesPort {
       pluginAiChatStream(registrationId, request),
     abortPluginAiStream: (registrationId, streamId) =>
       abortPluginAiStream(registrationId, streamId),
+    listPluginCapabilityTargets: (registrationId) =>
+      listPluginCapabilityTargets(registrationId),
+    getPluginCapabilityTaskStatus: (registrationId, targetRegistrationId) =>
+      getPluginCapabilityTaskStatus(registrationId, targetRegistrationId),
+    runPluginCapabilityTask: (registrationId, targetRegistrationId, inputs, idempotencyKey) =>
+      runPluginCapabilityTask(registrationId, targetRegistrationId, inputs, idempotencyKey),
+    getPluginCapabilityRequest: (registrationId, requestId) =>
+      getPluginCapabilityRequest(registrationId, requestId),
+    cancelPluginCapabilityRequest: (registrationId, requestId) =>
+      cancelPluginCapabilityRequest(registrationId, requestId),
+    getPluginCapabilityExecution: (registrationId, executionId) =>
+      getPluginCapabilityExecution(registrationId, executionId),
+    getPluginCapabilityExecutionResult: (registrationId, executionId, cursor) =>
+      getPluginCapabilityExecutionResult(registrationId, executionId, cursor),
+    getPluginCapabilityArtifacts: (registrationId, executionId, cursor) =>
+      getPluginCapabilityArtifacts(registrationId, executionId, cursor),
+    stopPluginCapabilityExecution: (registrationId, executionId) =>
+      stopPluginCapabilityExecution(registrationId, executionId),
+    getPluginCapabilityServiceStatus: (registrationId, targetRegistrationId) =>
+      getPluginCapabilityServiceStatus(registrationId, targetRegistrationId),
+    getPluginCapabilityServiceDependency: (registrationId, manifestId) =>
+      getPluginCapabilityServiceDependency(registrationId, manifestId),
+    startPluginCapabilityService: (registrationId, targetRegistrationId) =>
+      startPluginCapabilityService(registrationId, targetRegistrationId),
+    restartPluginCapabilityService: (registrationId, targetRegistrationId) =>
+      restartPluginCapabilityService(registrationId, targetRegistrationId),
+    stopPluginCapabilityService: (registrationId, targetRegistrationId) =>
+      stopPluginCapabilityService(registrationId, targetRegistrationId),
     getPluginKvUsage: (registrationId) => getPluginKvUsage(registrationId),
     clearPluginKv: (registrationId) => clearPluginKv(registrationId),
     getPluginThemeCatalog: () => getPluginThemeCatalog(),

@@ -12,6 +12,7 @@
 
 use crate::application::ai_gateway::{
     AiGateway, AiGatewayError, AiGatewayErrorCode, GatewayEntryType, GatewayPrincipal,
+    PrincipalType,
 };
 use crate::application::request_repository::{
     Principal, PrincipalType as RequestPrincipalType, TriggerType,
@@ -255,6 +256,20 @@ pub struct CapabilityCaller {
     pub caller_id: String,
     pub name: String,
     pub entry_type: GatewayEntryType,
+    /// `ExternalCaller` for HTTP/MCP bearer callers, `Plugin` for host-bound
+    /// plugin bridge callers (`registrationId`).
+    pub principal_type: PrincipalType,
+}
+
+impl CapabilityCaller {
+    pub fn plugin(registration_id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            caller_id: registration_id.into(),
+            name: name.into(),
+            entry_type: GatewayEntryType::PluginBridge,
+            principal_type: PrincipalType::Plugin,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,29 +359,38 @@ fn sanitize_audit_text(text: &str, max: usize) -> String {
 }
 
 fn caller_principal(caller: &CapabilityCaller) -> Principal {
-    Principal::new(
-        RequestPrincipalType::ExternalCaller,
-        caller.caller_id.clone(),
-    )
+    let principal_type = match caller.principal_type {
+        PrincipalType::ExternalCaller => RequestPrincipalType::ExternalCaller,
+        PrincipalType::Plugin => RequestPrincipalType::Plugin,
+    };
+    Principal::new(principal_type, caller.caller_id.clone())
 }
 
-fn trigger_type_for(entry: GatewayEntryType) -> TriggerType {
-    match entry {
-        GatewayEntryType::Mcp => TriggerType::Mcp,
-        GatewayEntryType::HttpApi | GatewayEntryType::PluginBridge => TriggerType::Api,
-        GatewayEntryType::AiProxy => TriggerType::Api,
+fn trigger_type_for(caller: &CapabilityCaller) -> TriggerType {
+    match caller.principal_type {
+        PrincipalType::Plugin => TriggerType::Plugin,
+        PrincipalType::ExternalCaller => match caller.entry_type {
+            GatewayEntryType::Mcp => TriggerType::Mcp,
+            _ => TriggerType::Api,
+        },
     }
 }
 
 fn service_trigger_for(caller: &CapabilityCaller) -> ServiceTrigger {
-    match caller.entry_type {
-        GatewayEntryType::Mcp => ServiceTrigger::Mcp {
-            caller_id: caller.caller_id.clone(),
-            caller_name: caller.name.clone(),
+    match caller.principal_type {
+        PrincipalType::Plugin => ServiceTrigger::Plugin {
+            plugin_id: caller.caller_id.clone(),
+            plugin_name: caller.name.clone(),
         },
-        _ => ServiceTrigger::Api {
-            caller_id: caller.caller_id.clone(),
-            caller_name: caller.name.clone(),
+        PrincipalType::ExternalCaller => match caller.entry_type {
+            GatewayEntryType::Mcp => ServiceTrigger::Mcp {
+                caller_id: caller.caller_id.clone(),
+                caller_name: caller.name.clone(),
+            },
+            _ => ServiceTrigger::Api {
+                caller_id: caller.caller_id.clone(),
+                caller_name: caller.name.clone(),
+            },
         },
     }
 }
@@ -408,6 +432,38 @@ impl TaskAuthorizer for GatewayTaskAuthorizer {
                 return Err(TaskError::forbidden("acl_denied"));
             }
         }
+        if principal.principal_type == RequestPrincipalType::Plugin {
+            let rows = self
+                .db
+                .read_json(
+                    "SELECT COALESCE(p.can_trigger, 0) AS can_trigger,
+                            COALESCE(r.trusted, 0) AS trusted,
+                            COALESCE(r.available, 0) AS available,
+                            r.permissions_json AS permissions_json
+                     FROM registered_scripts r
+                     LEFT JOIN caller_script_permissions p
+                       ON p.principal_type = 'plugin'
+                      AND p.principal_id = r.id
+                      AND p.registration_id = ?2
+                     WHERE r.id = ?1 AND r.removed_at IS NULL",
+                    &[&principal.principal_id, &registration_id],
+                )
+                .map_err(|error| TaskError::new(TaskErrorCode::Storage, error.to_string()))?;
+            let allowed = rows.first().is_some_and(|row| {
+                let permissions: Vec<String> = row
+                    .get("permissions_json")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                row_flag(row, "trusted")
+                    && row_flag(row, "available")
+                    && permissions.iter().any(|permission| permission == "capabilities")
+                    && row_flag(row, "can_trigger")
+            });
+            if !allowed {
+                return Err(TaskError::forbidden("acl_denied"));
+            }
+        }
         self.fallback.authorize(principal, registration_id)
     }
 }
@@ -426,49 +482,99 @@ impl WatchAuthorizer for CapabilityWatchAuthorizer {
         caller: &WatchCaller,
         registration_id: &str,
     ) -> Result<WatchAccess, WatchError> {
-        if caller.principal.principal_type != RequestPrincipalType::ExternalCaller {
-            return Err(WatchError::new(
+        match caller.principal.principal_type {
+            RequestPrincipalType::ExternalCaller => {
+                let rows = self
+                    .db
+                    .read_json(
+                        "SELECT COALESCE(c.enabled, 0) AS caller_enabled,
+                                COALESCE(p.can_read, 0) AS can_read,
+                                COALESCE(p.can_trigger, 0) AS can_trigger
+                         FROM external_callers c
+                         LEFT JOIN caller_script_permissions p
+                           ON p.principal_type = 'external_caller'
+                          AND p.principal_id = c.id
+                          AND p.registration_id = ?2
+                         WHERE c.id = ?1",
+                        &[&caller.principal.principal_id, &registration_id],
+                    )
+                    .map_err(|error| {
+                        WatchError::new(WatchErrorCode::InternalError, error.to_string())
+                    })?;
+                let Some(row) = rows.first() else {
+                    return Err(WatchError::new(
+                        WatchErrorCode::AclDenied,
+                        "caller has no target grant",
+                    ));
+                };
+                if !row_flag(row, "caller_enabled") {
+                    return Err(WatchError::new(
+                        WatchErrorCode::AclDenied,
+                        "caller is disabled",
+                    ));
+                }
+                watch_access_from_row(row)
+            }
+            RequestPrincipalType::Plugin => {
+                let rows = self
+                    .db
+                    .read_json(
+                        "SELECT COALESCE(r.trusted, 0) AS trusted,
+                                COALESCE(r.available, 0) AS available,
+                                r.permissions_json AS permissions_json,
+                                COALESCE(p.can_read, 0) AS can_read,
+                                COALESCE(p.can_trigger, 0) AS can_trigger
+                         FROM registered_scripts r
+                         LEFT JOIN caller_script_permissions p
+                           ON p.principal_type = 'plugin'
+                          AND p.principal_id = r.id
+                          AND p.registration_id = ?2
+                         WHERE r.id = ?1 AND r.removed_at IS NULL",
+                        &[&caller.principal.principal_id, &registration_id],
+                    )
+                    .map_err(|error| {
+                        WatchError::new(WatchErrorCode::InternalError, error.to_string())
+                    })?;
+                let Some(row) = rows.first() else {
+                    return Err(WatchError::new(
+                        WatchErrorCode::AclDenied,
+                        "plugin registration is unavailable",
+                    ));
+                };
+                let permissions: Vec<String> = row
+                    .get("permissions_json")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                if !row_flag(row, "trusted")
+                    || !row_flag(row, "available")
+                    || !permissions.iter().any(|permission| permission == "capabilities")
+                {
+                    return Err(WatchError::new(
+                        WatchErrorCode::AclDenied,
+                        "plugin capabilities are unavailable",
+                    ));
+                }
+                watch_access_from_row(row)
+            }
+            _ => Err(WatchError::new(
                 WatchErrorCode::AclDenied,
-                "watch is only available to authorized external callers",
-            ));
+                "watch is not available to this principal",
+            )),
         }
-        let rows = self
-            .db
-            .read_json(
-                "SELECT COALESCE(c.enabled, 0) AS caller_enabled,
-                        COALESCE(p.can_read, 0) AS can_read,
-                        COALESCE(p.can_trigger, 0) AS can_trigger
-                 FROM external_callers c
-                 LEFT JOIN caller_script_permissions p
-                   ON p.principal_type = 'external_caller'
-                  AND p.principal_id = c.id
-                  AND p.registration_id = ?2
-                 WHERE c.id = ?1",
-                &[&caller.principal.principal_id, &registration_id],
-            )
-            .map_err(|error| WatchError::new(WatchErrorCode::InternalError, error.to_string()))?;
-        let Some(row) = rows.first() else {
-            return Err(WatchError::new(
-                WatchErrorCode::AclDenied,
-                "caller has no target grant",
-            ));
-        };
-        if !row_flag(row, "caller_enabled") {
-            return Err(WatchError::new(
-                WatchErrorCode::AclDenied,
-                "caller is disabled",
-            ));
-        }
-        if row_flag(row, "can_read") {
-            Ok(WatchAccess::Read)
-        } else if row_flag(row, "can_trigger") {
-            Ok(WatchAccess::TriggerOwned)
-        } else {
-            Err(WatchError::new(
-                WatchErrorCode::AclDenied,
-                "caller has no read or trigger grant",
-            ))
-        }
+    }
+}
+
+fn watch_access_from_row(row: &ReadRow) -> Result<WatchAccess, WatchError> {
+    if row_flag(row, "can_read") {
+        Ok(WatchAccess::Read)
+    } else if row_flag(row, "can_trigger") {
+        Ok(WatchAccess::TriggerOwned)
+    } else {
+        Err(WatchError::new(
+            WatchErrorCode::AclDenied,
+            "caller has no read or trigger grant",
+        ))
     }
 }
 
@@ -558,6 +664,7 @@ impl CapabilitiesService {
                     caller_id,
                     name,
                     entry_type: entry,
+                    principal_type: PrincipalType::ExternalCaller,
                 })
             }
             Ok(_) => {
@@ -588,6 +695,49 @@ impl CapabilitiesService {
             Some(error.code.as_str()),
             started,
         );
+    }
+
+    /// Resolve a host-bound plugin bridge caller (`plugin + registrationId`)
+    /// after verifying the registration is live, trusted, available and still
+    /// has the granted `capabilities` permission (doc/03 §30.1).
+    pub fn plugin_caller(
+        &self,
+        registration_id: &str,
+    ) -> Result<CapabilityCaller, CapabilityError> {
+        let rows = self.db.read_json(
+            "SELECT name, trusted, available, permissions_json, removed_at
+             FROM registered_scripts WHERE id = ?1",
+            &[&registration_id],
+        )?;
+        let Some(row) = rows.first() else {
+            return Err(CapabilityError::not_found(
+                "plugin registration was not found",
+            ));
+        };
+        if row.get("removed_at").and_then(Value::as_str).is_some() {
+            return Err(CapabilityError::not_found(
+                "plugin registration was not found",
+            ));
+        }
+        if !row_flag(row, "trusted") || !row_flag(row, "available") {
+            return Err(CapabilityError::forbidden(
+                "plugin registration is not available",
+            ));
+        }
+        let permissions: Vec<String> = row
+            .get("permissions_json")
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        if !permissions.iter().any(|permission| permission == "capabilities") {
+            return Err(CapabilityError::forbidden(
+                "capabilities permission is required",
+            ));
+        }
+        Ok(CapabilityCaller::plugin(
+            registration_id,
+            row_text(row, "name"),
+        ))
     }
 
     // -- Audit -------------------------------------------------------------
@@ -660,7 +810,7 @@ impl CapabilitiesService {
             Err(error) => (error.status_code(), Some(error.code.as_str())),
         };
         if let Err(error) = self.insert_audit(
-            "external_caller",
+            caller.principal_type.as_str(),
             &caller.caller_id,
             caller.entry_type,
             action,
@@ -696,21 +846,54 @@ impl CapabilitiesService {
 
     // -- ACL helpers -------------------------------------------------------
 
-    fn ensure_caller_active(&self, caller_id: &str) -> Result<String, CapabilityError> {
-        let rows = self.db.read_json(
-            "SELECT name FROM external_callers WHERE id = ?1 AND enabled = 1",
-            &[&caller_id],
-        )?;
-        match rows.first() {
-            Some(row) => {
-                let name = row_text(row, "name");
-                if name.is_empty() {
-                    Err(CapabilityError::unauthorized("external caller is unavailable"))
-                } else {
-                    Ok(name)
+    fn ensure_caller_active(&self, caller: &CapabilityCaller) -> Result<String, CapabilityError> {
+        match caller.principal_type {
+            PrincipalType::ExternalCaller => {
+                let rows = self.db.read_json(
+                    "SELECT name FROM external_callers WHERE id = ?1 AND enabled = 1",
+                    &[&caller.caller_id],
+                )?;
+                match rows.first() {
+                    Some(row) => {
+                        let name = row_text(row, "name");
+                        if name.is_empty() {
+                            Err(CapabilityError::unauthorized("external caller is unavailable"))
+                        } else {
+                            Ok(name)
+                        }
+                    }
+                    None => Err(CapabilityError::unauthorized("external caller is unavailable")),
                 }
             }
-            None => Err(CapabilityError::unauthorized("external caller is unavailable")),
+            PrincipalType::Plugin => {
+                let rows = self.db.read_json(
+                    "SELECT permissions_json, trusted, available
+                     FROM registered_scripts
+                     WHERE id = ?1 AND removed_at IS NULL",
+                    &[&caller.caller_id],
+                )?;
+                let Some(row) = rows.first() else {
+                    return Err(CapabilityError::forbidden(
+                        "plugin registration is not available",
+                    ));
+                };
+                if !row_flag(row, "trusted") || !row_flag(row, "available") {
+                    return Err(CapabilityError::forbidden(
+                        "plugin registration is not available",
+                    ));
+                }
+                let permissions: Vec<String> = row
+                    .get("permissions_json")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                if !permissions.iter().any(|permission| permission == "capabilities") {
+                    return Err(CapabilityError::forbidden(
+                        "capabilities permission is required",
+                    ));
+                }
+                Ok(caller.name.clone())
+            }
         }
     }
 
@@ -728,15 +911,19 @@ impl CapabilitiesService {
 
     fn grants_for(
         &self,
-        caller_id: &str,
+        caller: &CapabilityCaller,
         registration_id: &str,
     ) -> Result<CapabilityGrants, CapabilityError> {
         let rows = self.db.read_json(
             "SELECT can_read, can_trigger, can_stop
              FROM caller_script_permissions
-             WHERE principal_type = 'external_caller'
-               AND principal_id = ?1 AND registration_id = ?2",
-            &[&caller_id, &registration_id],
+             WHERE principal_type = ?1
+               AND principal_id = ?2 AND registration_id = ?3",
+            &[
+                &caller.principal_type.as_str(),
+                &caller.caller_id,
+                &registration_id,
+            ],
         )?;
         Ok(rows
             .first()
@@ -750,9 +937,9 @@ impl CapabilitiesService {
         registration_id: &str,
         capability: GatewayCapabilityKind,
     ) -> Result<(ReadRow, CapabilityGrants), CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         let registration = self.live_registration(registration_id)?;
-        let grants = self.grants_for(&caller.caller_id, registration_id)?;
+        let grants = self.grants_for(caller, registration_id)?;
         let allowed = match capability {
             GatewayCapabilityKind::Read => grants.read,
             GatewayCapabilityKind::Trigger => grants.trigger,
@@ -832,7 +1019,7 @@ impl CapabilitiesService {
         &self,
         caller: &CapabilityCaller,
     ) -> Result<Vec<CapabilityTarget>, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         let rows = self.db.read_json(
             "SELECT id, manifest_id, name, kind, trusted, available
              FROM registered_scripts
@@ -843,7 +1030,7 @@ impl CapabilitiesService {
         let mut targets = Vec::new();
         for row in &rows {
             let id = row_text(row, "id");
-            let grants = self.grants_for(&caller.caller_id, &id)?;
+            let grants = self.grants_for(caller, &id)?;
             if grants.any() {
                 targets.push(self.target_from_row(row, grants));
             }
@@ -929,7 +1116,7 @@ impl CapabilitiesService {
             registration_id,
             caller_principal(caller),
         )
-        .with_trigger(trigger_type_for(caller.entry_type));
+        .with_trigger(trigger_type_for(caller));
         if let Some(inputs) = inputs {
             request = request.with_inputs(inputs);
         }
@@ -988,7 +1175,7 @@ impl CapabilitiesService {
         bound_registration_id: Option<&str>,
         request_id: &str,
     ) -> Result<Value, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         if request_id.trim().is_empty() {
             return Err(CapabilityError::invalid_argument(
                 "requestId must be a non-empty string",
@@ -1000,7 +1187,7 @@ impl CapabilitiesService {
         if bound_registration_id.is_some_and(|bound| bound != view.registration_id) {
             return Err(CapabilityError::not_found("request was not found"));
         }
-        let grants = self.grants_for(&caller.caller_id, &view.registration_id)?;
+        let grants = self.grants_for(caller, &view.registration_id)?;
         if !grants.any() {
             return Err(CapabilityError::not_found("request was not found"));
         }
@@ -1009,11 +1196,7 @@ impl CapabilitiesService {
                 let owner = self
                     .tasks
                     .request_principal(request_id)?
-                    .map(|principal| {
-                        principal.principal_type == RequestPrincipalType::ExternalCaller
-                            && principal.principal_id == caller.caller_id
-                    })
-                    .unwrap_or(false);
+                    .is_some_and(|principal| principal == caller_principal(caller));
                 if !owner {
                     return Err(CapabilityError::not_found("request was not found"));
                 }
@@ -1063,7 +1246,7 @@ impl CapabilitiesService {
         bound_registration_id: Option<&str>,
         request_id: &str,
     ) -> Result<Value, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         if request_id.trim().is_empty() {
             return Err(CapabilityError::invalid_argument(
                 "requestId must be a non-empty string",
@@ -1075,7 +1258,7 @@ impl CapabilitiesService {
         if bound_registration_id.is_some_and(|bound| bound != view.registration_id) {
             return Err(CapabilityError::not_found("request was not found"));
         }
-        let grants = self.grants_for(&caller.caller_id, &view.registration_id)?;
+        let grants = self.grants_for(caller, &view.registration_id)?;
         if !grants.any() {
             return Err(CapabilityError::not_found("request was not found"));
         }
@@ -1126,7 +1309,7 @@ impl CapabilitiesService {
         bound_registration_id: Option<&str>,
         execution_id: &str,
     ) -> Result<Value, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         if execution_id.trim().is_empty() {
             return Err(CapabilityError::invalid_argument(
                 "executionId must be a non-empty string",
@@ -1149,7 +1332,7 @@ impl CapabilitiesService {
         if bound_registration_id.is_some_and(|bound| bound != snapshot.registration_id) {
             return Err(CapabilityError::not_found("execution was not found"));
         }
-        let grants = self.grants_for(&caller.caller_id, &snapshot.registration_id)?;
+        let grants = self.grants_for(caller, &snapshot.registration_id)?;
         if !grants.any() {
             return Err(CapabilityError::not_found("execution was not found"));
         }
@@ -1160,11 +1343,7 @@ impl CapabilitiesService {
             let owner = self
                 .tasks
                 .request_principal(&snapshot.request_id)?
-                .map(|principal| {
-                    principal.principal_type == RequestPrincipalType::ExternalCaller
-                        && principal.principal_id == caller.caller_id
-                })
-                .unwrap_or(false);
+                .is_some_and(|principal| principal == caller_principal(caller));
             if owner {
                 return Ok(());
             }
@@ -1212,7 +1391,7 @@ impl CapabilitiesService {
         bound_registration_id: Option<&str>,
         execution_id: &str,
     ) -> Result<Value, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         if execution_id.trim().is_empty() {
             return Err(CapabilityError::invalid_argument(
                 "executionId must be a non-empty string",
@@ -1224,7 +1403,7 @@ impl CapabilitiesService {
         if bound_registration_id.is_some_and(|bound| bound != snapshot.registration_id) {
             return Err(CapabilityError::not_found("execution was not found"));
         }
-        let grants = self.grants_for(&caller.caller_id, &snapshot.registration_id)?;
+        let grants = self.grants_for(caller, &snapshot.registration_id)?;
         if !grants.any() {
             return Err(CapabilityError::not_found("execution was not found"));
         }
@@ -1281,7 +1460,7 @@ impl CapabilitiesService {
         execution_id: &str,
         cursor: Option<&str>,
     ) -> Result<Value, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         if execution_id.trim().is_empty() {
             return Err(CapabilityError::invalid_argument(
                 "executionId must be a non-empty string",
@@ -1369,7 +1548,7 @@ impl CapabilitiesService {
         execution_id: &str,
         cursor: Option<&str>,
     ) -> Result<Value, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         if execution_id.trim().is_empty() {
             return Err(CapabilityError::invalid_argument(
                 "executionId must be a non-empty string",
@@ -1563,14 +1742,14 @@ impl CapabilitiesService {
         caller: &CapabilityCaller,
         registration_id: &str,
     ) -> Result<Value, CapabilityError> {
-        self.ensure_caller_active(&caller.caller_id)?;
+        self.ensure_caller_active(caller)?;
         let registration = self.live_registration(registration_id)?;
         if row_text(&registration, "kind") != "service" {
             return Err(CapabilityError::not_found(
                 "service registration was not found",
             ));
         }
-        let grants = self.grants_for(&caller.caller_id, registration_id)?;
+        let grants = self.grants_for(caller, registration_id)?;
         if !grants.any() {
             return Err(CapabilityError::not_found(
                 "service registration was not found",
@@ -1638,6 +1817,32 @@ impl CapabilitiesService {
         execution_id: &str,
         callback: WatchCallback,
     ) -> Result<WatchHandle, CapabilityError> {
+        let active = self.db.read_json(
+            "SELECT name FROM external_callers WHERE id = ?1 AND enabled = 1",
+            &[&caller_id],
+        )?;
+        let Some(row) = active.first() else {
+            return Err(CapabilityError::unauthorized(
+                "external caller is unavailable",
+            ));
+        };
+        let caller = CapabilityCaller {
+            caller_id: caller_id.to_string(),
+            name: row_text(row, "name"),
+            entry_type: GatewayEntryType::HttpApi,
+            principal_type: PrincipalType::ExternalCaller,
+        };
+        self.watch_execution_for(&caller, mount_id, execution_id, callback)
+    }
+
+    /// Plugin bridge `watchExecution` subscription entry (PMSP §28.3).
+    pub fn watch_execution_for(
+        &self,
+        caller: &CapabilityCaller,
+        mount_id: &str,
+        execution_id: &str,
+        callback: WatchCallback,
+    ) -> Result<WatchHandle, CapabilityError> {
         if mount_id.trim().is_empty() {
             return Err(CapabilityError::invalid_argument(
                 "mountId must be a non-empty string",
@@ -1648,19 +1853,13 @@ impl CapabilitiesService {
                 "executionId must be a non-empty string",
             ));
         }
-        self.ensure_caller_active_for(caller_id)?;
-        let caller = WatchCaller::new(
-            mount_id,
-            Principal::new(
-                RequestPrincipalType::ExternalCaller,
-                caller_id.to_string(),
-            ),
-        );
+        self.ensure_caller_active(caller)?;
+        let watch_caller = WatchCaller::new(mount_id, caller_principal(caller));
         self.mounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(mount_id.to_string());
-        let handle = match self.watch.subscribe(caller, execution_id, callback) {
+        let handle = match self.watch.subscribe(watch_caller, execution_id, callback) {
             Ok(handle) => handle,
             Err(error) => {
                 self.release_if_empty(mount_id);
@@ -1686,10 +1885,6 @@ impl CapabilitiesService {
                 Err(error.into())
             }
         }
-    }
-
-    fn ensure_caller_active_for(&self, caller_id: &str) -> Result<(), CapabilityError> {
-        self.ensure_caller_active(caller_id).map(|_| ())
     }
 
     fn release_if_empty(&self, mount_id: &str) {

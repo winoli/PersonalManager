@@ -5,6 +5,7 @@ const listenMock = vi.hoisted(() => vi.fn())
 const clientMocks = vi.hoisted(() => ({
   abortPluginAiStream: vi.fn(),
   applyConfigImport: vi.fn(),
+  cancelPluginCapabilityRequest: vi.fn(),
   cancelQueuedRequest: vi.fn(),
   createAiModelRoute: vi.fn(),
   createAiProvider: vi.fn(),
@@ -34,6 +35,13 @@ const clientMocks = vi.hoisted(() => ({
   getGatewayStatus: vi.fn(),
   getGatewayUsageSummary: vi.fn(),
   getNotificationDeliveries: vi.fn(),
+  getPluginCapabilityArtifacts: vi.fn(),
+  getPluginCapabilityExecution: vi.fn(),
+  getPluginCapabilityExecutionResult: vi.fn(),
+  getPluginCapabilityRequest: vi.fn(),
+  getPluginCapabilityServiceDependency: vi.fn(),
+  getPluginCapabilityServiceStatus: vi.fn(),
+  getPluginCapabilityTaskStatus: vi.fn(),
   getPluginKv: vi.fn(),
   getQuietHours: vi.fn(),
   getRequestDetail: vi.fn(),
@@ -52,6 +60,7 @@ const clientMocks = vi.hoisted(() => ({
   listExternalCallers: vi.fn(),
   listNotificationChannels: vi.fn(),
   listNotificationRoutes: vi.fn(),
+  listPluginCapabilityTargets: vi.fn(),
   listPluginKvKeys: vi.fn(),
   openPluginExternalUrl: vi.fn(),
   pluginAiChat: vi.fn(),
@@ -61,6 +70,7 @@ const clientMocks = vi.hoisted(() => ({
   previewConfigImport: vi.fn(),
   previewTaskSchedule: vi.fn(),
   registerPackage: vi.fn(),
+  restartPluginCapabilityService: vi.fn(),
   restartService: vi.fn(),
   revokeExternalCallerToken: vi.fn(),
   rotateExternalCallerToken: vi.fn(),
@@ -72,11 +82,15 @@ const clientMocks = vi.hoisted(() => ({
   resolvePluginMedia: vi.fn(),
   resolvePluginMediaArtifact: vi.fn(),
   revealPluginPath: vi.fn(),
+  runPluginCapabilityTask: vi.fn(),
   sendPluginNotification: vi.fn(),
   setPluginKv: vi.fn(),
   setTaskScheduleEnabled: vi.fn(),
+  startPluginCapabilityService: vi.fn(),
   startService: vi.fn(),
   stopExecution: vi.fn(),
+  stopPluginCapabilityExecution: vi.fn(),
+  stopPluginCapabilityService: vi.fn(),
   stopService: vi.fn(),
   stopTaskExecutions: vi.fn(),
   tailRunLog: vi.fn(),
@@ -809,6 +823,67 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
     expect(clientMocks.pluginAiChatStream).toHaveBeenCalledWith('reg-1', request)
     await expect(port.abortPluginAiStream!('reg-1', 'pm-ai-1')).resolves.toBeUndefined()
     expect(clientMocks.abortPluginAiStream).toHaveBeenCalledWith('reg-1', 'pm-ai-1')
+  })
+
+  it('window.pm 的 capabilities.* 方法调用对应 client 函数并原样透传', async () => {
+    const port = createPagesClientPort()
+    const target = {
+      registrationId: 'task-1',
+      manifestId: 'home.test.task',
+      name: 'Task',
+      kind: 'task',
+      status: 'available',
+      grants: { read: true, trigger: true, stop: false },
+    }
+    const receipt = { requestId: 'req-1', outcome: 'started', executionId: 'exec-1' }
+    const request = { requestId: 'req-1', registrationId: 'task-1', status: 'started', createdAt: 't', updatedAt: 't' }
+    const execution = { executionId: 'exec-1', revision: 1, status: 'running' }
+    const resultPage = { executionId: 'exec-1', runId: 'run-1', items: [], nextCursor: null, truncated: false }
+    const service = { registrationId: 'svc-1', state: 'ready' }
+    const dependency = { manifestId: 'home.test.svc', state: 'unbound', registrationId: null, version: null, sessionId: null, url: null }
+    clientMocks.listPluginCapabilityTargets.mockResolvedValue([target])
+    clientMocks.getPluginCapabilityTaskStatus.mockResolvedValue(target)
+    clientMocks.runPluginCapabilityTask.mockResolvedValue(receipt)
+    clientMocks.getPluginCapabilityRequest.mockResolvedValue(request)
+    clientMocks.cancelPluginCapabilityRequest.mockResolvedValue(request)
+    clientMocks.getPluginCapabilityExecution.mockResolvedValue(execution)
+    clientMocks.getPluginCapabilityExecutionResult.mockResolvedValue(resultPage)
+    clientMocks.getPluginCapabilityArtifacts.mockResolvedValue(resultPage)
+    clientMocks.stopPluginCapabilityExecution.mockResolvedValue(undefined)
+    clientMocks.getPluginCapabilityServiceStatus.mockResolvedValue(service)
+    clientMocks.getPluginCapabilityServiceDependency.mockResolvedValue(dependency)
+    clientMocks.startPluginCapabilityService.mockResolvedValue(undefined)
+    clientMocks.restartPluginCapabilityService.mockResolvedValue(undefined)
+    clientMocks.stopPluginCapabilityService.mockResolvedValue(undefined)
+
+    await expect(port.listPluginCapabilityTargets!('reg-1')).resolves.toEqual([target])
+    expect(clientMocks.listPluginCapabilityTargets).toHaveBeenCalledWith('reg-1')
+    await expect(port.getPluginCapabilityTaskStatus!('reg-1', 'task-1')).resolves.toEqual(target)
+    expect(clientMocks.getPluginCapabilityTaskStatus).toHaveBeenCalledWith('reg-1', 'task-1')
+    await expect(port.runPluginCapabilityTask!('reg-1', 'task-1', { a: 1 }, 'key-1')).resolves.toEqual(receipt)
+    expect(clientMocks.runPluginCapabilityTask).toHaveBeenCalledWith('reg-1', 'task-1', { a: 1 }, 'key-1')
+    await expect(port.getPluginCapabilityRequest!('reg-1', 'req-1')).resolves.toEqual(request)
+    expect(clientMocks.getPluginCapabilityRequest).toHaveBeenCalledWith('reg-1', 'req-1')
+    await expect(port.cancelPluginCapabilityRequest!('reg-1', 'req-1')).resolves.toEqual(request)
+    expect(clientMocks.cancelPluginCapabilityRequest).toHaveBeenCalledWith('reg-1', 'req-1')
+    await expect(port.getPluginCapabilityExecution!('reg-1', 'exec-1')).resolves.toEqual(execution)
+    expect(clientMocks.getPluginCapabilityExecution).toHaveBeenCalledWith('reg-1', 'exec-1')
+    await expect(port.getPluginCapabilityExecutionResult!('reg-1', 'exec-1', 'cur')).resolves.toEqual(resultPage)
+    expect(clientMocks.getPluginCapabilityExecutionResult).toHaveBeenCalledWith('reg-1', 'exec-1', 'cur')
+    await expect(port.getPluginCapabilityArtifacts!('reg-1', 'exec-1')).resolves.toEqual(resultPage)
+    expect(clientMocks.getPluginCapabilityArtifacts).toHaveBeenCalledWith('reg-1', 'exec-1', undefined)
+    await expect(port.stopPluginCapabilityExecution!('reg-1', 'exec-1')).resolves.toBeUndefined()
+    expect(clientMocks.stopPluginCapabilityExecution).toHaveBeenCalledWith('reg-1', 'exec-1')
+    await expect(port.getPluginCapabilityServiceStatus!('reg-1', 'svc-1')).resolves.toEqual(service)
+    expect(clientMocks.getPluginCapabilityServiceStatus).toHaveBeenCalledWith('reg-1', 'svc-1')
+    await expect(port.getPluginCapabilityServiceDependency!('reg-1', 'home.test.svc')).resolves.toEqual(dependency)
+    expect(clientMocks.getPluginCapabilityServiceDependency).toHaveBeenCalledWith('reg-1', 'home.test.svc')
+    await expect(port.startPluginCapabilityService!('reg-1', 'svc-1')).resolves.toBeUndefined()
+    expect(clientMocks.startPluginCapabilityService).toHaveBeenCalledWith('reg-1', 'svc-1')
+    await expect(port.restartPluginCapabilityService!('reg-1', 'svc-1')).resolves.toBeUndefined()
+    expect(clientMocks.restartPluginCapabilityService).toHaveBeenCalledWith('reg-1', 'svc-1')
+    await expect(port.stopPluginCapabilityService!('reg-1', 'svc-1')).resolves.toBeUndefined()
+    expect(clientMocks.stopPluginCapabilityService).toHaveBeenCalledWith('reg-1', 'svc-1')
   })
 })
 

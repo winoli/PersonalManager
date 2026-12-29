@@ -9,6 +9,7 @@ import {
   archiveRegistration,
   bindPluginService,
   cancelPluginAction,
+  cancelPluginCapabilityRequest,
   cancelQueuedRequest,
   clearPluginKv,
   controlPluginService,
@@ -42,6 +43,13 @@ import {
   getGatewayUsageSummary,
   getNotificationDeliveries,
   getNotificationPage,
+  getPluginCapabilityArtifacts,
+  getPluginCapabilityExecution,
+  getPluginCapabilityExecutionResult,
+  getPluginCapabilityRequest,
+  getPluginCapabilityServiceDependency,
+  getPluginCapabilityServiceStatus,
+  getPluginCapabilityTaskStatus,
   getPluginContributions,
   getPluginKv,
   getPluginKvUsage,
@@ -66,6 +74,7 @@ import {
   listNotificationChannels,
   listNotificationRoutes,
   listPluginActionRuns,
+  listPluginCapabilityTargets,
   listPluginKvKeys,
   listPluginServiceDependencies,
   markNotificationIdsRead,
@@ -80,10 +89,12 @@ import {
   previewTaskSchedule,
   registerPackage,
   reloadPlugin,
+  restartPluginCapabilityService,
   restartService,
   revealPluginPath,
   revokeExternalCallerToken,
   rotateExternalCallerToken,
+  runPluginCapabilityTask,
   runTask,
   saveScriptAiPolicy,
   saveTaskSchedule,
@@ -102,9 +113,12 @@ import {
   setTaskScheduleEnabled,
   startGateway,
   startPluginAction,
+  startPluginCapabilityService,
   startService,
   stopExecution,
   stopGateway,
+  stopPluginCapabilityExecution,
+  stopPluginCapabilityService,
   stopService,
   stopTaskExecutions,
   tailRunLog,
@@ -889,6 +903,87 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('abort_plugin_ai_stream', {
       registrationId: 'plugin-1',
       streamId: 'pm-ai-1',
+    })
+
+    await listPluginCapabilityTargets('plugin-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('list_plugin_capability_targets', {
+      registrationId: 'plugin-1',
+    })
+    await getPluginCapabilityTaskStatus('plugin-1', 'task-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_capability_task_status', {
+      registrationId: 'plugin-1',
+      targetRegistrationId: 'task-1',
+    })
+    await runPluginCapabilityTask('plugin-1', 'task-1', { message: 'hi' }, 'key-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('run_plugin_capability_task', {
+      registrationId: 'plugin-1',
+      targetRegistrationId: 'task-1',
+      inputs: { message: 'hi' },
+      idempotencyKey: 'key-1',
+    })
+    await runPluginCapabilityTask('plugin-1', 'task-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('run_plugin_capability_task', {
+      registrationId: 'plugin-1',
+      targetRegistrationId: 'task-1',
+      inputs: null,
+      idempotencyKey: null,
+    })
+    await getPluginCapabilityRequest('plugin-1', 'req-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_capability_request', {
+      registrationId: 'plugin-1',
+      requestId: 'req-1',
+    })
+    await cancelPluginCapabilityRequest('plugin-1', 'req-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('cancel_plugin_capability_request', {
+      registrationId: 'plugin-1',
+      requestId: 'req-1',
+    })
+    await getPluginCapabilityExecution('plugin-1', 'exec-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_capability_execution', {
+      registrationId: 'plugin-1',
+      executionId: 'exec-1',
+    })
+    await getPluginCapabilityExecutionResult('plugin-1', 'exec-1', 'cursor-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_capability_execution_result', {
+      registrationId: 'plugin-1',
+      executionId: 'exec-1',
+      cursor: 'cursor-1',
+    })
+    await getPluginCapabilityArtifacts('plugin-1', 'exec-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_capability_artifacts', {
+      registrationId: 'plugin-1',
+      executionId: 'exec-1',
+      cursor: null,
+    })
+    await stopPluginCapabilityExecution('plugin-1', 'exec-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('stop_plugin_capability_execution', {
+      registrationId: 'plugin-1',
+      executionId: 'exec-1',
+    })
+    await getPluginCapabilityServiceStatus('plugin-1', 'service-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_capability_service_status', {
+      registrationId: 'plugin-1',
+      targetRegistrationId: 'service-1',
+    })
+    await getPluginCapabilityServiceDependency('plugin-1', 'home.example.svc')
+    expect(invokeMock).toHaveBeenLastCalledWith('get_plugin_capability_service_dependency', {
+      registrationId: 'plugin-1',
+      manifestId: 'home.example.svc',
+    })
+    await startPluginCapabilityService('plugin-1', 'service-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('start_plugin_capability_service', {
+      registrationId: 'plugin-1',
+      targetRegistrationId: 'service-1',
+    })
+    await restartPluginCapabilityService('plugin-1', 'service-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('restart_plugin_capability_service', {
+      registrationId: 'plugin-1',
+      targetRegistrationId: 'service-1',
+    })
+    await stopPluginCapabilityService('plugin-1', 'service-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('stop_plugin_capability_service', {
+      registrationId: 'plugin-1',
+      targetRegistrationId: 'service-1',
     })
 
     await getPluginKvUsage('plugin-1')

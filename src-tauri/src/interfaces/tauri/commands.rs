@@ -15,8 +15,11 @@ use crate::application::ai_gateway::{
     AiGateway, AiGatewayError, AiGatewayErrorCode, AiProviderInput, AiProviderView,
     CallerScriptPermission, CallerScriptPermissionInput, CreatedExternalCaller,
     ExternalCallerInput, ExternalCallerView, GatewayAuditQuery, GatewayAuditRecord,
-    GatewaySettings, GatewayStatus, GatewayUsageSummary, ModelRouteInput, ModelRouteView,
-    PrincipalType, ProviderTestResult, ProxyResponse, ScriptAiPolicy,
+    GatewayCapability, GatewaySettings, GatewayStatus, GatewayUsageSummary, ModelRouteInput,
+    ModelRouteView, PrincipalType, ProviderTestResult, ProxyResponse, ScriptAiPolicy,
+};
+use crate::application::capabilities::{
+    CapabilityCaller, CapabilityError, CapabilityErrorCode, CapabilityTarget, TaskRunReceipt,
 };
 use crate::application::config_service::{
     ConfigError, ConfigErrorCode, ConfigImportApplyRequest, ConfigImportPreview, ConfigImportResult,
@@ -418,6 +421,41 @@ fn plugin_error_code_str(code: PluginErrorCode) -> String {
         PluginErrorCode::Unavailable => "unavailable".to_string(),
         PluginErrorCode::Storage => "storage".to_string(),
         PluginErrorCode::Kv(code) => format!("{code:?}"),
+    }
+}
+
+impl From<CapabilityError> for IpcError {
+    fn from(error: CapabilityError) -> Self {
+        let (code, detail, retryable) = match error.code {
+            CapabilityErrorCode::Unauthorized | CapabilityErrorCode::Forbidden => {
+                (IpcErrorCode::Forbidden, "forbidden", false)
+            }
+            CapabilityErrorCode::AclDenied => (IpcErrorCode::Forbidden, "acl_denied", false),
+            CapabilityErrorCode::InvalidArgument => {
+                (IpcErrorCode::Validation, "invalid_argument", false)
+            }
+            CapabilityErrorCode::NotFound => (IpcErrorCode::NotFound, "not_found", false),
+            CapabilityErrorCode::Conflict => (IpcErrorCode::Conflict, "conflict", false),
+            CapabilityErrorCode::NotReady => (IpcErrorCode::Conflict, "not_ready", false),
+            CapabilityErrorCode::HistoryGone => (IpcErrorCode::NotFound, "history_gone", false),
+            CapabilityErrorCode::RateLimited => {
+                (IpcErrorCode::QuotaExceeded, "quota_exceeded", true)
+            }
+            CapabilityErrorCode::ConcurrencyLimit => {
+                (IpcErrorCode::Conflict, "concurrency_limit", false)
+            }
+            CapabilityErrorCode::Unavailable => (
+                IpcErrorCode::Unavailable,
+                "gateway_unavailable",
+                false,
+            ),
+            CapabilityErrorCode::Internal => {
+                (IpcErrorCode::Internal, "internal_error", false)
+            }
+        };
+        Self::new(code, error.message)
+            .with_detail(detail)
+            .retryable(retryable)
     }
 }
 
@@ -1126,6 +1164,18 @@ fn plugin_ai_proxy_error(response: &ProxyResponse) -> IpcError {
         },
     };
     IpcError::new(ipc_code, message).with_detail(detail)
+}
+
+/// `window.pm.capabilities.serviceDependency` DTO (PMSP §6.2 / §29).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginServiceDependency {
+    pub manifest_id: String,
+    pub state: String,
+    pub registration_id: Option<String>,
+    pub version: Option<String>,
+    pub session_id: Option<String>,
+    pub url: Option<String>,
 }
 
 const MAX_EXTERNAL_URL_CHARS: usize = 2048;
@@ -2397,6 +2447,241 @@ impl AppState {
         Ok(())
     }
 
+    // -- window.pm capabilities facade (PMSP §6.2 / doc/03 §28–§30) --------
+
+    fn plugin_capability_caller(&self, registration_id: &str) -> Result<CapabilityCaller, IpcError> {
+        self.lifecycle
+            .capabilities()
+            .plugin_caller(registration_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn list_plugin_capability_targets(
+        &self,
+        registration_id: &str,
+    ) -> Result<Vec<CapabilityTarget>, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .targets(&caller)
+            .map_err(IpcError::from)
+    }
+
+    pub fn get_plugin_capability_task_status(
+        &self,
+        registration_id: &str,
+        target_registration_id: &str,
+    ) -> Result<CapabilityTarget, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .task_status(&caller, target_registration_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn run_plugin_capability_task(
+        &self,
+        registration_id: &str,
+        target_registration_id: &str,
+        inputs: Option<Map<String, Value>>,
+        idempotency_key: Option<&str>,
+    ) -> Result<TaskRunReceipt, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .run_task(&caller, target_registration_id, inputs, idempotency_key)
+            .map_err(IpcError::from)
+    }
+
+    pub fn get_plugin_capability_request(
+        &self,
+        registration_id: &str,
+        request_id: &str,
+    ) -> Result<Value, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .get_request(&caller, request_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn cancel_plugin_capability_request(
+        &self,
+        registration_id: &str,
+        request_id: &str,
+    ) -> Result<Value, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .cancel_request(&caller, request_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn get_plugin_capability_execution(
+        &self,
+        registration_id: &str,
+        execution_id: &str,
+    ) -> Result<Value, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .get_execution(&caller, execution_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn get_plugin_capability_execution_result(
+        &self,
+        registration_id: &str,
+        execution_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<Value, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .get_execution_result(&caller, execution_id, cursor)
+            .map_err(IpcError::from)
+    }
+
+    pub fn get_plugin_capability_artifacts(
+        &self,
+        registration_id: &str,
+        execution_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<Value, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .get_artifacts(&caller, execution_id, cursor)
+            .map_err(IpcError::from)
+    }
+
+    pub fn stop_plugin_capability_execution(
+        &self,
+        registration_id: &str,
+        execution_id: &str,
+    ) -> Result<(), IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .stop_execution(&caller, execution_id)
+            .map_err(IpcError::from)?;
+        Ok(())
+    }
+
+    pub fn get_plugin_capability_service_status(
+        &self,
+        registration_id: &str,
+        target_registration_id: &str,
+    ) -> Result<Value, IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .service_status(&caller, target_registration_id)
+            .map_err(IpcError::from)
+    }
+
+    pub fn get_plugin_capability_service_dependency(
+        &self,
+        registration_id: &str,
+        manifest_id: &str,
+    ) -> Result<PluginServiceDependency, IpcError> {
+        let capabilities = self.lifecycle.capabilities();
+        let caller = capabilities
+            .plugin_caller(registration_id)
+            .map_err(IpcError::from)?;
+        if manifest_id.trim().is_empty() {
+            return Err(plugin_bridge_invalid_argument(
+                "manifestId must be a non-empty string",
+            ));
+        }
+        let db = self.lifecycle.database();
+        let services = self.lifecycle.service_service();
+        let view = PluginHostService::new(&db)
+            .service_dependency_view(registration_id, manifest_id, Some(&services))
+            .map_err(|error| {
+                if error.code == PluginErrorCode::ServiceDependencyNotDeclared {
+                    plugin_bridge_invalid_argument(
+                        "service dependency is not declared by this plugin",
+                    )
+                } else {
+                    IpcError::from(error)
+                }
+            })?;
+        let can_read = match &view.service_registration_id {
+            Some(service_registration_id) => capabilities
+                .ai_gateway()
+                .has_script_permission(
+                    PrincipalType::Plugin,
+                    &caller.caller_id,
+                    service_registration_id,
+                    GatewayCapability::Read,
+                )
+                .map_err(IpcError::from)?,
+            None => false,
+        };
+        if !can_read || view.service_registration_id.is_none() {
+            return Ok(PluginServiceDependency {
+                manifest_id: manifest_id.to_string(),
+                state: "unbound".to_string(),
+                registration_id: None,
+                version: None,
+                session_id: None,
+                url: None,
+            });
+        }
+        let state = match serde_json::to_value(view.state) {
+            Ok(Value::String(state)) => state,
+            _ => "unbound".to_string(),
+        };
+        Ok(PluginServiceDependency {
+            manifest_id: view.service_manifest_id,
+            state,
+            registration_id: view.service_registration_id,
+            version: view.service_version,
+            session_id: view.session_id,
+            url: view.url,
+        })
+    }
+
+    pub fn start_plugin_capability_service(
+        &self,
+        registration_id: &str,
+        target_registration_id: &str,
+    ) -> Result<(), IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .service_start(&caller, target_registration_id)
+            .map_err(IpcError::from)?;
+        Ok(())
+    }
+
+    pub fn restart_plugin_capability_service(
+        &self,
+        registration_id: &str,
+        target_registration_id: &str,
+    ) -> Result<(), IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .service_restart(&caller, target_registration_id)
+            .map_err(IpcError::from)?;
+        Ok(())
+    }
+
+    pub fn stop_plugin_capability_service(
+        &self,
+        registration_id: &str,
+        target_registration_id: &str,
+    ) -> Result<(), IpcError> {
+        let caller = self.plugin_capability_caller(registration_id)?;
+        self.lifecycle
+            .capabilities()
+            .service_stop(&caller, target_registration_id)
+            .map_err(IpcError::from)?;
+        Ok(())
+    }
+
     pub fn get_plugin_theme_catalog(&self) -> Result<PluginThemeCatalog, IpcError> {
         let db = self.lifecycle.database();
         PluginHostService::new(&db)
@@ -3645,6 +3930,186 @@ pub async fn abort_plugin_ai_stream(
 ) -> Result<(), IpcError> {
     run_blocking(state, move |app| {
         app.abort_plugin_ai_stream(&registration_id, &stream_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_plugin_capability_targets(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<Vec<CapabilityTarget>, IpcError> {
+    run_blocking(state, move |app| {
+        app.list_plugin_capability_targets(&registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_plugin_capability_task_status(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    target_registration_id: String,
+) -> Result<CapabilityTarget, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_capability_task_status(&registration_id, &target_registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn run_plugin_capability_task(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    target_registration_id: String,
+    inputs: Option<Map<String, Value>>,
+    idempotency_key: Option<String>,
+) -> Result<TaskRunReceipt, IpcError> {
+    run_blocking(state, move |app| {
+        app.run_plugin_capability_task(
+            &registration_id,
+            &target_registration_id,
+            inputs,
+            idempotency_key.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_plugin_capability_request(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    request_id: String,
+) -> Result<Value, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_capability_request(&registration_id, &request_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_plugin_capability_request(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    request_id: String,
+) -> Result<Value, IpcError> {
+    run_blocking(state, move |app| {
+        app.cancel_plugin_capability_request(&registration_id, &request_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_plugin_capability_execution(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    execution_id: String,
+) -> Result<Value, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_capability_execution(&registration_id, &execution_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_plugin_capability_execution_result(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    execution_id: String,
+    cursor: Option<String>,
+) -> Result<Value, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_capability_execution_result(
+            &registration_id,
+            &execution_id,
+            cursor.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_plugin_capability_artifacts(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    execution_id: String,
+    cursor: Option<String>,
+) -> Result<Value, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_capability_artifacts(&registration_id, &execution_id, cursor.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stop_plugin_capability_execution(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    execution_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.stop_plugin_capability_execution(&registration_id, &execution_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_plugin_capability_service_status(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    target_registration_id: String,
+) -> Result<Value, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_capability_service_status(&registration_id, &target_registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_plugin_capability_service_dependency(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    manifest_id: String,
+) -> Result<PluginServiceDependency, IpcError> {
+    run_blocking(state, move |app| {
+        app.get_plugin_capability_service_dependency(&registration_id, &manifest_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn start_plugin_capability_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    target_registration_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.start_plugin_capability_service(&registration_id, &target_registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn restart_plugin_capability_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    target_registration_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.restart_plugin_capability_service(&registration_id, &target_registration_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stop_plugin_capability_service(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    target_registration_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.stop_plugin_capability_service(&registration_id, &target_registration_id)
     })
     .await
 }
@@ -8275,5 +8740,373 @@ mod tests {
             .unwrap_err();
         assert_eq!(invalid_abort.code, IpcErrorCode::Validation);
         assert_eq!(invalid_abort.detail.as_deref(), Some("invalid_argument"));
+    }
+
+    fn grant_plugin_target(
+        env: &TestEnv,
+        plugin_registration_id: &str,
+        target_registration_id: &str,
+        read: bool,
+        trigger: bool,
+        stop: bool,
+    ) {
+        env.app
+            .set_caller_script_permission(CallerScriptPermissionInput {
+                principal_type: PrincipalType::Plugin,
+                principal_id: plugin_registration_id.to_string(),
+                registration_id: target_registration_id.to_string(),
+                read,
+                trigger,
+                stop,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn plugin_capability_commands_enforce_permission_and_task_acl() {
+        let env = TestEnv::new("plugin-cap-task");
+        let (_no_cap_pkg, no_capability) =
+            bridge_plugin_fixture(&env, "cap-no-perm", &["storage"]);
+        let denied_list = env
+            .app
+            .list_plugin_capability_targets(&no_capability)
+            .unwrap_err();
+        assert_eq!(denied_list.code, IpcErrorCode::Forbidden);
+        assert_eq!(denied_list.detail.as_deref(), Some("forbidden"));
+
+        let (_pkg, plugin_id) = bridge_plugin_fixture(&env, "cap-task", &["capabilities"]);
+        let task_pkg = TempPackage::task("cap-target");
+        let (task_registration, task_definition) =
+            env.register_task(&task_pkg, OverlapPolicy::QueueOne);
+
+        assert!(env
+            .app
+            .list_plugin_capability_targets(&plugin_id)
+            .unwrap()
+            .is_empty());
+        let acl_denied = env
+            .app
+            .get_plugin_capability_task_status(&plugin_id, &task_registration)
+            .unwrap_err();
+        assert_eq!(acl_denied.code, IpcErrorCode::Forbidden);
+        assert_eq!(acl_denied.detail.as_deref(), Some("acl_denied"));
+        let run_denied = env
+            .app
+            .run_plugin_capability_task(&plugin_id, &task_registration, None, None)
+            .unwrap_err();
+        assert_eq!(run_denied.code, IpcErrorCode::Forbidden);
+        assert_eq!(run_denied.detail.as_deref(), Some("acl_denied"));
+
+        grant_plugin_target(&env, &plugin_id, &task_registration, true, true, true);
+        let targets = env
+            .app
+            .list_plugin_capability_targets(&plugin_id)
+            .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].registration_id, task_registration);
+        assert_eq!(targets[0].kind, "task");
+        assert!(targets[0].grants.read && targets[0].grants.trigger && targets[0].grants.stop);
+        let status = env
+            .app
+            .get_plugin_capability_task_status(&plugin_id, &task_registration)
+            .unwrap();
+        assert_eq!(status.registration_id, task_registration);
+
+        env.executor.set_behavior(
+            &task_definition,
+            TaskBehavior::WaitCancel {
+                started: std::sync::mpsc::channel().0,
+            },
+        );
+        let receipt = env
+            .app
+            .run_plugin_capability_task(&plugin_id, &task_registration, None, Some("idem-1"))
+            .unwrap();
+        assert_eq!(receipt.outcome, "started");
+        let execution_id = receipt.execution_id.clone().expect("execution id");
+        let request_row = env
+            .app
+            .lifecycle()
+            .database()
+            .read_json(
+                "SELECT principal_type, principal_id, trigger_type
+                 FROM task_requests WHERE id = ?1",
+                &[&receipt.request_id],
+            )
+            .unwrap();
+        assert_eq!(request_row[0]["principal_type"], json!("plugin"));
+        assert_eq!(request_row[0]["principal_id"], json!(plugin_id));
+        assert_eq!(request_row[0]["trigger_type"], json!("plugin"));
+
+        let request = env
+            .app
+            .get_plugin_capability_request(&plugin_id, &receipt.request_id)
+            .unwrap();
+        assert_eq!(request["requestId"], json!(receipt.request_id));
+        assert_eq!(request["status"], json!("started"));
+        let execution = env
+            .app
+            .get_plugin_capability_execution(&plugin_id, &execution_id)
+            .unwrap();
+        assert_eq!(execution["executionId"], json!(execution_id));
+        assert!(execution["revision"].as_u64().is_some());
+        assert!(matches!(
+            execution["status"].as_str(),
+            Some("starting") | Some("running")
+        ));
+
+        let not_ready = env
+            .app
+            .get_plugin_capability_execution_result(&plugin_id, &execution_id, None)
+            .unwrap_err();
+        assert_eq!(not_ready.code, IpcErrorCode::Conflict);
+        assert_eq!(not_ready.detail.as_deref(), Some("not_ready"));
+        let artifacts_not_ready = env
+            .app
+            .get_plugin_capability_artifacts(&plugin_id, &execution_id, None)
+            .unwrap_err();
+        assert_eq!(artifacts_not_ready.code, IpcErrorCode::Conflict);
+        assert_eq!(artifacts_not_ready.detail.as_deref(), Some("not_ready"));
+
+        env.app
+            .stop_plugin_capability_execution(&plugin_id, &execution_id)
+            .unwrap();
+        wait_until("capability execution reaches terminal state", || {
+            let execution = env
+                .app
+                .get_plugin_capability_execution(&plugin_id, &execution_id)
+                .ok()?;
+            matches!(
+                execution["status"].as_str(),
+                Some("succeeded") | Some("failed") | Some("timed_out")
+                    | Some("cancelled") | Some("interrupted")
+            )
+            .then_some(())
+        });
+        let results = env
+            .app
+            .get_plugin_capability_execution_result(&plugin_id, &execution_id, None)
+            .unwrap();
+        assert_eq!(results["executionId"], json!(execution_id));
+        assert_eq!(results["items"], json!([]));
+        assert_eq!(results["nextCursor"], Value::Null);
+        assert_eq!(results["truncated"], json!(false));
+        let artifacts = env
+            .app
+            .get_plugin_capability_artifacts(&plugin_id, &execution_id, None)
+            .unwrap();
+        assert_eq!(artifacts["executionId"], json!(execution_id));
+        assert_eq!(artifacts["items"], json!([]));
+
+        // Queued request cancellation through the same plugin principal.
+        env.executor.set_behavior(
+            &task_definition,
+            TaskBehavior::WaitCancel {
+                started: std::sync::mpsc::channel().0,
+            },
+        );
+        let active = env
+            .app
+            .run_plugin_capability_task(&plugin_id, &task_registration, None, Some("idem-2"))
+            .unwrap();
+        assert_eq!(active.outcome, "started");
+        let queued = env
+            .app
+            .run_plugin_capability_task(&plugin_id, &task_registration, None, Some("idem-3"))
+            .unwrap();
+        assert_eq!(queued.outcome, "queued");
+        let queued_view = env
+            .app
+            .get_plugin_capability_request(&plugin_id, &queued.request_id)
+            .unwrap();
+        assert_eq!(queued_view["status"], json!("queued"));
+        let cancelled = env
+            .app
+            .cancel_plugin_capability_request(&plugin_id, &queued.request_id)
+            .unwrap();
+        assert_eq!(cancelled["status"], json!("cancelled"));
+        let cancelled_again = env
+            .app
+            .cancel_plugin_capability_request(&plugin_id, &queued.request_id)
+            .unwrap();
+        assert_eq!(cancelled_again["status"], json!("cancelled"));
+        env.app
+            .stop_plugin_capability_execution(&plugin_id, &active.execution_id.unwrap())
+            .unwrap();
+
+        // Revoking the target ACL immediately hides and blocks the target.
+        grant_plugin_target(&env, &plugin_id, &task_registration, false, false, false);
+        assert!(env
+            .app
+            .list_plugin_capability_targets(&plugin_id)
+            .unwrap()
+            .is_empty());
+        let revoked = env
+            .app
+            .get_plugin_capability_task_status(&plugin_id, &task_registration)
+            .unwrap_err();
+        assert_eq!(revoked.code, IpcErrorCode::Forbidden);
+        assert_eq!(revoked.detail.as_deref(), Some("acl_denied"));
+    }
+
+    #[test]
+    fn plugin_capability_service_dependency_and_service_controls() {
+        let env = TestEnv::new("plugin-cap-service");
+        let service_pkg = TempPackage::service("cap-svc");
+        let service_registration = env.register_service(
+            &service_pkg,
+            ServicePolicy {
+                auto_start: false,
+                ..ServicePolicy::default()
+            },
+        );
+        let service_manifest_id = env
+            .app
+            .get_plugin_package_detail(&service_registration)
+            .unwrap()
+            .manifest_id;
+        let plugin_pkg = TempPackage::with_manifest(
+            "cap-svc-bridge",
+            json!({
+                "manifestVersion": 2,
+                "protocolVersion": "1.2",
+                "id": "pm.test.commands.cap-svc-bridge",
+                "name": "Capability Service Plugin",
+                "version": "1.0.0",
+                "kind": "plugin",
+                "permissions": ["actions", "capabilities"],
+                "serviceDependencies": [{"manifestId": service_manifest_id}],
+                "actions": [{
+                    "id": "act",
+                    "label": "Act",
+                    "executable": "./run.exe",
+                    "args": ["--fixture"],
+                    "workingDirectory": "."
+                }],
+                "contributions": {
+                    "sidebarPages": [{
+                        "id": "main",
+                        "title": "Main",
+                        "renderer": "declarative",
+                        "actionId": "act"
+                    }]
+                }
+            }),
+        );
+        let plugin_id = env
+            .app
+            .register_package(RegisterPackageRequest {
+                directory: plugin_pkg.root.to_string_lossy().into_owned(),
+                display_name: Some("Capability Service Plugin".to_string()),
+                trust_confirmed: true,
+                task_policy: None,
+                service_policy: None,
+            })
+            .unwrap()
+            .registration_id;
+
+        let undeclared = env
+            .app
+            .get_plugin_capability_service_dependency(&plugin_id, "other.service")
+            .unwrap_err();
+        assert_eq!(undeclared.code, IpcErrorCode::Validation);
+        assert_eq!(undeclared.detail.as_deref(), Some("invalid_argument"));
+        let unbound = env
+            .app
+            .get_plugin_capability_service_dependency(&plugin_id, &service_manifest_id)
+            .unwrap();
+        assert_eq!(unbound.state, "unbound");
+        assert!(unbound.registration_id.is_none() && unbound.version.is_none());
+        assert!(unbound.session_id.is_none() && unbound.url.is_none());
+
+        env.app
+            .bind_plugin_service(&plugin_id, &service_registration)
+            .unwrap();
+        // Bound but without target read ACL -> still unbound without leaking target.
+        let unread = env
+            .app
+            .get_plugin_capability_service_dependency(&plugin_id, &service_manifest_id)
+            .unwrap();
+        assert_eq!(unread.state, "unbound");
+        assert!(unread.registration_id.is_none());
+
+        grant_plugin_target(&env, &plugin_id, &service_registration, true, true, true);
+        let stopped = env
+            .app
+            .get_plugin_capability_service_dependency(&plugin_id, &service_manifest_id)
+            .unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.registration_id.as_deref(), Some(service_registration.as_str()));
+        assert_eq!(stopped.version.as_deref(), Some("1.0.0"));
+        let status = env
+            .app
+            .get_plugin_capability_service_status(&plugin_id, &service_registration)
+            .unwrap();
+        assert_eq!(status["registrationId"], json!(service_registration));
+        assert_eq!(status["state"], json!("stopped"));
+
+        env.app
+            .start_plugin_capability_service(&plugin_id, &service_registration)
+            .unwrap();
+        let process = wait_until("plugin capability service process launched", || {
+            let processes = env.factory.processes.lock().unwrap();
+            processes.last().cloned()
+        });
+        process.emit_ready("http://127.0.0.1:43222/");
+        let ready = wait_until("service dependency ready", || {
+            let view = env
+                .app
+                .get_plugin_capability_service_dependency(&plugin_id, &service_manifest_id)
+                .ok()?;
+            (view.state == "ready").then_some(view)
+        });
+        assert_eq!(
+            ready.url.as_deref(),
+            Some("http://127.0.0.1:43222/")
+        );
+        assert!(ready.session_id.is_some());
+
+        env.app
+            .restart_plugin_capability_service(&plugin_id, &service_registration)
+            .unwrap();
+        let next_process = wait_until("restarted capability service process launched", || {
+            let processes = env.factory.processes.lock().unwrap();
+            (processes.len() >= 2).then(|| processes.last().unwrap().clone())
+        });
+        next_process.emit_ready("http://127.0.0.1:43223/");
+        let ready_again = wait_until("restarted service dependency ready", || {
+            let view = env
+                .app
+                .get_plugin_capability_service_dependency(&plugin_id, &service_manifest_id)
+                .ok()?;
+            (view.url.as_deref() == Some("http://127.0.0.1:43223/")).then_some(view)
+        });
+        assert_eq!(ready_again.state, "ready");
+
+        env.app
+            .stop_plugin_capability_service(&plugin_id, &service_registration)
+            .unwrap();
+        wait_until("service dependency stopped", || {
+            let view = env
+                .app
+                .get_plugin_capability_service_dependency(&plugin_id, &service_manifest_id)
+                .ok()?;
+            (view.state == "stopped").then_some(())
+        });
+
+        // Missing trigger/read ACL blocks control and hides the bound target.
+        grant_plugin_target(&env, &plugin_id, &service_registration, false, false, false);
+        let denied_start = env
+            .app
+            .start_plugin_capability_service(&plugin_id, &service_registration)
+            .unwrap_err();
+        assert_eq!(denied_start.code, IpcErrorCode::Forbidden);
+        assert_eq!(denied_start.detail.as_deref(), Some("acl_denied"));
+        let hidden = env
+            .app
+            .get_plugin_capability_service_dependency(&plugin_id, &service_manifest_id)
+            .unwrap();
+        assert_eq!(hidden.state, "unbound");
+        assert!(hidden.registration_id.is_none());
     }
 }

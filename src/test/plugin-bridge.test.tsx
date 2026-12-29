@@ -189,15 +189,11 @@ describe('按帧绑定 MessageChannel 与 window.pm Bridge', () => {
       result: { exitCode: 0, uiBlocks: [] },
     })
 
-    for (const [id, method] of [
-      ['capability', 'capabilities.runTask'],
-    ] as const) {
-      channel.port1.receive({ type: 'pm:rpc', id, method, args: [] })
-      await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === id)).toBe(true))
-      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
-        error: { code: 'unsupported_capability', message: expect.stringContaining('尚未接入') },
-      })
-    }
+    channel.port1.receive({ type: 'pm:rpc', id: 'unknown', method: 'unknown.method', args: [] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'unknown')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'unknown')).toMatchObject({
+      error: { code: 'unsupported_capability', message: expect.stringContaining('尚未接入') },
+    })
   })
 
   it('撤权/卸载立即关闭私有端口并协作取消本帧动作，不再回写旧结果', async () => {
@@ -710,5 +706,357 @@ describe('ai.* 走真实受控命令（PMSP §27.3）', () => {
     await expect(bridge.rpc('ai.abortStream', [started.streamId])).rejects.toMatchObject({
       code: 'not_found',
     })
+  })
+})
+
+function executionSnapshot(overrides: Record<string, unknown> = {}) {
+  return {
+    requestId: 'req-1',
+    executionId: 'exec-1',
+    registrationId: 'task-1',
+    revision: 1,
+    status: 'running',
+    attempt: 1,
+    runId: 'run-1',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: null,
+    nextRetryAt: null,
+    exitCode: null,
+    stage: null,
+    progress: null,
+    ...overrides,
+  }
+}
+
+describe('capabilities.* 走真实受控命令（PMSP §27.3 / §28）', () => {
+  const target = {
+    registrationId: 'task-1',
+    manifestId: 'home.test.task',
+    name: 'Task',
+    kind: 'task',
+    status: 'available',
+    grants: { read: true, trigger: true, stop: true },
+  }
+
+  it('15 个方法经 port 透传参数与结果（void 方法 resolve null）', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['capabilities'] })
+    const request = {
+      requestId: 'req-1',
+      registrationId: 'task-1',
+      status: 'started',
+      createdAt: 't1',
+      updatedAt: 't2',
+    }
+    const resultPage = {
+      executionId: 'exec-1',
+      runId: 'run-1',
+      items: [],
+      nextCursor: null,
+      truncated: false,
+    }
+    port.listPluginCapabilityTargets = vi.fn().mockResolvedValue([target])
+    port.getPluginCapabilityTaskStatus = vi.fn().mockResolvedValue(target)
+    port.runPluginCapabilityTask = vi.fn().mockResolvedValue({
+      requestId: 'req-1',
+      outcome: 'started',
+      executionId: 'exec-1',
+    })
+    port.getPluginCapabilityRequest = vi.fn().mockResolvedValue(request)
+    port.cancelPluginCapabilityRequest = vi.fn().mockResolvedValue({ ...request, status: 'cancelled' })
+    port.getPluginCapabilityExecution = vi.fn().mockResolvedValue(executionSnapshot())
+    port.getPluginCapabilityExecutionResult = vi.fn().mockResolvedValue(resultPage)
+    port.getPluginCapabilityArtifacts = vi.fn().mockResolvedValue(resultPage)
+    port.stopPluginCapabilityExecution = vi.fn().mockResolvedValue(undefined)
+    port.getPluginCapabilityServiceStatus = vi.fn().mockResolvedValue({
+      registrationId: 'svc-1',
+      manifestId: 'home.test.svc',
+      name: 'Service',
+      kind: 'service',
+      state: 'ready',
+      sessionId: 'sess-1',
+      readyUrl: 'http://127.0.0.1:43123/',
+    })
+    port.getPluginCapabilityServiceDependency = vi.fn().mockResolvedValue({
+      manifestId: 'home.test.svc',
+      state: 'unbound',
+      registrationId: null,
+      version: null,
+      sessionId: null,
+      url: null,
+    })
+    port.startPluginCapabilityService = vi.fn().mockResolvedValue(undefined)
+    port.restartPluginCapabilityService = vi.fn().mockResolvedValue(undefined)
+    port.stopPluginCapabilityService = vi.fn().mockResolvedValue(undefined)
+
+    expect((await rpcResponse(bridge, channel, 'c1', 'capabilities.list', [])).result).toEqual([target])
+    expect(port.listPluginCapabilityTargets).toHaveBeenCalledWith(detail.registrationId)
+    expect(
+      (await rpcResponse(bridge, channel, 'c2', 'capabilities.taskStatus', ['task-1'])).result,
+    ).toEqual(target)
+    expect(port.getPluginCapabilityTaskStatus).toHaveBeenCalledWith(detail.registrationId, 'task-1')
+
+    const run = await rpcResponse(bridge, channel, 'c3', 'capabilities.runTask', [
+      'task-1',
+      { message: 'hi' },
+      { idempotencyKey: 'key-1' },
+    ])
+    expect(run.result).toEqual({ requestId: 'req-1', outcome: 'started', executionId: 'exec-1' })
+    expect(port.runPluginCapabilityTask).toHaveBeenCalledWith(
+      detail.registrationId,
+      'task-1',
+      { message: 'hi' },
+      'key-1',
+    )
+    await rpcResponse(bridge, channel, 'c3b', 'capabilities.runTask', ['task-1'])
+    expect(port.runPluginCapabilityTask).toHaveBeenLastCalledWith(
+      detail.registrationId,
+      'task-1',
+      undefined,
+      undefined,
+    )
+
+    expect(
+      (await rpcResponse(bridge, channel, 'c4', 'capabilities.getRequest', ['req-1'])).result,
+    ).toEqual(request)
+    expect(port.getPluginCapabilityRequest).toHaveBeenCalledWith(detail.registrationId, 'req-1')
+    expect(
+      (await rpcResponse(bridge, channel, 'c5', 'capabilities.cancelRequest', ['req-1'])).result,
+    ).toMatchObject({ status: 'cancelled' })
+    expect(port.cancelPluginCapabilityRequest).toHaveBeenCalledWith(detail.registrationId, 'req-1')
+    expect(
+      (await rpcResponse(bridge, channel, 'c6', 'capabilities.getExecution', ['exec-1'])).result,
+    ).toMatchObject({ executionId: 'exec-1' })
+    expect(port.getPluginCapabilityExecution).toHaveBeenCalledWith(detail.registrationId, 'exec-1')
+    expect(
+      (
+        await rpcResponse(bridge, channel, 'c7', 'capabilities.getExecutionResult', [
+          'exec-1',
+          'cur-1',
+        ])
+      ).result,
+    ).toEqual(resultPage)
+    expect(port.getPluginCapabilityExecutionResult).toHaveBeenCalledWith(
+      detail.registrationId,
+      'exec-1',
+      'cur-1',
+    )
+    expect(
+      (await rpcResponse(bridge, channel, 'c8', 'capabilities.getArtifacts', ['exec-1'])).result,
+    ).toEqual(resultPage)
+    expect(port.getPluginCapabilityArtifacts).toHaveBeenCalledWith(
+      detail.registrationId,
+      'exec-1',
+      undefined,
+    )
+    expect(
+      (await rpcResponse(bridge, channel, 'c9', 'capabilities.stopTask', ['exec-1'])).result,
+    ).toBeNull()
+    expect(port.stopPluginCapabilityExecution).toHaveBeenCalledWith(detail.registrationId, 'exec-1')
+    expect(
+      (
+        await rpcResponse(bridge, channel, 'c10', 'capabilities.serviceStatus', ['svc-1'])
+      ).result,
+    ).toMatchObject({ registrationId: 'svc-1', state: 'ready' })
+    expect(port.getPluginCapabilityServiceStatus).toHaveBeenCalledWith(
+      detail.registrationId,
+      'svc-1',
+    )
+    expect(
+      (
+        await rpcResponse(bridge, channel, 'c11', 'capabilities.serviceDependency', [
+          'home.test.svc',
+        ])
+      ).result,
+    ).toMatchObject({ manifestId: 'home.test.svc', state: 'unbound' })
+    expect(port.getPluginCapabilityServiceDependency).toHaveBeenCalledWith(
+      detail.registrationId,
+      'home.test.svc',
+    )
+    expect(
+      (await rpcResponse(bridge, channel, 'c12', 'capabilities.startService', ['svc-1'])).result,
+    ).toBeNull()
+    expect(port.startPluginCapabilityService).toHaveBeenCalledWith(detail.registrationId, 'svc-1')
+    expect(
+      (await rpcResponse(bridge, channel, 'c13', 'capabilities.restartService', ['svc-1'])).result,
+    ).toBeNull()
+    expect(port.restartPluginCapabilityService).toHaveBeenCalledWith(
+      detail.registrationId,
+      'svc-1',
+    )
+    expect(
+      (await rpcResponse(bridge, channel, 'c14', 'capabilities.stopService', ['svc-1'])).result,
+    ).toBeNull()
+    expect(port.stopPluginCapabilityService).toHaveBeenCalledWith(detail.registrationId, 'svc-1')
+  })
+
+  it('未授 capabilities 时所有方法请求前 forbidden，不触发 IPC', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['actions'] })
+    const methods: Array<[string, string, unknown[]]> = [
+      ['f1', 'capabilities.list', []],
+      ['f2', 'capabilities.taskStatus', ['task-1']],
+      ['f3', 'capabilities.runTask', ['task-1']],
+      ['f4', 'capabilities.getRequest', ['req-1']],
+      ['f5', 'capabilities.cancelRequest', ['req-1']],
+      ['f6', 'capabilities.getExecution', ['exec-1']],
+      ['f7', 'capabilities.watchExecution', ['exec-1']],
+      ['f8', 'capabilities.getExecutionResult', ['exec-1']],
+      ['f9', 'capabilities.getArtifacts', ['exec-1']],
+      ['f10', 'capabilities.stopTask', ['exec-1']],
+      ['f11', 'capabilities.serviceStatus', ['svc-1']],
+      ['f12', 'capabilities.serviceDependency', ['home.test.svc']],
+      ['f13', 'capabilities.startService', ['svc-1']],
+      ['f14', 'capabilities.restartService', ['svc-1']],
+      ['f15', 'capabilities.stopService', ['svc-1']],
+    ]
+    port.listPluginCapabilityTargets = vi.fn()
+    port.getPluginCapabilityExecution = vi.fn()
+    bridge.start()
+    for (const [id, method, args] of methods) {
+      channel.port1.receive({ type: 'pm:rpc', id, method, args })
+    }
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'f15')).toBe(true))
+    for (const [id] of methods) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'forbidden', message: expect.stringContaining('capabilities') },
+      })
+    }
+    expect(port.listPluginCapabilityTargets).not.toHaveBeenCalled()
+    expect(port.getPluginCapabilityExecution).not.toHaveBeenCalled()
+  })
+
+  it('参数校验先于 IPC，缺少端口命令为 unsupported_capability，错误码按协议映射', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['capabilities'] })
+    port.listPluginCapabilityTargets = vi.fn()
+    port.getPluginCapabilityTaskStatus = vi.fn().mockRejectedValue({
+      code: 'forbidden',
+      detail: 'acl_denied',
+      message: '目标未授权',
+    })
+    port.getPluginCapabilityExecution = vi.fn().mockRejectedValue({
+      code: 'not_found',
+      detail: 'history_gone',
+      message: '历史已清理',
+    })
+    port.getPluginCapabilityExecutionResult = vi.fn().mockRejectedValue({
+      code: 'conflict',
+      detail: 'not_ready',
+      message: '执行尚未结束',
+    })
+    port.stopPluginCapabilityService = vi.fn().mockRejectedValue({
+      code: 'conflict',
+      detail: 'concurrency_limit',
+      message: '并发限制',
+    })
+    bridge.start()
+    const invalid: Array<[string, string, unknown[]]> = [
+      ['i1', 'capabilities.taskStatus', ['']],
+      ['i2', 'capabilities.runTask', ['task-1', []]],
+      ['i3', 'capabilities.runTask', ['task-1', {}, { idempotencyKey: 'bad key' }]],
+      ['i4', 'capabilities.runTask', ['task-1', {}, { extra: true }]],
+      ['i5', 'capabilities.getRequest', []],
+      ['i6', 'capabilities.getExecutionResult', ['exec-1', 42]],
+      ['i7', 'capabilities.serviceDependency', ['']],
+      ['i8', 'capabilities.watchExecution', []],
+    ]
+    for (const [id, method, args] of invalid) {
+      channel.port1.receive({ type: 'pm:rpc', id, method, args })
+    }
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'i8')).toBe(true))
+    for (const [id] of invalid) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'invalid_argument' },
+      })
+    }
+    expect(port.listPluginCapabilityTargets).not.toHaveBeenCalled()
+
+    channel.port1.receive({ type: 'pm:rpc', id: 'e1', method: 'capabilities.taskStatus', args: ['task-1'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'e2', method: 'capabilities.getExecution', args: ['exec-1'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'e3', method: 'capabilities.getExecutionResult', args: ['exec-1'] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'e4', method: 'capabilities.stopService', args: ['svc-1'] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'e4')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'e1')).toMatchObject({
+      error: { code: 'acl_denied', message: '目标未授权' },
+    })
+    expect(channel.port1.messages.find((m: any) => m.id === 'e2')).toMatchObject({
+      error: { code: 'history_gone', message: '历史已清理' },
+    })
+    expect(channel.port1.messages.find((m: any) => m.id === 'e3')).toMatchObject({
+      error: { code: 'not_ready', message: '执行尚未结束' },
+    })
+    expect(channel.port1.messages.find((m: any) => m.id === 'e4')).toMatchObject({
+      error: { code: 'concurrency_limit', message: '并发限制' },
+    })
+
+    const missing = createBridge({ permissions: ['capabilities'] })
+    const response = await rpcResponse(missing.bridge, missing.channel, 'n1', 'capabilities.list', [])
+    expect(response.error).toMatchObject({ code: 'unsupported_capability' })
+  })
+
+  it('watchExecution 先回订阅 ID，再按快照帧推送并以终态自动释放；错误帧映射撤权', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['capabilities'] })
+    port.getPluginCapabilityExecution = vi
+      .fn()
+      .mockResolvedValueOnce(executionSnapshot({ revision: 1, status: 'running' }))
+      .mockResolvedValueOnce(executionSnapshot({ revision: 2, status: 'running', progress: { current: 1, total: 2 } }))
+      .mockResolvedValueOnce(executionSnapshot({ revision: 3, status: 'succeeded' }))
+    const started = (await bridge.rpc('capabilities.watchExecution', ['exec-1'])) as {
+      subscriptionId: string
+    }
+    expect(started.subscriptionId).toEqual(expect.any(String))
+    await waitFor(
+      () => {
+        const frames = (channel.port1.messages as any[]).filter((m) => m.type === 'pm:execution.frame')
+        expect(frames.length).toBe(3)
+        expect(frames[2].frame).toMatchObject({
+          type: 'snapshot',
+          execution: { revision: 3, status: 'succeeded' },
+        })
+      },
+      { timeout: 2000 },
+    )
+    const frames = (channel.port1.messages as any[]).filter((m) => m.type === 'pm:execution.frame')
+    expect(frames[0]).toMatchObject({
+      executionId: 'exec-1',
+      subscriptionId: started.subscriptionId,
+      frame: { type: 'snapshot', execution: { revision: 1 } },
+    })
+    expect(frames[1].frame.execution.revision).toBe(2)
+    expect(port.getPluginCapabilityExecution).toHaveBeenCalledTimes(3)
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    expect(port.getPluginCapabilityExecution).toHaveBeenCalledTimes(3)
+
+    // Polling error frame maps revocations to acl_denied, then stops.
+    const second = createBridge({ permissions: ['capabilities'] })
+    second.port.getPluginCapabilityExecution = vi
+      .fn()
+      .mockResolvedValueOnce(executionSnapshot({ revision: 1, status: 'running' }))
+      .mockRejectedValueOnce({ code: 'forbidden', detail: 'acl_denied', message: '授权已撤销' })
+    await second.bridge.rpc('capabilities.watchExecution', ['exec-1'])
+    await waitFor(
+      () =>
+        expect(
+          (second.channel.port1.messages as any[]).some(
+            (m) => m.type === 'pm:execution.frame' && m.frame?.type === 'error',
+          ),
+        ).toBe(true),
+      { timeout: 1500 },
+    )
+    const errorFrame = (second.channel.port1.messages as any[]).find(
+      (m) => m.type === 'pm:execution.frame' && m.frame?.type === 'error',
+    )
+    expect(errorFrame.frame).toMatchObject({ type: 'error', code: 'acl_denied' })
+    const callsAfterError = vi.mocked(second.port.getPluginCapabilityExecution!).mock.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 240))
+    expect(second.port.getPluginCapabilityExecution).toHaveBeenCalledTimes(callsAfterError)
+
+    // Initial subscribe failure rejects the outer promise and unsubscribe cleans timers.
+    const failing = createBridge({ permissions: ['capabilities'] })
+    failing.port.getPluginCapabilityExecution = vi
+      .fn()
+      .mockRejectedValueOnce({ code: 'not_found', message: '执行不存在' })
+    await expect(failing.bridge.rpc('capabilities.watchExecution', ['exec-x'])).rejects.toMatchObject({
+      code: 'not_found',
+    })
+    expect(failing.channel.port1.messages).toHaveLength(0)
   })
 })

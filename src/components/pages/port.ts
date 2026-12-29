@@ -50,12 +50,18 @@ import type {
   PluginAiChatResponse,
   PluginAiModels,
   PluginAiStreamResult,
+  PluginCapabilityArtifactPage,
+  PluginCapabilityExecutionResultPage,
+  PluginCapabilityRunOutcome,
+  PluginCapabilityServiceStatus,
+  PluginCapabilityTarget,
   PluginKvUsage,
   PluginNotificationPayload,
   PluginPackageDetail,
   PluginReloadOutcome,
   PluginReloadRequest,
   PluginResolvedMedia,
+  PluginServiceDependencyView,
   PluginSlotKind,
   PluginThemeCatalog,
   PrecheckResult,
@@ -264,6 +270,64 @@ export interface PagesPort {
     request: PluginAiChatRequest,
   ): Promise<PluginAiStreamResult>
   abortPluginAiStream?(registrationId: string, streamId: string): Promise<void>
+  // window.pm capabilities.* 宿主桥：以插件身份经统一能力门面 + ACL。
+  listPluginCapabilityTargets?(registrationId: string): Promise<PluginCapabilityTarget[]>
+  getPluginCapabilityTaskStatus?(
+    registrationId: string,
+    targetRegistrationId: string,
+  ): Promise<PluginCapabilityTarget>
+  runPluginCapabilityTask?(
+    registrationId: string,
+    targetRegistrationId: string,
+    inputs?: Record<string, unknown> | null,
+    idempotencyKey?: string | null,
+  ): Promise<PluginCapabilityRunOutcome>
+  getPluginCapabilityRequest?(
+    registrationId: string,
+    requestId: string,
+  ): Promise<RequestView>
+  cancelPluginCapabilityRequest?(
+    registrationId: string,
+    requestId: string,
+  ): Promise<RequestView>
+  getPluginCapabilityExecution?(
+    registrationId: string,
+    executionId: string,
+  ): Promise<ExecutionSnapshot>
+  getPluginCapabilityExecutionResult?(
+    registrationId: string,
+    executionId: string,
+    cursor?: string | null,
+  ): Promise<PluginCapabilityExecutionResultPage>
+  getPluginCapabilityArtifacts?(
+    registrationId: string,
+    executionId: string,
+    cursor?: string | null,
+  ): Promise<PluginCapabilityArtifactPage>
+  stopPluginCapabilityExecution?(
+    registrationId: string,
+    executionId: string,
+  ): Promise<void>
+  getPluginCapabilityServiceStatus?(
+    registrationId: string,
+    targetRegistrationId: string,
+  ): Promise<PluginCapabilityServiceStatus>
+  getPluginCapabilityServiceDependency?(
+    registrationId: string,
+    manifestId: string,
+  ): Promise<PluginServiceDependencyView>
+  startPluginCapabilityService?(
+    registrationId: string,
+    targetRegistrationId: string,
+  ): Promise<void>
+  restartPluginCapabilityService?(
+    registrationId: string,
+    targetRegistrationId: string,
+  ): Promise<void>
+  stopPluginCapabilityService?(
+    registrationId: string,
+    targetRegistrationId: string,
+  ): Promise<void>
   getPluginKvUsage?(registrationId: string): Promise<PluginKvUsage>
   clearPluginKv?(registrationId: string): Promise<number>
   getPluginThemeCatalog?(): Promise<PluginThemeCatalog>
