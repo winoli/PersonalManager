@@ -46,6 +46,10 @@ import type {
   PluginActionRunView,
   PluginAuthorizedTarget,
   PluginContributionsForTarget,
+  PluginAiChatRequest,
+  PluginAiChatResponse,
+  PluginAiModels,
+  PluginAiStreamResult,
   PluginKvUsage,
   PluginNotificationPayload,
   PluginPackageDetail,
@@ -249,6 +253,17 @@ export interface PagesPort {
   ): Promise<void>
   openPluginExternalUrl?(registrationId: string, url: string): Promise<void>
   revealPluginPath?(registrationId: string, localPath: string): Promise<void>
+  // window.pm ai.* 宿主桥：ScriptAiPolicy 模型白名单与配额由后端强制。
+  pluginAiModels?(registrationId: string): Promise<PluginAiModels>
+  pluginAiChat?(
+    registrationId: string,
+    request: PluginAiChatRequest,
+  ): Promise<PluginAiChatResponse>
+  pluginAiChatStream?(
+    registrationId: string,
+    request: PluginAiChatRequest,
+  ): Promise<PluginAiStreamResult>
+  abortPluginAiStream?(registrationId: string, streamId: string): Promise<void>
   getPluginKvUsage?(registrationId: string): Promise<PluginKvUsage>
   clearPluginKv?(registrationId: string): Promise<number>
   getPluginThemeCatalog?(): Promise<PluginThemeCatalog>

@@ -12,10 +12,11 @@
 //! `code`, a human message, a source `detail`, and `retryable`.
 
 use crate::application::ai_gateway::{
-    AiGatewayError, AiGatewayErrorCode, AiProviderInput, AiProviderView, CallerScriptPermission,
-    CallerScriptPermissionInput, CreatedExternalCaller, ExternalCallerInput, ExternalCallerView,
-    GatewayAuditQuery, GatewayAuditRecord, GatewaySettings, GatewayStatus, GatewayUsageSummary,
-    ModelRouteInput, ModelRouteView, PrincipalType, ProviderTestResult, ScriptAiPolicy,
+    AiGateway, AiGatewayError, AiGatewayErrorCode, AiProviderInput, AiProviderView,
+    CallerScriptPermission, CallerScriptPermissionInput, CreatedExternalCaller,
+    ExternalCallerInput, ExternalCallerView, GatewayAuditQuery, GatewayAuditRecord,
+    GatewaySettings, GatewayStatus, GatewayUsageSummary, ModelRouteInput, ModelRouteView,
+    PrincipalType, ProviderTestResult, ProxyResponse, ScriptAiPolicy,
 };
 use crate::application::config_service::{
     ConfigError, ConfigErrorCode, ConfigImportApplyRequest, ConfigImportPreview, ConfigImportResult,
@@ -76,7 +77,7 @@ use crate::protocol::event_parser::ScriptKind;
 use crate::runtime::service_supervisor::{ServiceSnapshot, ServiceTrigger};
 use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use tauri_plugin_opener::OpenerExt;
@@ -782,6 +783,349 @@ fn validate_notification_message(message: &str) -> Result<(), IpcError> {
         ));
     }
     Ok(())
+}
+
+/// `window.pm.ai.*` DTOs (PMSP §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAiModel {
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAiModels {
+    pub default_model: Option<String>,
+    pub models: Vec<PluginAiModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAiUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAiChatResponse {
+    pub id: String,
+    pub model: String,
+    pub content: String,
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<PluginAiUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAiStreamChunk {
+    pub delta: String,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAiStreamResult {
+    pub chunks: Vec<PluginAiStreamChunk>,
+    pub response: PluginAiChatResponse,
+}
+
+struct ValidatedPluginAiChat {
+    model: Option<String>,
+    messages: Vec<Value>,
+    temperature: Option<Value>,
+    max_tokens: Option<u64>,
+}
+
+fn validate_plugin_ai_chat_request(request: Value) -> Result<ValidatedPluginAiChat, IpcError> {
+    let Some(object) = request.as_object() else {
+        return Err(plugin_bridge_invalid_argument(
+            "AI chat request must be a JSON object",
+        ));
+    };
+    if let Some(extra) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "model" | "messages" | "temperature" | "max_tokens"))
+    {
+        return Err(plugin_bridge_invalid_argument(format!(
+            "unexpected AI chat request field `{extra}`"
+        )));
+    }
+    let model = match object.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+        Some(_) => {
+            return Err(plugin_bridge_invalid_argument(
+                "model must be a non-empty string",
+            ))
+        }
+    };
+    let Some(Value::Array(items)) = object.get("messages") else {
+        return Err(plugin_bridge_invalid_argument(
+            "messages must be a non-empty array",
+        ));
+    };
+    if items.is_empty() {
+        return Err(plugin_bridge_invalid_argument(
+            "messages must be a non-empty array",
+        ));
+    }
+    let mut messages = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(message) = item.as_object() else {
+            return Err(plugin_bridge_invalid_argument(
+                "each message must be an object with role and content",
+            ));
+        };
+        if let Some(extra) = message
+            .keys()
+            .find(|key| !matches!(key.as_str(), "role" | "content"))
+        {
+            return Err(plugin_bridge_invalid_argument(format!(
+                "unexpected message field `{extra}`"
+            )));
+        }
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .filter(|role| matches!(*role, "system" | "user" | "assistant"));
+        let Some(role) = role else {
+            return Err(plugin_bridge_invalid_argument(
+                "message role must be system, user or assistant",
+            ));
+        };
+        let Some(content) = message.get("content").and_then(Value::as_str) else {
+            return Err(plugin_bridge_invalid_argument(
+                "message content must be a string",
+            ));
+        };
+        messages.push(json!({"role": role, "content": content}));
+    }
+    let temperature = match object.get("temperature") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) if number.as_f64().is_some() => {
+            Some(Value::Number(number.clone()))
+        }
+        Some(_) => {
+            return Err(plugin_bridge_invalid_argument(
+                "temperature must be a number",
+            ))
+        }
+    };
+    let max_tokens = match object.get("max_tokens") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(value) if value >= 1 => Some(value),
+            _ => {
+                return Err(plugin_bridge_invalid_argument(
+                    "max_tokens must be a positive integer",
+                ))
+            }
+        },
+        Some(_) => {
+            return Err(plugin_bridge_invalid_argument(
+                "max_tokens must be a positive integer",
+            ))
+        }
+    };
+    Ok(ValidatedPluginAiChat {
+        model,
+        messages,
+        temperature,
+        max_tokens,
+    })
+}
+
+fn build_plugin_gateway_request(
+    validated: ValidatedPluginAiChat,
+    model: &str,
+    stream: bool,
+) -> Value {
+    let mut object = Map::new();
+    object.insert("model".to_string(), json!(model));
+    object.insert("messages".to_string(), Value::Array(validated.messages));
+    if let Some(temperature) = validated.temperature {
+        object.insert("temperature".to_string(), temperature);
+    }
+    if let Some(max_tokens) = validated.max_tokens {
+        object.insert("max_tokens".to_string(), json!(max_tokens));
+    }
+    if stream {
+        object.insert("stream".to_string(), json!(true));
+    }
+    Value::Object(object)
+}
+
+fn plugin_ai_usage_from_value(value: &Value) -> Option<PluginAiUsage> {
+    let usage = value.get("usage")?;
+    if !usage.is_object() {
+        return None;
+    }
+    let prompt = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| prompt.saturating_add(completion));
+    Some(PluginAiUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+    })
+}
+
+fn plugin_ai_usage_from_response(response: &ProxyResponse) -> Option<PluginAiUsage> {
+    if response.input_tokens.is_none() && response.output_tokens.is_none() {
+        return None;
+    }
+    let prompt = response.input_tokens.unwrap_or(0);
+    let completion = response.output_tokens.unwrap_or(0);
+    Some(PluginAiUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt.saturating_add(completion),
+    })
+}
+
+struct ParsedPluginAiStream {
+    chunks: Vec<PluginAiStreamChunk>,
+    content: String,
+    finish_reason: Option<String>,
+    usage: Option<PluginAiUsage>,
+    id: Option<String>,
+}
+
+fn parse_plugin_ai_stream(body: &str) -> ParsedPluginAiStream {
+    let mut parsed = ParsedPluginAiStream {
+        chunks: Vec::new(),
+        content: String::new(),
+        finish_reason: None,
+        usage: None,
+        id: None,
+    };
+    for line in body.lines() {
+        let line = line.trim();
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        if parsed.id.is_none() {
+            parsed.id = value
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if let Some(usage) = plugin_ai_usage_from_value(&value) {
+            parsed.usage = Some(usage);
+        }
+        let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+        else {
+            continue;
+        };
+        let text = choice
+            .get("delta")
+            .and_then(|delta| delta.get("content"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                choice
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_str)
+            });
+        let finish = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(text) = text {
+            if !text.is_empty() {
+                parsed.content.push_str(text);
+                parsed.chunks.push(PluginAiStreamChunk {
+                    delta: text.to_string(),
+                    finish_reason: finish.clone(),
+                });
+            }
+        }
+        if let Some(reason) = finish {
+            parsed.finish_reason = Some(reason.clone());
+            let already_marked = parsed
+                .chunks
+                .last()
+                .is_some_and(|chunk| chunk.finish_reason.as_deref() == Some(reason.as_str()));
+            if !already_marked {
+                parsed.chunks.push(PluginAiStreamChunk {
+                    delta: String::new(),
+                    finish_reason: Some(reason),
+                });
+            }
+        }
+    }
+    parsed
+}
+
+fn plugin_ai_proxy_error(response: &ProxyResponse) -> IpcError {
+    let body = response.json_body();
+    let error = body.as_ref().and_then(|value| value.get("error"));
+    let code = response
+        .error_code
+        .clone()
+        .or_else(|| {
+            error
+                .and_then(|value| value.get("code"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let message = error
+        .and_then(|value| value.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("AI gateway request failed")
+        .to_string();
+    let (ipc_code, detail) = match code.as_str() {
+        "invalid_request" | "max_tokens_exceeded" | "upstream_rejected" => {
+            (IpcErrorCode::Validation, "invalid_argument")
+        }
+        "model_forbidden" | "policy_disabled" | "token_scope_forbidden" => {
+            (IpcErrorCode::Forbidden, "forbidden")
+        }
+        "model_not_found" => (IpcErrorCode::NotFound, "not_found"),
+        "rpm_limit" | "daily_request_limit" | "daily_token_limit" => {
+            (IpcErrorCode::QuotaExceeded, "quota_exceeded")
+        }
+        "concurrency_limit" => (IpcErrorCode::Conflict, "concurrency_limit"),
+        "upstream_unavailable" => (IpcErrorCode::Unavailable, "gateway_unavailable"),
+        "storage" => (IpcErrorCode::Storage, "storage"),
+        _ => match response.status_code {
+            400 => (IpcErrorCode::Validation, "invalid_argument"),
+            401 | 403 => (IpcErrorCode::Forbidden, "forbidden"),
+            404 => (IpcErrorCode::NotFound, "not_found"),
+            429 => (IpcErrorCode::QuotaExceeded, "quota_exceeded"),
+            502 | 503 => (IpcErrorCode::Unavailable, "gateway_unavailable"),
+            _ => (IpcErrorCode::Internal, "internal_error"),
+        },
+    };
+    IpcError::new(ipc_code, message).with_detail(detail)
 }
 
 const MAX_EXTERNAL_URL_CHARS: usize = 2048;
@@ -1829,6 +2173,228 @@ impl AppState {
         self.media_protocol
             .validate_reveal_path(registration_id, local_path)
             .map_err(Into::into)
+    }
+
+    // -- window.pm AI gateway (PMSP §6.2 / doc/03 §27.3) -------------------
+
+    fn require_plugin_ai_access(&self, registration_id: &str) -> Result<(), IpcError> {
+        let db = self.lifecycle.database();
+        let detail = PluginHostService::new(&db)
+            .package_detail(registration_id)
+            .map_err(IpcError::from)?;
+        if !detail.trusted
+            || !detail.available
+            || !detail
+                .permissions
+                .iter()
+                .any(|permission| permission == "ai.gateway")
+        {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "ai.gateway permission is required",
+            )
+            .with_detail("forbidden"));
+        }
+        Ok(())
+    }
+
+    fn require_gateway_enabled(&self) -> Result<(), IpcError> {
+        let settings = self
+            .ai_gateway()
+            .get_gateway_settings()
+            .map_err(IpcError::from)?;
+        if !settings.enabled {
+            return Err(IpcError::new(
+                IpcErrorCode::Unavailable,
+                "AI gateway is not enabled",
+            )
+            .with_detail("gateway_unavailable"));
+        }
+        Ok(())
+    }
+
+    fn resolve_plugin_chat_model(
+        gateway: &AiGateway,
+        registration_id: &str,
+        requested: Option<String>,
+    ) -> Result<String, IpcError> {
+        if let Some(model) = requested {
+            return Ok(model);
+        }
+        let policy = gateway
+            .get_script_ai_policy(registration_id)
+            .map_err(IpcError::from)?;
+        match policy {
+            Some(policy) if policy.enabled => policy.default_model.ok_or_else(|| {
+                plugin_bridge_invalid_argument("defaultModel is null; request.model is required")
+            }),
+            Some(_) => Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "script AI policy is disabled",
+            )
+            .with_detail("forbidden")),
+            None => Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "script AI policy is not configured",
+            )
+            .with_detail("forbidden")),
+        }
+    }
+
+    fn complete_plugin_chat(
+        response: ProxyResponse,
+        alias: &str,
+        stream: bool,
+    ) -> Result<PluginAiStreamResult, IpcError> {
+        if response.status_code != 200 {
+            return Err(plugin_ai_proxy_error(&response));
+        }
+        if stream {
+            let parsed = parse_plugin_ai_stream(&response.body);
+            let usage = parsed
+                .usage
+                .or_else(|| plugin_ai_usage_from_response(&response));
+            let id = parsed.id.unwrap_or_else(|| {
+                format!("chatcmpl-{}", response.audit_id.unwrap_or_default())
+            });
+            let chat = PluginAiChatResponse {
+                id,
+                model: alias.to_string(),
+                content: parsed.content,
+                finish_reason: parsed.finish_reason,
+                usage,
+            };
+            return Ok(PluginAiStreamResult {
+                chunks: parsed.chunks,
+                response: chat,
+            });
+        }
+        let body: Value = serde_json::from_str(&response.body).map_err(|_| {
+            IpcError::new(
+                IpcErrorCode::Internal,
+                "AI gateway response is not valid JSON",
+            )
+            .with_detail("internal_error")
+        })?;
+        let id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("chatcmpl-{}", response.audit_id.unwrap_or_default())
+            });
+        let choice = body
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first());
+        let content = choice
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let finish_reason = choice
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let usage = plugin_ai_usage_from_value(&body)
+            .or_else(|| plugin_ai_usage_from_response(&response));
+        Ok(PluginAiStreamResult {
+            chunks: Vec::new(),
+            response: PluginAiChatResponse {
+                id,
+                model: alias.to_string(),
+                content,
+                finish_reason,
+                usage,
+            },
+        })
+    }
+
+    pub fn plugin_ai_models(&self, registration_id: &str) -> Result<PluginAiModels, IpcError> {
+        self.require_plugin_ai_access(registration_id)?;
+        self.require_gateway_enabled()?;
+        let gateway = self.ai_gateway();
+        let policy = gateway
+            .get_script_ai_policy(registration_id)
+            .map_err(IpcError::from)?
+            .ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "script AI policy is not configured",
+                )
+                .with_detail("forbidden")
+            })?;
+        if !policy.enabled {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "script AI policy is disabled",
+            )
+            .with_detail("forbidden"));
+        }
+        let routes = gateway.list_ai_model_routes().map_err(IpcError::from)?;
+        let enabled: Vec<&str> = routes
+            .iter()
+            .filter(|route| route.enabled)
+            .map(|route| route.alias.as_str())
+            .collect();
+        let models = policy
+            .allowed_models
+            .iter()
+            .filter(|alias| enabled.iter().any(|candidate| candidate == &alias.as_str()))
+            .map(|alias| PluginAiModel {
+                alias: alias.clone(),
+                label: None,
+            })
+            .collect();
+        Ok(PluginAiModels {
+            default_model: policy.default_model,
+            models,
+        })
+    }
+
+    pub fn plugin_ai_chat(
+        &self,
+        registration_id: &str,
+        request: Value,
+    ) -> Result<PluginAiChatResponse, IpcError> {
+        self.require_plugin_ai_access(registration_id)?;
+        self.require_gateway_enabled()?;
+        let validated = validate_plugin_ai_chat_request(request)?;
+        let gateway = self.ai_gateway();
+        let alias = Self::resolve_plugin_chat_model(&gateway, registration_id, validated.model.clone())?;
+        let gateway_request = build_plugin_gateway_request(validated, &alias, false);
+        let response = gateway.proxy_chat_completion_for_plugin(registration_id, gateway_request);
+        Ok(Self::complete_plugin_chat(response, &alias, false)?.response)
+    }
+
+    pub fn plugin_ai_chat_stream(
+        &self,
+        registration_id: &str,
+        request: Value,
+    ) -> Result<PluginAiStreamResult, IpcError> {
+        self.require_plugin_ai_access(registration_id)?;
+        self.require_gateway_enabled()?;
+        let validated = validate_plugin_ai_chat_request(request)?;
+        let gateway = self.ai_gateway();
+        let alias = Self::resolve_plugin_chat_model(&gateway, registration_id, validated.model.clone())?;
+        let gateway_request = build_plugin_gateway_request(validated, &alias, true);
+        let response = gateway.proxy_chat_completion_for_plugin(registration_id, gateway_request);
+        Self::complete_plugin_chat(response, &alias, true)
+    }
+
+    pub fn abort_plugin_ai_stream(
+        &self,
+        registration_id: &str,
+        stream_id: &str,
+    ) -> Result<(), IpcError> {
+        self.require_plugin_ai_access(registration_id)?;
+        if stream_id.trim().is_empty() {
+            return Err(plugin_bridge_invalid_argument(
+                "streamId must be a non-empty string",
+            ));
+        }
+        Ok(())
     }
 
     pub fn get_plugin_theme_catalog(&self) -> Result<PluginThemeCatalog, IpcError> {
@@ -3037,6 +3603,50 @@ pub async fn reveal_plugin_path(
         .map_err(|error| {
             IpcError::new(IpcErrorCode::Internal, error.to_string()).with_detail("reveal_failed")
         })
+}
+
+#[tauri::command]
+pub async fn plugin_ai_models(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+) -> Result<PluginAiModels, IpcError> {
+    run_blocking(state, move |app| app.plugin_ai_models(&registration_id)).await
+}
+
+#[tauri::command]
+pub async fn plugin_ai_chat(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    request: Value,
+) -> Result<PluginAiChatResponse, IpcError> {
+    run_blocking(state, move |app| {
+        app.plugin_ai_chat(&registration_id, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn plugin_ai_chat_stream(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    request: Value,
+) -> Result<PluginAiStreamResult, IpcError> {
+    run_blocking(state, move |app| {
+        app.plugin_ai_chat_stream(&registration_id, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn abort_plugin_ai_stream(
+    state: tauri::State<'_, AppState>,
+    registration_id: String,
+    stream_id: String,
+) -> Result<(), IpcError> {
+    run_blocking(state, move |app| {
+        app.abort_plugin_ai_stream(&registration_id, &stream_id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -7353,5 +7963,317 @@ mod tests {
             .unwrap_err();
         assert_eq!(foreign.code, IpcErrorCode::Forbidden);
         assert_eq!(foreign.detail.as_deref(), Some("forbidden"));
+    }
+
+    fn enable_plugin_ai_gateway(env: &TestEnv) {
+        env.lifecycle
+            .ai_gateway()
+            .update_gateway_settings(GatewaySettings {
+                enabled: true,
+                auto_start: false,
+                port: 17890,
+                listen_host: "127.0.0.1".into(),
+            })
+            .unwrap();
+    }
+
+    fn seed_plugin_ai_route(env: &TestEnv, alias: &str, enabled: bool) {
+        let provider = env
+            .app
+            .create_ai_provider(AiProviderInput::new(
+                "Primary",
+                "https://primary.example.test/v1",
+            ))
+            .unwrap();
+        env.app
+            .create_ai_model_route(ModelRouteInput {
+                alias: alias.to_string(),
+                enabled,
+                targets: vec![ModelTarget {
+                    provider_id: provider.id,
+                    model: "gpt-4o-mini".into(),
+                }],
+            })
+            .unwrap();
+    }
+
+    fn enabled_plugin_ai_policy(registration_id: &str) -> ScriptAiPolicy {
+        let mut policy = ScriptAiPolicy::disabled(registration_id);
+        policy.enabled = true;
+        policy.default_model = Some("fast".into());
+        policy.allowed_models = vec!["fast".into(), "slow".into()];
+        policy.max_concurrent_streams = 4;
+        policy.rpm_limit = 0;
+        policy.daily_request_limit = 0;
+        policy.daily_token_limit = 0;
+        policy.max_tokens_per_request = 128;
+        policy
+    }
+
+    #[test]
+    fn plugin_ai_bridge_enforces_permission_gateway_policy_models_and_quota() {
+        let env = TestEnv::new("plugin-ai-policy");
+        let (_no_perm_pkg, no_permission) =
+            bridge_plugin_fixture(&env, "ai-no-perm", &["storage"]);
+        let denied = env.app.plugin_ai_models(&no_permission).unwrap_err();
+        assert_eq!(denied.code, IpcErrorCode::Forbidden);
+        assert_eq!(denied.detail.as_deref(), Some("forbidden"));
+        let denied_chat = env
+            .app
+            .plugin_ai_chat(
+                &no_permission,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(denied_chat.code, IpcErrorCode::Forbidden);
+
+        let (_pkg, registration_id) = bridge_plugin_fixture(&env, "ai-policy", &["ai.gateway"]);
+        // Gateway disabled -> unavailable/gateway_unavailable.
+        let disabled_gateway = env.app.plugin_ai_models(&registration_id).unwrap_err();
+        assert_eq!(disabled_gateway.code, IpcErrorCode::Unavailable);
+        assert_eq!(disabled_gateway.detail.as_deref(), Some("gateway_unavailable"));
+        let disabled_chat = env
+            .app
+            .plugin_ai_chat_stream(
+                &registration_id,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(disabled_chat.code, IpcErrorCode::Unavailable);
+
+        enable_plugin_ai_gateway(&env);
+        // No policy / disabled policy -> forbidden.
+        let no_policy = env.app.plugin_ai_models(&registration_id).unwrap_err();
+        assert_eq!(no_policy.code, IpcErrorCode::Forbidden);
+        let mut disabled_policy = ScriptAiPolicy::disabled(&registration_id);
+        disabled_policy.enabled = false;
+        disabled_policy.allowed_models = vec!["fast".into()];
+        env.app.save_script_ai_policy(disabled_policy).unwrap();
+        let disabled_policy_err = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(disabled_policy_err.code, IpcErrorCode::Forbidden);
+
+        seed_plugin_ai_route(&env, "fast", true);
+        seed_plugin_ai_route(&env, "slow", false);
+        env.app
+            .save_script_ai_policy(enabled_plugin_ai_policy(&registration_id))
+            .unwrap();
+        let models = env.app.plugin_ai_models(&registration_id).unwrap();
+        assert_eq!(models.default_model.as_deref(), Some("fast"));
+        assert_eq!(
+            models.models.iter().map(|m| m.alias.as_str()).collect::<Vec<_>>(),
+            vec!["fast"]
+        );
+
+        // Default model resolution and request validation.
+        let mut no_default = enabled_plugin_ai_policy(&registration_id);
+        no_default.default_model = None;
+        no_default.allowed_models = vec!["fast".into()];
+        env.app.save_script_ai_policy(no_default).unwrap();
+        let missing_default = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(missing_default.code, IpcErrorCode::Validation);
+        assert_eq!(missing_default.detail.as_deref(), Some("invalid_argument"));
+        for bad in [
+            json!({"messages": []}),
+            json!({"messages": [{"role": "tool", "content": "x"}]}),
+            json!({"messages": [{"role": "user", "content": 1}]}),
+            json!({"messages": "nope"}),
+            json!({"messages": [{"role": "user", "content": "x"}], "unknown": true}),
+        ] {
+            let error = env.app.plugin_ai_chat(&registration_id, bad).unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::Validation);
+            assert_eq!(error.detail.as_deref(), Some("invalid_argument"));
+        }
+
+        // Model allowlist and per-request maxTokens cap reject before upstream.
+        env.app
+            .save_script_ai_policy(enabled_plugin_ai_policy(&registration_id))
+            .unwrap();
+        let forbidden_model = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"model": "smart", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(forbidden_model.code, IpcErrorCode::Forbidden);
+        assert!(env.transport.calls().is_empty());
+        let too_many = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({
+                    "model": "fast",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 129
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(too_many.code, IpcErrorCode::Validation);
+        assert_eq!(too_many.detail.as_deref(), Some("invalid_argument"));
+        assert!(env.transport.calls().is_empty());
+
+        // Nominal success is audited under the plugin principal.
+        env.transport.push(Ok(ai_ok_reply("ok")));
+        let response = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap();
+        assert_eq!(response.content, "ok");
+        assert_eq!(response.model, "fast");
+        assert_eq!(response.usage.as_ref().map(|u| u.total_tokens), Some(7));
+        let audit = env
+            .app
+            .get_gateway_audit(GatewayAuditQuery {
+                principal_id: Some(registration_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(audit.iter().any(|record| {
+            record.action == "chat.completions"
+                && record.status_code == 200
+                && record.principal_type
+                    == crate::application::ai_gateway::AuditPrincipalType::Plugin
+                && record.upstream_provider.is_some()
+        }));
+        assert_eq!(env.transport.calls().len(), 1);
+
+        // RPM quota -> quota_exceeded.
+        let mut rpm_limited = enabled_plugin_ai_policy(&registration_id);
+        rpm_limited.rpm_limit = 1;
+        env.app.save_script_ai_policy(rpm_limited).unwrap();
+        env.transport.push(Ok(ai_ok_reply("rpm ok")));
+        env.app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "once"}]}),
+            )
+            .unwrap();
+        assert_eq!(env.transport.calls().len(), 2);
+        let rpm_error = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "again"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(rpm_error.code, IpcErrorCode::QuotaExceeded);
+        assert_eq!(rpm_error.detail.as_deref(), Some("quota_exceeded"));
+        assert_eq!(env.transport.calls().len(), 2);
+
+        // Daily request quota also maps to quota_exceeded.
+        let mut daily_limited = enabled_plugin_ai_policy(&registration_id);
+        daily_limited.daily_request_limit = 1;
+        env.app.save_script_ai_policy(daily_limited).unwrap();
+        let daily_error = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "again"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(daily_error.code, IpcErrorCode::QuotaExceeded);
+        assert_eq!(daily_error.detail.as_deref(), Some("quota_exceeded"));
+        assert_eq!(env.transport.calls().len(), 2);
+    }
+
+    #[test]
+    fn plugin_ai_chat_stream_returns_chunks_audits_and_aborts() {
+        let env = TestEnv::new("plugin-ai-chat");
+        let (_pkg, registration_id) = bridge_plugin_fixture(&env, "ai-chat", &["ai.gateway"]);
+        enable_plugin_ai_gateway(&env);
+        seed_plugin_ai_route(&env, "fast", true);
+        let mut policy = enabled_plugin_ai_policy(&registration_id);
+        policy.allowed_models = vec!["fast".into()];
+        env.app.save_script_ai_policy(policy).unwrap();
+
+        // Non-streaming completion.
+        env.transport.push(Ok(ai_ok_reply("你好")));
+        let response = env
+            .app
+            .plugin_ai_chat(
+                &registration_id,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap();
+        assert_eq!(response.id, "chatcmpl-cmd");
+        assert_eq!(response.model, "fast");
+        assert_eq!(response.content, "你好");
+        assert_eq!(response.finish_reason, None);
+        let usage = response.usage.expect("usage");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (3, 4, 7));
+        let first_call = &env.transport.calls()[0];
+        let first_body: Value = serde_json::from_slice(&first_call.body).unwrap();
+        assert_eq!(first_body["model"], "gpt-4o-mini");
+        assert_eq!(first_body["messages"][0]["role"], "user");
+        assert_eq!(first_body.get("stream"), None);
+
+        // Streaming completion: buffered SSE is parsed into ordered chunks.
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"id": "chatcmpl-stream", "choices": [{"delta": {"content": "你"}}]}),
+            json!({"choices": [{"delta": {"content": "好"}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}})
+        );
+        env.transport.push(Ok(crate::infrastructure::channels::HttpResponse {
+            status: 200,
+            body: sse,
+        }));
+        let streamed = env
+            .app
+            .plugin_ai_chat_stream(
+                &registration_id,
+                json!({"model": "fast", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .unwrap();
+        assert_eq!(streamed.chunks.len(), 2);
+        assert_eq!(streamed.chunks[0].delta, "你");
+        assert_eq!(streamed.chunks[0].finish_reason, None);
+        assert_eq!(streamed.chunks[1].delta, "好");
+        assert_eq!(streamed.chunks[1].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(streamed.response.id, "chatcmpl-stream");
+        assert_eq!(streamed.response.model, "fast");
+        assert_eq!(streamed.response.content, "你好");
+        assert_eq!(streamed.response.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            streamed.response.usage.as_ref().map(|u| u.total_tokens),
+            Some(5)
+        );
+        let stream_call = &env.transport.calls()[1];
+        let stream_body: Value = serde_json::from_slice(&stream_call.body).unwrap();
+        assert_eq!(stream_body["stream"], true);
+        let audit = env
+            .app
+            .get_gateway_audit(GatewayAuditQuery {
+                principal_id: Some(registration_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(audit
+            .iter()
+            .any(|record| record.action == "chat.completions" && record.status_code == 200));
+
+        // Abort command validation and success.
+        env.app.abort_plugin_ai_stream(&registration_id, "pm-ai-1").unwrap();
+        let invalid_abort = env
+            .app
+            .abort_plugin_ai_stream(&registration_id, "   ")
+            .unwrap_err();
+        assert_eq!(invalid_abort.code, IpcErrorCode::Validation);
+        assert_eq!(invalid_abort.detail.as_deref(), Some("invalid_argument"));
     }
 }

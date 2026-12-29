@@ -1711,6 +1711,53 @@ export interface PluginNotificationPayload {
   message: string
 }
 
+export interface PluginAiModel {
+  alias: string
+  label?: string
+}
+
+export interface PluginAiModels {
+  defaultModel: string | null
+  models: PluginAiModel[]
+}
+
+export interface PluginAiMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
+export interface PluginAiChatRequest {
+  model?: string
+  messages: PluginAiMessage[]
+  temperature?: number
+  max_tokens?: number
+}
+
+export interface PluginAiUsage {
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+}
+
+export interface PluginAiChatResponse {
+  id: string
+  model: string
+  content: string
+  finishReason: string | null
+  usage?: PluginAiUsage
+}
+
+export interface PluginAiStreamChunk {
+  delta: string
+  finishReason?: string | null
+}
+
+/** Host-buffered stream result; FrameBridge replays chunks over the private MessagePort. */
+export interface PluginAiStreamResult {
+  chunks: PluginAiStreamChunk[]
+  response: PluginAiChatResponse
+}
+
 export interface PluginServiceDependency {
   manifestId: string
   minVersion?: string | null
@@ -2026,6 +2073,10 @@ export const IPC_COMMANDS = {
   sendPluginNotification: 'send_plugin_notification',
   openPluginExternalUrl: 'open_plugin_external_url',
   revealPluginPath: 'reveal_plugin_path',
+  pluginAiModels: 'plugin_ai_models',
+  pluginAiChat: 'plugin_ai_chat',
+  pluginAiChatStream: 'plugin_ai_chat_stream',
+  abortPluginAiStream: 'abort_plugin_ai_stream',
   getPluginKvUsage: 'get_plugin_kv_usage',
   clearPluginKv: 'clear_plugin_kv',
   getPluginThemeCatalog: 'get_plugin_theme_catalog',
@@ -2631,6 +2682,37 @@ export function revealPluginPath(
   localPath: string,
 ): Promise<void> {
   return call<void>(IPC_COMMANDS.revealPluginPath, { registrationId, localPath })
+}
+
+export function pluginAiModels(registrationId: string): Promise<PluginAiModels> {
+  return call<PluginAiModels>(IPC_COMMANDS.pluginAiModels, { registrationId })
+}
+
+export function pluginAiChat(
+  registrationId: string,
+  request: PluginAiChatRequest,
+): Promise<PluginAiChatResponse> {
+  return call<PluginAiChatResponse>(IPC_COMMANDS.pluginAiChat, {
+    registrationId,
+    request,
+  })
+}
+
+export function pluginAiChatStream(
+  registrationId: string,
+  request: PluginAiChatRequest,
+): Promise<PluginAiStreamResult> {
+  return call<PluginAiStreamResult>(IPC_COMMANDS.pluginAiChatStream, {
+    registrationId,
+    request,
+  })
+}
+
+export function abortPluginAiStream(
+  registrationId: string,
+  streamId: string,
+): Promise<void> {
+  return call<void>(IPC_COMMANDS.abortPluginAiStream, { registrationId, streamId })
 }
 
 export function getPluginKvUsage(registrationId: string): Promise<PluginKvUsage> {

@@ -3,6 +3,7 @@
  * 不缓存、不重试、不改写错误；错误原样（IpcErrorException）抛给页面展示。
  */
 import {
+  abortPluginAiStream,
   applyConfigImport,
   bindPluginService,
   cancelPluginAction,
@@ -63,6 +64,9 @@ import {
   listPluginKvKeys,
   listPluginServiceDependencies,
   openPluginExternalUrl,
+  pluginAiChat,
+  pluginAiChatStream,
+  pluginAiModels,
   precheckRegistration,
   previewConfigImport,
   previewTaskSchedule,
@@ -231,6 +235,12 @@ export function createPagesClientPort(): PagesPort {
       sendPluginNotification(registrationId, payload),
     openPluginExternalUrl: (registrationId, url) => openPluginExternalUrl(registrationId, url),
     revealPluginPath: (registrationId, localPath) => revealPluginPath(registrationId, localPath),
+    pluginAiModels: (registrationId) => pluginAiModels(registrationId),
+    pluginAiChat: (registrationId, request) => pluginAiChat(registrationId, request),
+    pluginAiChatStream: (registrationId, request) =>
+      pluginAiChatStream(registrationId, request),
+    abortPluginAiStream: (registrationId, streamId) =>
+      abortPluginAiStream(registrationId, streamId),
     getPluginKvUsage: (registrationId) => getPluginKvUsage(registrationId),
     clearPluginKv: (registrationId) => clearPluginKv(registrationId),
     getPluginThemeCatalog: () => getPluginThemeCatalog(),

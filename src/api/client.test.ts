@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 
 import {
   IpcErrorException,
+  abortPluginAiStream,
   applyConfigImport,
   archiveRegistration,
   bindPluginService,
@@ -71,6 +72,9 @@ import {
   markNotificationsRead,
   openPluginExternalUrl,
   parseIpcError,
+  pluginAiChat,
+  pluginAiChatStream,
+  pluginAiModels,
   precheckRegistration,
   previewConfigImport,
   previewTaskSchedule,
@@ -856,6 +860,35 @@ describe('typed Tauri client', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('reveal_plugin_path', {
       registrationId: 'plugin-1',
       localPath: 'D:\\Outputs\\a.png',
+    })
+
+    const aiRequest = {
+      model: 'fast',
+      messages: [{ role: 'user' as const, content: '你好' }],
+      temperature: 0.2,
+      max_tokens: 64,
+    }
+    await pluginAiModels('plugin-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('plugin_ai_models', {
+      registrationId: 'plugin-1',
+    })
+
+    await pluginAiChat('plugin-1', aiRequest)
+    expect(invokeMock).toHaveBeenLastCalledWith('plugin_ai_chat', {
+      registrationId: 'plugin-1',
+      request: aiRequest,
+    })
+
+    await pluginAiChatStream('plugin-1', aiRequest)
+    expect(invokeMock).toHaveBeenLastCalledWith('plugin_ai_chat_stream', {
+      registrationId: 'plugin-1',
+      request: aiRequest,
+    })
+
+    await abortPluginAiStream('plugin-1', 'pm-ai-1')
+    expect(invokeMock).toHaveBeenLastCalledWith('abort_plugin_ai_stream', {
+      registrationId: 'plugin-1',
+      streamId: 'pm-ai-1',
     })
 
     await getPluginKvUsage('plugin-1')

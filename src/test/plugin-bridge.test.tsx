@@ -190,7 +190,6 @@ describe('按帧绑定 MessageChannel 与 window.pm Bridge', () => {
     })
 
     for (const [id, method] of [
-      ['ai', 'ai.chat'],
       ['capability', 'capabilities.runTask'],
     ] as const) {
       channel.port1.receive({ type: 'pm:rpc', id, method, args: [] })
@@ -531,5 +530,185 @@ describe('host.openExternalUrl / host.revealPath 走真实受控命令（PMSP §
     const missing = createBridge({ permissions: ['host.open'] })
     const response = await rpcResponse(missing.bridge, missing.channel, 'h7', 'host.openExternalUrl', ['https://example.com'])
     expect(response.error).toMatchObject({ code: 'unsupported_capability' })
+  })
+})
+
+describe('ai.* 走真实受控命令（PMSP §27.3）', () => {
+  const request = {
+    model: 'fast',
+    messages: [{ role: 'user', content: '你好' }],
+    temperature: 0.2,
+    max_tokens: 64,
+  }
+
+  it('有 ai.gateway 权限时 models/chat 透传并根据策略返回', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['ai.gateway'] })
+    port.pluginAiModels = vi.fn().mockResolvedValue({
+      defaultModel: 'fast',
+      models: [{ alias: 'fast' }],
+    })
+    const chat = {
+      id: 'chatcmpl-1',
+      model: 'fast',
+      content: '你好！',
+      finishReason: 'stop',
+      usage: { promptTokens: 3, completionTokens: 2, totalTokens: 5 },
+    }
+    port.pluginAiChat = vi.fn().mockResolvedValue(chat)
+
+    const models = await rpcResponse(bridge, channel, 'ai1', 'ai.models', [])
+    expect(models.result).toEqual({ defaultModel: 'fast', models: [{ alias: 'fast' }] })
+    expect(port.pluginAiModels).toHaveBeenCalledWith(detail.registrationId)
+
+    const response = await rpcResponse(bridge, channel, 'ai2', 'ai.chat', [request])
+    expect(response.result).toEqual(chat)
+    expect(port.pluginAiChat).toHaveBeenCalledWith(detail.registrationId, request)
+  })
+
+  it('未授 ai.gateway 时请求前阻止为 forbidden，不触发 IPC', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['actions'] })
+    port.pluginAiModels = vi.fn()
+    port.pluginAiChat = vi.fn()
+    port.pluginAiChatStream = vi.fn()
+    port.abortPluginAiStream = vi.fn()
+    bridge.start()
+    for (const [id, method, args] of [
+      ['p1', 'ai.models', []],
+      ['p2', 'ai.chat', [request]],
+      ['p3', 'ai.chatStream', [request]],
+      ['p4', 'ai.abortStream', ['pm-ai-1']],
+    ] as const) {
+      channel.port1.receive({ type: 'pm:rpc', id, method, args })
+    }
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'p4')).toBe(true))
+    for (const id of ['p1', 'p2', 'p3', 'p4']) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'forbidden', message: expect.stringContaining('ai.gateway') },
+      })
+    }
+    expect(port.pluginAiModels).not.toHaveBeenCalled()
+    expect(port.pluginAiChat).not.toHaveBeenCalled()
+    expect(port.pluginAiChatStream).not.toHaveBeenCalled()
+    expect(port.abortPluginAiStream).not.toHaveBeenCalled()
+  })
+
+  it('请求参数非法返 invalid_argument；缺少端口命令为 unsupported_capability；错误码保留协议语义', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['ai.gateway'] })
+    port.pluginAiModels = vi.fn()
+    port.pluginAiChat = vi.fn().mockRejectedValue({ code: 'quota_exceeded', detail: 'quota_exceeded', message: 'rpm 超限' })
+    port.pluginAiChatStream = vi.fn().mockRejectedValue({ code: 'conflict', detail: 'concurrency_limit', message: '并发流超限' })
+    port.abortPluginAiStream = vi.fn()
+    bridge.start()
+    const invalid: Array<[string, string, unknown[]]> = [
+      ['i1', 'ai.chat', []],
+      ['i2', 'ai.chat', [{ messages: [] }]],
+      ['i3', 'ai.chat', [{ messages: [{ role: 'tool', content: 'x' }] }]],
+      ['i4', 'ai.chat', [{ messages: [{ role: 'user', content: 'x' }], max_tokens: 0 }]],
+      ['i5', 'ai.chat', [{ messages: [{ role: 'user', content: 'x' }], extra: true }]],
+      ['i6', 'ai.chatStream', [{ messages: [{ role: 'user', content: 'x' }], temperature: 'hot' }]],
+      ['i7', 'ai.abortStream', []],
+    ]
+    for (const [id, method, args] of invalid) {
+      channel.port1.receive({ type: 'pm:rpc', id, method, args })
+    }
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'i7')).toBe(true))
+    for (const [id] of invalid) {
+      expect(channel.port1.messages.find((m: any) => m.id === id)).toMatchObject({
+        error: { code: 'invalid_argument' },
+      })
+    }
+    expect(port.pluginAiChat).not.toHaveBeenCalled()
+    expect(port.pluginAiChatStream).not.toHaveBeenCalled()
+
+    channel.port1.receive({ type: 'pm:rpc', id: 'e1', method: 'ai.chat', args: [request] })
+    channel.port1.receive({ type: 'pm:rpc', id: 'e2', method: 'ai.chatStream', args: [request] })
+    await waitFor(() => expect(channel.port1.messages.some((m: any) => m.id === 'e2')).toBe(true))
+    expect(channel.port1.messages.find((m: any) => m.id === 'e1')).toMatchObject({
+      error: { code: 'quota_exceeded', message: 'rpm 超限' },
+    })
+    expect(channel.port1.messages.find((m: any) => m.id === 'e2')).toMatchObject({
+      error: { code: 'concurrency_limit', message: '并发流超限' },
+    })
+
+    const missing = createBridge({ permissions: ['ai.gateway'] })
+    const response = await rpcResponse(missing.bridge, missing.channel, 'n1', 'ai.models', [])
+    expect(response.error).toMatchObject({ code: 'unsupported_capability' })
+  })
+
+  it('chatStream 按契约先返回 streamId，再增量回放 chunk 与 done 响应，且结果帧不早于 RPC 结果', async () => {
+    const { bridge, channel, port } = createBridge({ permissions: ['ai.gateway'] })
+    const response = {
+      id: 'chatcmpl-s',
+      model: 'fast',
+      content: '你好',
+      finishReason: 'stop',
+      usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4 },
+    }
+    port.pluginAiChatStream = vi.fn().mockResolvedValue({
+      chunks: [
+        { delta: '你', finishReason: null },
+        { delta: '好', finishReason: 'stop' },
+      ],
+      response,
+    })
+    port.abortPluginAiStream = vi.fn().mockResolvedValue(undefined)
+    bridge.start()
+    channel.port1.receive({ type: 'pm:rpc', id: 'cs1', method: 'ai.chatStream', args: [request] })
+    await waitFor(() =>
+      expect(channel.port1.messages.some((m: any) => m.type === 'pm:ai.stream.done')).toBe(true),
+    )
+    const messages = channel.port1.messages as any[]
+    const resultIndex = messages.findIndex((m) => m.type === 'pm:rpc:result' && m.id === 'cs1')
+    const chunkIndexes = messages
+      .map((m, index) => (m.type === 'pm:ai.stream.chunk' ? index : -1))
+      .filter((index) => index >= 0)
+    const doneIndex = messages.findIndex((m) => m.type === 'pm:ai.stream.done')
+    const result = messages[resultIndex]
+    expect(result.result).toMatchObject({ streamId: expect.any(String) })
+    const streamId = result.result.streamId
+    expect(resultIndex).toBeLessThan(chunkIndexes[0])
+    expect(chunkIndexes.length).toBe(2)
+    expect(messages[chunkIndexes[0]]).toMatchObject({
+      type: 'pm:ai.stream.chunk',
+      streamId,
+      delta: '你',
+      finishReason: null,
+    })
+    expect(messages[chunkIndexes[1]]).toMatchObject({
+      type: 'pm:ai.stream.chunk',
+      streamId,
+      delta: '好',
+      finishReason: 'stop',
+    })
+    expect(messages[doneIndex]).toMatchObject({ type: 'pm:ai.stream.done', streamId, response })
+  })
+
+  it('abortStream 中止活动流并回 cancelled 帧；未知流返 not_found', async () => {
+    const { bridge, channel, port, detail } = createBridge({ permissions: ['ai.gateway'] })
+    port.pluginAiChatStream = vi.fn().mockResolvedValue({
+      chunks: [{ delta: 'a' }, { delta: 'b' }, { delta: 'c' }],
+      response: { id: 'c', model: 'fast', content: 'abc', finishReason: 'stop' },
+    })
+    port.abortPluginAiStream = vi.fn().mockResolvedValue(undefined)
+    bridge.start()
+    const started = (await bridge.rpc('ai.chatStream', [request])) as { streamId: string }
+    expect(port.abortPluginAiStream).not.toHaveBeenCalled()
+    const aborted = await bridge.rpc('ai.abortStream', [started.streamId])
+    expect(aborted).toBeNull()
+    expect(port.abortPluginAiStream).toHaveBeenCalledWith(detail.registrationId, started.streamId)
+    expect(channel.port1.messages.some((m: any) => m.type === 'pm:ai.stream.done')).toBe(false)
+    expect(
+      channel.port1.messages.find((m: any) => m.type === 'pm:ai.stream.error'),
+    ).toMatchObject({
+      streamId: started.streamId,
+      error: { code: 'cancelled' },
+    })
+    // Let any stray timer fire; nothing else should be emitted.
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(channel.port1.messages.some((m: any) => m.type === 'pm:ai.stream.done')).toBe(false)
+
+    await expect(bridge.rpc('ai.abortStream', [started.streamId])).rejects.toMatchObject({
+      code: 'not_found',
+    })
   })
 })

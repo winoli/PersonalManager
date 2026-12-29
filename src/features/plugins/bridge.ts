@@ -1,4 +1,9 @@
-import type { PluginActionRunView, PluginPackageDetail } from '@/api/client'
+import type {
+  PluginActionRunView,
+  PluginAiChatRequest,
+  PluginAiMessage,
+  PluginPackageDetail,
+} from '@/api/client'
 import type { PagesPort } from '@/components/pages/port'
 import type {
   Appearance,
@@ -59,6 +64,102 @@ export function frameThemeMessage(theme: PluginFrameTheme): PluginFrameTheme {
 
 function bridgeStringArg(value: unknown): string {
   return typeof value === 'string' ? value : ''
+}
+
+const BRIDGE_ERROR_CODES = new Set([
+  'unsupported_capability',
+  'conflict',
+  'not_ready',
+  'history_gone',
+  'forbidden',
+  'acl_denied',
+  'invalid_argument',
+  'not_found',
+  'concurrency_limit',
+  'quota_exceeded',
+  'gateway_unavailable',
+  'timeout',
+  'cancelled',
+  'internal_error',
+])
+
+function bridgeErrorCode(source: { code?: unknown; detail?: unknown }): string {
+  if (typeof source.code !== 'string') return 'internal_error'
+  if (typeof source.detail === 'string' && BRIDGE_ERROR_CODES.has(source.detail)) {
+    return source.detail
+  }
+  if (source.code === 'validation') return 'invalid_argument'
+  if (source.code === 'unavailable') return 'gateway_unavailable'
+  if (source.code === 'storage' || source.code === 'idempotency_unavailable') {
+    return 'internal_error'
+  }
+  return source.code
+}
+
+function validateBridgeAiChatRequest(value: unknown): PluginAiChatRequest {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new PluginBridgeError('invalid_argument', 'AI chat 请求必须是对象。')
+  }
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!['model', 'messages', 'temperature', 'max_tokens'].includes(key)) {
+      throw new PluginBridgeError('invalid_argument', `AI chat 请求包含未知字段 ${key}。`)
+    }
+  }
+  let model: string | undefined
+  if (record.model !== undefined && record.model !== null) {
+    if (typeof record.model !== 'string' || record.model.trim().length === 0) {
+      throw new PluginBridgeError('invalid_argument', 'AI chat 请求的 model 必须是非空字符串。')
+    }
+    model = record.model.trim()
+  }
+  if (!Array.isArray(record.messages) || record.messages.length === 0) {
+    throw new PluginBridgeError('invalid_argument', 'AI chat 请求的 messages 必须是非空数组。')
+  }
+  const messages: PluginAiMessage[] = []
+  for (const item of record.messages) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new PluginBridgeError('invalid_argument', 'messages 每项必须是 { role, content } 对象。')
+    }
+    const message = item as Record<string, unknown>
+    for (const key of Object.keys(message)) {
+      if (!['role', 'content'].includes(key)) {
+        throw new PluginBridgeError('invalid_argument', `message 包含未知字段 ${key}。`)
+      }
+    }
+    const role = message.role
+    if (role !== 'system' && role !== 'user' && role !== 'assistant') {
+      throw new PluginBridgeError('invalid_argument', 'message.role 必须是 system、user 或 assistant。')
+    }
+    if (typeof message.content !== 'string') {
+      throw new PluginBridgeError('invalid_argument', 'message.content 必须是字符串。')
+    }
+    messages.push({ role, content: message.content })
+  }
+  let temperature: number | undefined
+  if (record.temperature !== undefined && record.temperature !== null) {
+    if (typeof record.temperature !== 'number' || !Number.isFinite(record.temperature)) {
+      throw new PluginBridgeError('invalid_argument', 'AI chat 请求的 temperature 必须是有限数字。')
+    }
+    temperature = record.temperature
+  }
+  let maxTokens: number | undefined
+  if (record.max_tokens !== undefined && record.max_tokens !== null) {
+    if (
+      typeof record.max_tokens !== 'number' ||
+      !Number.isInteger(record.max_tokens) ||
+      record.max_tokens < 1
+    ) {
+      throw new PluginBridgeError('invalid_argument', 'AI chat 请求的 max_tokens 必须是正整数。')
+    }
+    maxTokens = record.max_tokens
+  }
+  return {
+    ...(model === undefined ? {} : { model }),
+    messages,
+    ...(temperature === undefined ? {} : { temperature }),
+    ...(maxTokens === undefined ? {} : { max_tokens: maxTokens }),
+  }
 }
 
 function requireBridgePermission(
@@ -143,18 +244,9 @@ function errorPayload(cause: unknown): { code: string; message: string; details?
     return { code: cause.code, message: cause.message, ...(cause.details === undefined ? {} : { details: cause.details }) }
   }
   if (typeof cause === 'object' && cause !== null) {
-    const source = cause as { code?: unknown; message?: unknown; data?: unknown }
-    const code = typeof source.code === 'string'
-      ? source.code === 'validation'
-        ? 'invalid_argument'
-        : source.code === 'unavailable'
-          ? 'gateway_unavailable'
-          : source.code === 'storage' || source.code === 'idempotency_unavailable'
-            ? 'internal_error'
-            : source.code
-      : 'internal_error'
+    const source = cause as { code?: unknown; detail?: unknown; message?: unknown; data?: unknown }
     return {
-      code,
+      code: bridgeErrorCode(source),
       message: typeof source.message === 'string' ? source.message : String(cause),
       ...(source.data === undefined ? {} : { details: source.data }),
     }
@@ -180,6 +272,11 @@ export class FrameBridge {
   private active = true
   private started = false
   private readonly runs = new Set<string>()
+  private readonly aiStreams = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout> | null; cancelled: boolean }
+  >()
+  private streamSequence = 0
 
   constructor(options: FrameBridgeOptions) {
     this.channel = options.channel
@@ -442,10 +539,76 @@ export class FrameBridge {
         await this.port.revealPluginPath(this.detail.registrationId, localPath)
         return null
       }
-      case 'ai.models':
-      case 'ai.chat':
-      case 'ai.chatStream':
-      case 'ai.abortStream':
+      case 'ai.models': {
+        requireBridgePermission(this.detail.permissions, 'ai.gateway', 'ai.models')
+        if (!this.port.pluginAiModels) throw notWired('pm.ai.models')
+        return this.port.pluginAiModels(this.detail.registrationId)
+      }
+      case 'ai.chat': {
+        requireBridgePermission(this.detail.permissions, 'ai.gateway', 'ai.chat')
+        const request = validateBridgeAiChatRequest(args[0])
+        if (!this.port.pluginAiChat) throw notWired('pm.ai.chat')
+        return this.port.pluginAiChat(this.detail.registrationId, request)
+      }
+      case 'ai.chatStream': {
+        requireBridgePermission(this.detail.permissions, 'ai.gateway', 'ai.chatStream')
+        const request = validateBridgeAiChatRequest(args[0])
+        if (!this.port.pluginAiChatStream) throw notWired('pm.ai.chatStream')
+        const result = await this.port.pluginAiChatStream(this.detail.registrationId, request)
+        const streamId = `pm-ai-${++this.streamSequence}`
+        const stream = { timer: null as ReturnType<typeof setTimeout> | null, cancelled: false }
+        this.aiStreams.set(streamId, stream)
+        let index = 0
+        const step = () => {
+          const current = this.aiStreams.get(streamId)
+          if (!current || current.cancelled || !this.active) return
+          current.timer = null
+          if (index < result.chunks.length) {
+            const chunk = result.chunks[index]
+            index += 1
+            this.channel.port1.postMessage({
+              type: 'pm:ai.stream.chunk',
+              streamId,
+              delta: chunk.delta,
+              finishReason: chunk.finishReason ?? null,
+            })
+            current.timer = setTimeout(step, 10)
+            return
+          }
+          this.aiStreams.delete(streamId)
+          this.channel.port1.postMessage({
+            type: 'pm:ai.stream.done',
+            streamId,
+            response: result.response,
+          })
+        }
+        stream.timer = setTimeout(step, 10)
+        return { streamId }
+      }
+      case 'ai.abortStream': {
+        requireBridgePermission(this.detail.permissions, 'ai.gateway', 'ai.abortStream')
+        const streamId = bridgeStringArg(args[0])
+        if (!streamId) {
+          throw new PluginBridgeError('invalid_argument', 'ai.abortStream 需要非空 streamId。')
+        }
+        if (!this.port.abortPluginAiStream) throw notWired('pm.ai.abortStream')
+        const stream = this.aiStreams.get(streamId)
+        if (!stream) {
+          throw new PluginBridgeError('not_found', `AI 流 ${streamId} 不存在或已结束。`)
+        }
+        stream.cancelled = true
+        if (stream.timer !== null) clearTimeout(stream.timer)
+        this.aiStreams.delete(streamId)
+        if (this.active) {
+          this.channel.port1.postMessage({
+            type: 'pm:ai.stream.error',
+            streamId,
+            error: { code: 'cancelled', message: 'AI 流已被插件中止。' },
+          })
+        }
+        await this.port.abortPluginAiStream(this.detail.registrationId, streamId)
+        return null
+      }
       case 'capabilities.list':
       case 'capabilities.taskStatus':
       case 'capabilities.runTask':
@@ -503,6 +666,11 @@ export class FrameBridge {
     if (!this.active) return
     this.active = false
     this.ready = false
+    for (const stream of this.aiStreams.values()) {
+      stream.cancelled = true
+      if (stream.timer !== null) clearTimeout(stream.timer)
+    }
+    this.aiStreams.clear()
     this.channel.port1.onmessage = null
     const runIds = [...this.runs]
     this.runs.clear()

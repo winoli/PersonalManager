@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const listenMock = vi.hoisted(() => vi.fn())
 
 const clientMocks = vi.hoisted(() => ({
+  abortPluginAiStream: vi.fn(),
   applyConfigImport: vi.fn(),
   cancelQueuedRequest: vi.fn(),
   createAiModelRoute: vi.fn(),
@@ -53,6 +54,9 @@ const clientMocks = vi.hoisted(() => ({
   listNotificationRoutes: vi.fn(),
   listPluginKvKeys: vi.fn(),
   openPluginExternalUrl: vi.fn(),
+  pluginAiChat: vi.fn(),
+  pluginAiChatStream: vi.fn(),
+  pluginAiModels: vi.fn(),
   precheckRegistration: vi.fn(),
   previewConfigImport: vi.fn(),
   previewTaskSchedule: vi.fn(),
@@ -784,6 +788,27 @@ describe('createPagesClientPort（真实 IPC 适配）', () => {
 
     await expect(port.revealPluginPath!('reg-1', 'D:\\Outputs\\a.png')).resolves.toBeUndefined()
     expect(clientMocks.revealPluginPath).toHaveBeenCalledWith('reg-1', 'D:\\Outputs\\a.png')
+  })
+
+  it('window.pm 的 ai.* 方法调用对应 client 函数并原样透传', async () => {
+    const port = createPagesClientPort()
+    const models = { defaultModel: 'fast', models: [{ alias: 'fast' }] }
+    const chat = { id: 'c1', model: 'fast', content: '你好', finishReason: 'stop' }
+    const stream = { chunks: [{ delta: '你' }], response: chat }
+    clientMocks.pluginAiModels.mockResolvedValue(models)
+    clientMocks.pluginAiChat.mockResolvedValue(chat)
+    clientMocks.pluginAiChatStream.mockResolvedValue(stream)
+    clientMocks.abortPluginAiStream.mockResolvedValue(undefined)
+    const request = { model: 'fast', messages: [{ role: 'user' as const, content: '你好' }] }
+
+    await expect(port.pluginAiModels!('reg-1')).resolves.toEqual(models)
+    expect(clientMocks.pluginAiModels).toHaveBeenCalledWith('reg-1')
+    await expect(port.pluginAiChat!('reg-1', request)).resolves.toEqual(chat)
+    expect(clientMocks.pluginAiChat).toHaveBeenCalledWith('reg-1', request)
+    await expect(port.pluginAiChatStream!('reg-1', request)).resolves.toEqual(stream)
+    expect(clientMocks.pluginAiChatStream).toHaveBeenCalledWith('reg-1', request)
+    await expect(port.abortPluginAiStream!('reg-1', 'pm-ai-1')).resolves.toBeUndefined()
+    expect(clientMocks.abortPluginAiStream).toHaveBeenCalledWith('reg-1', 'pm-ai-1')
   })
 })
 

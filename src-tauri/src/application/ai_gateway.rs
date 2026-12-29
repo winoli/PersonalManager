@@ -2917,6 +2917,34 @@ impl AiGateway {
                 return error_response(error.status_code(), code, &error.message, audit_id);
             }
         };
+        self.proxy_chat_completion_as(principal, request, started, now, created_at)
+    }
+
+    /// Plugin bridge (`window.pm.ai.*`) model proxy entry point. The plugin
+    /// registration is the principal; admission, model allowlist, quota,
+    /// failover and audit semantics are shared with the `PM_AI_TOKEN` flow.
+    pub fn proxy_chat_completion_for_plugin(
+        &self,
+        registration_id: &str,
+        request: Value,
+    ) -> ProxyResponse {
+        let started = Instant::now();
+        let now = self.inner.clock.now();
+        let created_at = format_ts(now);
+        let principal = GatewayPrincipal::Plugin {
+            registration_id: registration_id.to_string(),
+        };
+        self.proxy_chat_completion_as(principal, request, started, now, created_at)
+    }
+
+    fn proxy_chat_completion_as(
+        &self,
+        principal: GatewayPrincipal,
+        request: Value,
+        started: Instant,
+        now: DateTime<Utc>,
+        created_at: String,
+    ) -> ProxyResponse {
         let audit_type = principal.audit_type();
         let audit_id_value = principal.audit_id();
         let target_registration = principal.target_registration_id();
