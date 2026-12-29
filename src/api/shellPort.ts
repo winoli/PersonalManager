@@ -366,6 +366,52 @@ function toNotificationQuery(limit?: number): NotificationQuery {
   return limit === undefined ? {} : { limit }
 }
 
+export interface ShellInvalidationEvent {
+  revision: number
+  scopes: string[]
+}
+
+/**
+ * Subscribes to backend `pm-invalidation` events (post-commit read-model
+ * revisions). Follows the same cleanup contract as `navigationEvents.ts`:
+ * unsubscribing before Tauri finishes registering the listener unregisters it
+ * as soon as registration completes, and a missing event bridge is ignored.
+ */
+export async function subscribeInvalidation(
+  listener: (event: ShellInvalidationEvent) => void,
+): Promise<() => void> {
+  let active = true
+  let unlisten: UnlistenFn | null = null
+  try {
+    const stop = await listen<ShellInvalidationEvent>('pm-invalidation', (event) => {
+      if (!active) return
+      const payload = event.payload
+      if (!payload || typeof payload.revision !== 'number') return
+      const scopes = Array.isArray(payload.scopes)
+        ? payload.scopes.filter((scope): scope is string => typeof scope === 'string')
+        : []
+      listener({ revision: payload.revision, scopes })
+    })
+    if (active) {
+      unlisten = stop
+    } else {
+      // Unsubscribed before Tauri finished registering the listener.
+      stop()
+    }
+  } catch {
+    // No Tauri event bridge (e.g. plain browser preview): nothing to clean up.
+  }
+  return () => {
+    if (!active) return
+    active = false
+    if (unlisten) {
+      const stop = unlisten
+      unlisten = null
+      stop()
+    }
+  }
+}
+
 /**
  * Builds the shell data port backed by the real Tauri IPC commands.
  *

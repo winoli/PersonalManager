@@ -23,8 +23,11 @@
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Busy timeout applied to every connection, in milliseconds.
 pub const BUSY_TIMEOUT_MS: i64 = 5_000;
@@ -81,9 +84,126 @@ impl From<std::io::Error> for DbError {
 /// therefore no way to smuggle a write through a read.
 pub type ReadRow = serde_json::Map<String, serde_json::Value>;
 
+/// Read-model scope carried by an invalidation event. The schema currently
+/// keeps a single global revision row, so every commit invalidates `global`;
+/// the list is kept so finer-grained scopes can be added without changing the
+/// event contract.
+pub const INVALIDATION_SCOPE_GLOBAL: &str = "global";
+
+/// Default coalescing window for post-commit invalidations (50–100 ms).
+pub const INVALIDATION_THROTTLE_WINDOW: Duration = Duration::from_millis(80);
+
+/// Payload delivered to the invalidation sink: the latest committed global
+/// revision plus the read-model scopes it may have invalidated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvalidationEvent {
+    pub revision: i64,
+    pub scopes: Vec<String>,
+}
+
+/// Receives coalesced invalidation payloads after transactions commit.
+pub type InvalidationSink = Arc<dyn Fn(InvalidationEvent) + Send + Sync>;
+
+/// Scopes invalidated by a commit today (kept as a list for future splits).
+pub fn invalidation_scopes() -> Vec<String> {
+    vec![INVALIDATION_SCOPE_GLOBAL.to_string()]
+}
+
+struct InvalidationState {
+    pending: Mutex<Option<i64>>,
+    cond: Condvar,
+    stop: AtomicBool,
+    window: Duration,
+    sink: InvalidationSink,
+}
+
+impl InvalidationState {
+    fn notify(&self, revision: i64) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some(pending.map_or(revision, |current| current.max(revision)));
+        self.cond.notify_one();
+    }
+
+    /// Drain loop: waits for the first pending revision, then collects every
+    /// commit landing within one coalescing window and emits the latest
+    /// revision exactly once.
+    fn run(self: Arc<Self>) {
+        loop {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while pending.is_none() && !self.stop.load(Ordering::SeqCst) {
+                pending = self
+                    .cond
+                    .wait(pending)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if pending.is_none() && self.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let deadline = Instant::now() + self.window;
+            loop {
+                if self.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (guard, _) = self
+                    .cond
+                    .wait_timeout(pending, deadline - now)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending = guard;
+            }
+            let revision = match pending.take() {
+                Some(revision) => revision,
+                None => continue,
+            };
+            drop(pending);
+            if self.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            (self.sink)(InvalidationEvent {
+                revision,
+                scopes: invalidation_scopes(),
+            });
+        }
+    }
+}
+
+struct InvalidationPipeline {
+    state: Arc<InvalidationState>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for InvalidationPipeline {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::SeqCst);
+        self.state.cond.notify_all();
+        let handle = self
+            .thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Application database handle: one SQLite connection behind a mutex.
 pub struct Database {
     conn: Mutex<Connection>,
+    /// Optional post-commit invalidation pipeline (installed once, e.g. by
+    /// the Tauri setup hook). Empty by default: no thread, no per-commit work
+    /// beyond a single atomic load.
+    invalidation: OnceLock<InvalidationPipeline>,
 }
 
 impl Database {
@@ -96,9 +216,7 @@ impl Database {
     pub fn open_file(path: &Path) -> Result<Self, DbError> {
         let conn = open_file_connection(path)?;
         migrate_embedded(&conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::from_connection(conn))
     }
 
     /// [`Self::open_file`] with an explicit migrations **directory**
@@ -106,27 +224,28 @@ impl Database {
     pub fn open_file_with_migrations(path: &Path, migrations_dir: &Path) -> Result<Self, DbError> {
         let conn = open_file_connection(path)?;
         migrate(&conn, migrations_dir)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::from_connection(conn))
     }
 
     /// In-memory database (tests): PRAGMAs + **embedded** migrations, no WAL.
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = open_memory_connection()?;
         migrate_embedded(&conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::from_connection(conn))
     }
 
     /// [`Self::open_in_memory`] with an explicit migrations directory.
     pub fn open_in_memory_with_migrations(migrations_dir: &Path) -> Result<Self, DbError> {
         let conn = open_memory_connection()?;
         migrate(&conn, migrations_dir)?;
-        Ok(Self {
+        Ok(Self::from_connection(conn))
+    }
+
+    fn from_connection(conn: Connection) -> Self {
+        Self {
             conn: Mutex::new(conn),
-        })
+            invalidation: OnceLock::new(),
+        }
     }
 
     /// Run `f` inside a single write transaction (`IMMEDIATE`), then bump
@@ -145,15 +264,76 @@ impl Database {
     ///   [`Self::lock`]) on the same `Database`: the connection mutex is
     ///   not reentrant, so a nested call would deadlock. Nested work
     ///   happens on the `tx` handle you already hold.
+    ///
+    /// After the transaction commits and the connection mutex is released,
+    /// the committed revision is handed to the optional invalidation
+    /// pipeline (see [`Self::set_invalidation_sink`]). Rolled-back
+    /// transactions never notify.
     pub fn with_write_txn<F, T>(&self, f: F) -> Result<T, DbError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     {
-        self.with_write_txn_inner(|tx| {
+        let mut committed_revision: Option<i64> = None;
+        let result = self.with_write_txn_inner(|tx| {
             let value = f(tx)?;
-            bump_revision(tx)?;
+            let revision = bump_revision(tx)?;
+            committed_revision = Some(revision);
             Ok(value)
-        })
+        });
+        match result {
+            Ok(value) => {
+                // `with_write_txn_inner` has returned, so the transaction is
+                // committed and the connection lock is released before any
+                // sink sees the event.
+                if let Some(revision) = committed_revision {
+                    self.notify_committed(revision);
+                }
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Install the post-commit invalidation sink (throttled with
+    /// [`INVALIDATION_THROTTLE_WINDOW`]). Returns `false` when a sink was
+    /// already installed or the drain thread could not be started.
+    pub fn set_invalidation_sink(&self, sink: InvalidationSink) -> bool {
+        self.set_invalidation_sink_with_window(sink, INVALIDATION_THROTTLE_WINDOW)
+    }
+
+    /// [`Self::set_invalidation_sink`] with an explicit coalescing window
+    /// (tests use a short but deterministic window).
+    pub fn set_invalidation_sink_with_window(
+        &self,
+        sink: InvalidationSink,
+        window: Duration,
+    ) -> bool {
+        let state = Arc::new(InvalidationState {
+            pending: Mutex::new(None),
+            cond: Condvar::new(),
+            stop: AtomicBool::new(false),
+            window,
+            sink,
+        });
+        let worker = Arc::clone(&state);
+        let thread = match std::thread::Builder::new()
+            .name("pm-invalidation".to_string())
+            .spawn(move || worker.run())
+        {
+            Ok(thread) => thread,
+            Err(_) => return false,
+        };
+        let pipeline = InvalidationPipeline {
+            state,
+            thread: Mutex::new(Some(thread)),
+        };
+        self.invalidation.set(pipeline).is_ok()
+    }
+
+    fn notify_committed(&self, revision: i64) {
+        if let Some(pipeline) = self.invalidation.get() {
+            pipeline.state.notify(revision);
+        }
     }
 
     /// Raw write transaction: commit on `Ok`, roll back on `Err`, **no**
@@ -3378,6 +3558,143 @@ mod tests {
             violations.is_empty(),
             "PRAGMA foreign_key_check must return no rows, got: {violations:?}"
         );
+    }
+
+    fn wait_events(
+        events: &Arc<Mutex<Vec<InvalidationEvent>>>,
+        expected: usize,
+        timeout: std::time::Duration,
+    ) -> Vec<InvalidationEvent> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let snapshot = events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if snapshot.len() >= expected || std::time::Instant::now() >= deadline {
+                return snapshot;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn post_commit_hook_emits_incremented_revision_and_global_scope() {
+        let db = db();
+        let events: Arc<Mutex<Vec<InvalidationEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        assert!(db.set_invalidation_sink(Arc::new(move |event| {
+            captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+        })));
+
+        db.with_write_txn(|_tx| Ok::<_, DbError>(())).unwrap();
+
+        let events = wait_events(&events, 1, std::time::Duration::from_secs(2));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].revision, 1);
+        assert_eq!(events[0].scopes, vec!["global".to_string()]);
+        assert_eq!(db.current_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn rolled_back_transaction_does_not_emit_invalidation() {
+        let db = db();
+        let events: Arc<Mutex<Vec<InvalidationEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        assert!(db.set_invalidation_sink(Arc::new(move |event| {
+            captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+        })));
+
+        let result = db.with_write_txn(|_tx| Err::<(), _>(DbError::Msg("nope".to_string())));
+        assert!(result.is_err());
+
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let events = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(events.is_empty(), "rollback must not emit: {events:?}");
+        assert_eq!(db.current_revision().unwrap(), 0);
+    }
+
+    #[test]
+    fn invalidation_sink_runs_after_connection_lock_is_released() {
+        let db = Arc::new(db());
+        let weak = Arc::downgrade(&db);
+        let observed: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&observed);
+        assert!(db.set_invalidation_sink(Arc::new(move |event| {
+            // Re-locking the same Database from inside the sink would deadlock
+            // if the hook ran while the write transaction still held the
+            // connection mutex.
+            let revision = match weak.upgrade() {
+                Some(db) => db.current_revision().map_err(|error| error.to_string()),
+                None => Err("database dropped".to_string()),
+            };
+            captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((event, revision));
+        })));
+
+        db.with_write_txn(|_tx| Ok::<_, DbError>(())).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let snapshot = observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some((event, revision)) = snapshot.first() {
+                assert_eq!(event.revision, 1);
+                assert_eq!(revision, &Ok(1));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sink did not observe the commit outside the lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn rapid_commits_coalesce_into_single_invalidation_with_latest_revision() {
+        let db = db();
+        let events: Arc<Mutex<Vec<InvalidationEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        assert!(db.set_invalidation_sink_with_window(
+            Arc::new(move |event| {
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event);
+            }),
+            std::time::Duration::from_millis(80),
+        ));
+
+        for _ in 0..3 {
+            db.with_write_txn(|_tx| Ok::<_, DbError>(())).unwrap();
+        }
+
+        let emitted = wait_events(&events, 1, std::time::Duration::from_secs(2));
+        assert_eq!(emitted.len(), 1, "coalesced within window: {emitted:?}");
+        assert_eq!(emitted[0].revision, 3);
+        assert_eq!(emitted[0].scopes, vec!["global".to_string()]);
+
+        // The window drains completely: no stale duplicate event follows.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let emitted = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(emitted.len(), 1, "no trailing duplicate: {emitted:?}");
     }
 }
 

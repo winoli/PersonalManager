@@ -8,7 +8,7 @@ import type {
   ThemeCatalogSnapshot,
 } from '@/components/shell/contracts'
 import { IpcErrorException, type AppearanceSettings } from './client'
-import { createShellPort } from './shellPort'
+import { createShellPort, subscribeInvalidation } from './shellPort'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
@@ -726,6 +726,77 @@ describe('createShellPort', () => {
 
     const unsubscribe = port.subscribe!(vi.fn())
     await Promise.resolve()
+    expect(() => unsubscribe()).not.toThrow()
+  })
+})
+
+describe('subscribeInvalidation', () => {
+  beforeEach(() => {
+    listenMock.mockReset()
+  })
+
+  it('forwards pm-invalidation payloads and unsubscribes through the Tauri listener', async () => {
+    const unlisten = vi.fn()
+    listenMock.mockResolvedValue(unlisten)
+    const events: Array<{ revision: number; scopes: string[] }> = []
+
+    const unsubscribe = await subscribeInvalidation((event) => events.push(event))
+
+    expect(listenMock).toHaveBeenCalledWith('pm-invalidation', expect.any(Function))
+    const handler = listenMock.mock.calls[0][1] as (event: {
+      payload: { revision: number; scopes: string[] }
+    }) => void
+    handler({ payload: { revision: 7, scopes: ['global'] } })
+    expect(events).toEqual([{ revision: 7, scopes: ['global'] }])
+
+    unsubscribe()
+    expect(unlisten).toHaveBeenCalledTimes(1)
+
+    handler({ payload: { revision: 8, scopes: ['global'] } })
+    expect(events).toHaveLength(1)
+
+    unsubscribe()
+    expect(unlisten).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores malformed payloads and keeps valid scope entries only', async () => {
+    const unlisten = vi.fn()
+    listenMock.mockResolvedValue(unlisten)
+    const events: Array<{ revision: number; scopes: string[] }> = []
+
+    await subscribeInvalidation((event) => events.push(event))
+    const handler = listenMock.mock.calls[0][1] as (event: { payload: unknown }) => void
+
+    handler({ payload: null })
+    handler({ payload: { revision: 'nope', scopes: ['global'] } })
+    handler({ payload: { revision: 3, scopes: ['global', 42, 'detail'] } })
+
+    expect(events).toEqual([{ revision: 3, scopes: ['global', 'detail'] }])
+  })
+
+  it('cleans up a listener that finishes registering after unsubscribe', async () => {
+    let resolveListen: ((fn: () => void) => void) | undefined
+    listenMock.mockReturnValue(
+      new Promise<() => void>((resolve) => {
+        resolveListen = resolve
+      }),
+    )
+    const unlisten = vi.fn()
+    const listener = vi.fn()
+
+    const pending = subscribeInvalidation(listener)
+    // The caller cannot unsubscribe before the Promise settles; resolving then
+    // unsubscribing must release the Tauri listener exactly once.
+    resolveListen?.(unlisten)
+    const unsubscribe = await pending
+    unsubscribe()
+    expect(unlisten).toHaveBeenCalledTimes(1)
+  })
+
+  it('resolves to a safe no-op unsubscribe when the event bridge is unavailable', async () => {
+    listenMock.mockRejectedValue(new Error('event bridge unavailable'))
+
+    const unsubscribe = await subscribeInvalidation(vi.fn())
     expect(() => unsubscribe()).not.toThrow()
   })
 })

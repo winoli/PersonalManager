@@ -173,6 +173,12 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            {
+                let invalidation_handle = handle.clone();
+                setup_lifecycle.database().set_invalidation_sink(Arc::new(move |event| {
+                    let _ = invalidation_handle.emit("pm-invalidation", &event);
+                }));
+            }
             let listener_handle = handle.clone();
             setup_lifecycle.add_navigation_listener(Arc::new(move |target| {
                 if let Some(window) = listener_handle.get_webview_window("main") {
