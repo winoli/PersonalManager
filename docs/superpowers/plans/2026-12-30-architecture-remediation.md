@@ -33,6 +33,7 @@
 - [x] 3.2g `lifecycle.rs`（3,355 行，生产 1,566）拆分 `80d57d6`：根 389 行 + startup/shutdown/recovery/threads/activation/notifications/types 七子模块（最大 305 行）+ tests/ 七文件，13 测试不减；停机流水线顺序语义原样、单实例闸门原子块未拆动
 - [x] 3.2h `commands.rs`（9,112 行）拆分 `650f732`：根 40 行 + state/error/shell/tasks/services/plugins(+ai/capabilities/kv)/gateway/notifications/config/history 十二子域（最大 695 行）+ tests/ 十二文件，33 测试不减；lib.rs generate_handler! 路径不变
 - [x] 3.2i `ai_gateway.rs`（5,535 行）拆分 `b9ccc7d`：根 612 行 + providers/routes/quota/tokens/proxy/callers/audit/policy 八子模块（最大 753 行）+ tests/ 八文件，16 测试不减；HttpTransport 接缝未动（真流式属阶段四）
+- [x] 3.3 lib.rs 公开面收敛 + dead_code 清零 `69aa5be`+`965187f`：八个顶层模块 pub→pub(crate)、新增 #[doc(hidden)] testing_facade 窄门面（acceptance 路径改指门面）、36 处 blanket allow(dead_code) 全清零（rg 0 命中）；新暴露死代码按删除/测试门控/条目级 allow+理由三档处置，clippy -D warnings 恢复全绿
 - [ ] 3.3 `lib.rs` 收敛为 `pub(crate) mod` + 窄门面（testing_facade）；分批移除 36 处 `#![allow(dead_code)]`
 - [ ] 3.4 specta/tauri-specta 自动生成 `src/api/generated.ts`，替代 2,704 行手写 client.ts DTO
 - [x] 3.5 前端 `components/pages/` 42 个扁平文件按特性归位 `53ba527`：features/{dashboard,tasks,services,gateway,history,register} + shared/ui（19 个跨特性复用）；git mv 保历史、`@/` 别名引用、406 项测试不减
