@@ -96,7 +96,8 @@ describe('4.4 服务详情页', () => {
     renderService(port)
 
     expect(await screen.findByText('已就绪')).toBeInTheDocument()
-    expect(screen.getByText(/已运行 \d{2}:\d{2}/)).toBeInTheDocument()
+    // 时长随墙钟增长（h:mm:ss / mm:ss 均可），用 \d+ 兼容三位以上小时
+    expect(screen.getByText(/已运行 \d+:\d{2}/)).toBeInTheDocument()
     const openWeb = screen.getByRole('link', { name: '打开网页' })
     // WebView2 中 <a target="_blank"> 无法唤起系统浏览器：外链改为可访问链接按钮，
     // 经 opener 插件真实打开，不再携带 href/target。
