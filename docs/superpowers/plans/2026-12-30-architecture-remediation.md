@@ -32,6 +32,7 @@
 - [x] 3.2f `service_service.rs`（4,101 行，生产 1,420）拆分 + 抖动根治 `2f020a0`：根 27 行 + error/types/session/events/commands 五子模块（最大 504 行）+ tests/ 七文件；根因为 actor 响应预算 80/150ms 被并行负载挤爆，4 个测试预算放宽 + Condvar 事件门替换轮询，8 路压力 6/8 失败→0；残余风险（task_service/request_watch 既有抖动）记录待阶段四 CI 前再压测
 - [x] 3.2g `lifecycle.rs`（3,355 行，生产 1,566）拆分 `80d57d6`：根 389 行 + startup/shutdown/recovery/threads/activation/notifications/types 七子模块（最大 305 行）+ tests/ 七文件，13 测试不减；停机流水线顺序语义原样、单实例闸门原子块未拆动
 - [x] 3.2h `commands.rs`（9,112 行）拆分 `650f732`：根 40 行 + state/error/shell/tasks/services/plugins(+ai/capabilities/kv)/gateway/notifications/config/history 十二子域（最大 695 行）+ tests/ 十二文件，33 测试不减；lib.rs generate_handler! 路径不变
+- [x] 3.2i `ai_gateway.rs`（5,535 行）拆分 `b9ccc7d`：根 612 行 + providers/routes/quota/tokens/proxy/callers/audit/policy 八子模块（最大 753 行）+ tests/ 八文件，16 测试不减；HttpTransport 接缝未动（真流式属阶段四）
 - [ ] 3.3 `lib.rs` 收敛为 `pub(crate) mod` + 窄门面（testing_facade）；分批移除 36 处 `#![allow(dead_code)]`
 - [ ] 3.4 specta/tauri-specta 自动生成 `src/api/generated.ts`，替代 2,704 行手写 client.ts DTO
 - [x] 3.5 前端 `components/pages/` 42 个扁平文件按特性归位 `53ba527`：features/{dashboard,tasks,services,gateway,history,register} + shared/ui（19 个跨特性复用）；git mv 保历史、`@/` 别名引用、406 项测试不减
