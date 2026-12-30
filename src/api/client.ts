@@ -10,100 +10,34 @@
  */
 import { invoke } from '@tauri-apps/api/core'
 import type { InvokeArgs } from '@tauri-apps/api/core'
+import type * as G from './generated'
+import { commands } from './generated'
 
 // ---------------------------------------------------------------------------
 // Shared enums / value objects
 // ---------------------------------------------------------------------------
 
-export type SummaryKind =
-  | 'unavailable'
-  | 'stopping'
-  | 'running'
-  | 'waiting'
-  | 'attention'
-  | 'idle'
-
-export type ExecutionState =
-  | 'starting'
-  | 'running'
-  | 'waiting_retry'
-  | 'stopping'
-  | 'succeeded'
-  | 'failed'
-  | 'timed_out'
-  | 'cancelled'
-  | 'interrupted'
-
-export type AttemptState =
-  | 'created'
-  | 'starting'
-  | 'running'
-  | 'stopping'
-  | 'succeeded'
-  | 'failed'
-  | 'timed_out'
-  | 'cancelled'
-  | 'interrupted'
-
-export type FailureReason =
-  | 'non_zero_exit'
-  | 'spawn_failed'
-  | 'timed_out'
-  | 'user_cancelled'
-  | 'client_interrupted'
-
-export type ServiceState =
-  | 'stopped'
-  | 'starting'
-  | 'ready'
-  | 'running_not_ready'
-  | 'start_failed'
-  | 'crashed'
-  | 'waiting_restart'
-  | 'stopping'
-  | 'restart_failed'
-
-export type OverlapPolicy = 'skip' | 'queue_one' | 'parallel'
-
+export type SummaryKind = G.SummaryKind
+export type ExecutionState = G.ExecutionState
+export type AttemptState = G.AttemptState
+export type FailureReason = G.FailureReason
+export type ServiceState = G.ServiceState
+export type OverlapPolicy = G.OverlapPolicy
 export type RegistrationKind = 'task' | 'service' | 'plugin'
 
-export type RequestOutcome = 'started' | 'queued' | 'skipped'
-
-export type RequestStatus = 'queued' | 'started' | 'replaced' | 'cancelled' | 'skipped'
-
-export type RequestReason =
-  | 'overlap'
-  | 'parallel_limit'
-  | 'user'
-  | 'shutdown'
-  | 'recovery'
-  | 'authorization_changed'
-  | 'package_changed'
-  | 'validation_failed'
-
-export type ActivityCategory =
-  | 'task'
-  | 'service'
-  | 'plugin'
-  | 'gateway'
-  | 'notify'
-  | 'protocol'
-  | 'system'
-
-export type ActivitySeverity = 'info' | 'warning' | 'error'
-
-export type GatewayNavStatus = 'ready' | 'idle' | 'error'
-
+export type RequestOutcome = G.RequestOutcome
+export type RequestStatus = G.RequestStatus
+export type RequestReason = G.RequestReason
+export type ActivityCategory = G.ActivityCategory
+export type ActivitySeverity = G.ActivitySeverity
+export type GatewayNavStatus = G.GatewayNavStatus
 export type BuiltInThemeId = 'notion-linear' | 'cyberpunk-2077'
 export type ThemePreference = 'system' | BuiltInThemeId
 export type Density = 'comfortable' | 'compact'
 
 export type RecoveryChainState = 'active' | 'waiting_restart' | 'restart_failed' | 'cancelled'
 
-export interface ReadyLink {
-  label: string
-  url: string
-}
+export type ReadyLink = G.ReadyLinkDto
 
 export interface AllowedAction {
   action: string
@@ -266,6 +200,25 @@ async function call<T>(command: string, args?: InvokeArgs): Promise<T> {
   try {
     return await invoke<T>(command, args)
   } catch (error) {
+    throw new IpcErrorException(parseIpcError(error))
+  }
+}
+
+/**
+ * Unwrap a tauri-specta Result into the existing client throw/IpcErrorException
+ * semantics so migrated call sites preserve behavior.
+ *
+ * The generic T is driven by the client function's declared return type (kept
+ * hand-written for now where generated shapes diverge). Runtime payload is the
+ * tauri-specta/serde source of truth; this cast only bridges the two type views.
+ */
+async function unwrap<T>(p: Promise<G.Result<any, unknown>>): Promise<T> {
+  try {
+    const r = await p
+    if (r.status === 'ok') return r.data as T
+    throw new IpcErrorException(parseIpcError(r.error))
+  } catch (error) {
+    if (error instanceof IpcErrorException) throw error
     throw new IpcErrorException(parseIpcError(error))
   }
 }
@@ -468,22 +421,10 @@ export interface NotificationPage {
 
 // -- Multi-channel notification routing (doc/01 §6.6.1) -------------------
 
-export type NotificationChannelType =
-  | 'windows_native'
-  | 'webhook'
-  | 'onebot_v11'
-  | 'bark'
-  | 'feishu_bot'
-  | 'dingtalk_bot'
-
-export type NotificationLevel = 'info' | 'warning' | 'error'
-
+export type NotificationChannelType = G.ChannelType
+export type NotificationLevel = G.NotificationLevel
 /** Write-only credential payload; never returned by the backend. */
-export interface NotificationChannelCredentials {
-  token?: string
-  secret?: string
-  deviceKey?: string
-}
+export type NotificationChannelCredentials = G.ChannelCredentials
 
 export interface NotificationChannelInput {
   name: string
@@ -513,13 +454,7 @@ export interface NotificationChannelView {
   updatedAt: string
 }
 
-export type NotificationRouteSourceScope =
-  | 'all'
-  | 'tasks'
-  | 'services'
-  | 'gateway_system'
-  | 'registrations'
-
+export type NotificationRouteSourceScope = G.RouteSourceScope
 export interface NotificationRouteInput {
   name: string
   enabled?: boolean
@@ -544,13 +479,7 @@ export interface NotificationRoute {
   updatedAt: string
 }
 
-export type NotificationDeliveryStatus =
-  | 'delivered'
-  | 'failed'
-  | 'rate_limited'
-  | 'suppressed_quiet_hours'
-  | 'skipped'
-
+export type NotificationDeliveryStatus = G.DeliveryStatus
 export interface NotificationDeliveryQuery {
   channelId?: string | null
   status?: NotificationDeliveryStatus | null
@@ -573,15 +502,7 @@ export interface NotificationDeliveryRecord {
   durationMs: number | null
 }
 
-export interface NotificationTestResult {
-  ok: boolean
-  status: NotificationDeliveryStatus
-  attempts: number
-  httpStatus: number | null
-  errorSummary: string | null
-  deliveryId: number | null
-  channelId: string
-}
+export type NotificationTestResult = G.TestNotificationResult
 
 export interface QuietHours {
   enabled?: boolean
@@ -674,8 +595,7 @@ export interface ScriptAiPolicy {
   updatedAt?: string
 }
 
-export type PrincipalType = 'external_caller' | 'plugin'
-
+export type PrincipalType = G.PrincipalType
 export interface ExternalCallerInput {
   name: string
   enabled?: boolean
@@ -734,14 +654,8 @@ export interface CallerScriptPermission {
   updatedAt: string
 }
 
-export type GatewayEntryType = 'ai_proxy' | 'http_api' | 'mcp' | 'plugin_bridge'
-
-export type AuditPrincipalType =
-  | 'run_scoped_script'
-  | 'external_caller'
-  | 'plugin'
-  | 'system'
-
+export type GatewayEntryType = G.GatewayEntryType
+export type AuditPrincipalType = G.AuditPrincipalType
 export interface GatewayAuditQuery {
   principalId?: string | null
   entryType?: GatewayEntryType | null
@@ -1020,8 +934,7 @@ export interface UpdateAppearanceSettingsRequest {
 // Config export / import DTOs (schemas/config-export, doc/02 §16)
 // ---------------------------------------------------------------------------
 
-export type ConfigImportAction = 'skip' | 'add' | 'update_policy' | 'relocate'
-
+export type ConfigImportAction = G.ConfigImportAction
 export interface ConfigUnsupportedModule {
   path: string
   reason: string
@@ -1428,10 +1341,9 @@ export interface ServiceActionSnapshot {
 // History & managed log DTOs
 // ---------------------------------------------------------------------------
 
-export type LogPageDirection = 'backward' | 'forward'
-export type LogStream = 'stdout' | 'stderr'
-export type LoggingState = 'ok' | 'degraded'
-
+export type LogPageDirection = G.LogPageDirection
+export type LogStream = G.LogStream
+export type LoggingState = G.LoggingState
 export interface RequestHistoryQuery {
   status?: RequestStatus | null
   /** Cursor: only requests with `rowid < beforeId` are returned. */
@@ -1609,17 +1521,8 @@ export interface LogPage {
 // Plugin hosting DTOs (doc/02 §6.10, §14.5; doc/03 §26–30)
 // ---------------------------------------------------------------------------
 
-export type PluginSlotKind =
-  | 'sidebarPages'
-  | 'dashboardWidgets'
-  | 'detailTabs'
-  | 'detailActions'
-  | 'themes'
-
-export interface PluginSlotTarget {
-  manifestIds: string[]
-  kinds: string[]
-}
+export type PluginSlotKind = G.PluginSlotKind
+export type PluginSlotTarget = G.SlotTargetView
 
 export interface PluginContributionSlot {
   id: string
@@ -1639,13 +1542,7 @@ export interface PluginContributionSlot {
   target?: PluginSlotTarget
 }
 
-export interface PluginThemeSpec {
-  id: string
-  name: string
-  appearance: string
-  extends: string
-  file: string
-}
+export type PluginThemeSpec = G.ThemeSpecView
 
 export interface PluginContributions {
   uiRoot?: string
@@ -1656,17 +1553,9 @@ export interface PluginContributions {
   themes: PluginThemeSpec[]
 }
 
-export interface PluginThemeContrastCheck {
-  foreground: string
-  background: string
-  ratio: string
-  passesAa: boolean
-}
+export type PluginThemeContrastCheck = G.ThemeContrastCheck
 
-export interface PluginThemeDiagnostics {
-  warnings: string[]
-  contrast: PluginThemeContrastCheck[]
-}
+export type PluginThemeDiagnostics = G.ThemeDiagnostics
 
 export interface PluginThemeSummary {
   id: string
@@ -1687,23 +1576,11 @@ export interface PluginEnabledSlots {
   themes: Record<string, boolean>
 }
 
-export interface PluginAuthorizedTarget {
-  slotId: string
-  manifestIds: string[]
-  kinds: string[]
-}
+export type PluginAuthorizedTarget = G.AuthorizedTarget
 
-export interface PluginKvUsage {
-  usedBytes: number
-  maxBytes: number
-  entries: number
-}
+export type PluginKvUsage = G.KvUsage
 
-export interface PluginResolvedMedia {
-  url: string
-  mimeType: string
-  sizeBytes: number
-}
+export type PluginResolvedMedia = G.MediaResolution
 
 export interface PluginNotificationPayload {
   level: 'info' | 'warning' | 'error'
@@ -1758,11 +1635,7 @@ export interface PluginAiStreamResult {
   response: PluginAiChatResponse
 }
 
-export interface PluginCapabilityGrants {
-  read: boolean
-  trigger: boolean
-  stop: boolean
-}
+export type PluginCapabilityGrants = G.CapabilityGrants
 
 export interface PluginCapabilityTarget {
   registrationId: string
@@ -1813,20 +1686,9 @@ export interface PluginCapabilityServiceStatus {
   readyUrl: string | null
 }
 
-export interface PluginServiceDependencyView {
-  manifestId: string
-  state: string
-  registrationId: string | null
-  version: string | null
-  sessionId: string | null
-  url: string | null
-}
+export type PluginServiceDependencyView = G.PluginServiceDependency
 
-export interface PluginServiceDependency {
-  manifestId: string
-  minVersion?: string | null
-  maxVersionExclusive?: string | null
-}
+export type PluginServiceDependency = G.ServiceDependencyView
 
 export interface PluginPackageDetail {
   registrationId: string
@@ -1864,10 +1726,7 @@ export interface PluginReloadRequest {
   clearKvOnDowngrade?: boolean
 }
 
-export interface PluginSlotRef {
-  slot: PluginSlotKind
-  id: string
-}
+export type PluginSlotRef = G.SlotRef
 
 export interface PluginAuthorizationDiff {
   addedPermissions: string[]
@@ -1882,12 +1741,7 @@ export interface PluginAuthorizationDiff {
   removedServiceDependencies: string[]
 }
 
-export interface PluginKvMigrationPlan {
-  fromVersion: number
-  toVersion: number
-  downgrade: boolean
-  requiresClear: boolean
-}
+export type PluginKvMigrationPlan = G.KvMigrationPlan
 
 export interface PluginReloadOutcome {
   registrationId: string
@@ -1906,14 +1760,7 @@ export interface PluginReloadOutcome {
   reloaded: boolean
 }
 
-export type PluginActionState =
-  | 'running'
-  | 'succeeded'
-  | 'failed'
-  | 'timed_out'
-  | 'cancelled'
-  | 'interrupted'
-
+export type PluginActionState = G.PluginActionState
 export interface PluginActionResultSummary {
   runId: string
   exitCode: number | null
@@ -2001,20 +1848,7 @@ export interface PluginContributionsForTarget {
   actions: PluginContributionAction[]
 }
 
-export type ServiceDependencyState =
-  | 'unbound'
-  | 'incompatible'
-  | 'unavailable'
-  | 'stopped'
-  | 'starting'
-  | 'running_not_ready'
-  | 'ready'
-  | 'waiting_restart'
-  | 'stopping'
-  | 'start_failed'
-  | 'crashed'
-  | 'restart_failed'
-
+export type ServiceDependencyState = G.ServiceDependencyState
 export interface ServiceBindingView {
   id: string | null
   pluginRegistrationId: string
@@ -2033,8 +1867,7 @@ export interface ServiceBindingView {
   updatedAt: string | null
 }
 
-export type BoundServiceAction = 'start' | 'stop' | 'restart'
-
+export type BoundServiceAction = G.BoundServiceAction
 export interface ArchiveRegistrationResult {
   registrationId: string
   clearKv: boolean
@@ -2194,7 +2027,7 @@ export function getDashboard(): Promise<DashboardSnapshot> {
 }
 
 export function getActivityPage(query: ActivityQuery = {}): Promise<ActivityPage> {
-  return call<ActivityPage>(IPC_COMMANDS.getActivityPage, { query })
+  return unwrap(commands.getActivityPage(query as any))
 }
 
 export function getArchivedRegistrationDetail(
@@ -2202,23 +2035,19 @@ export function getArchivedRegistrationDetail(
   activityCursor?: number | null,
   activityLimit?: number | null,
 ): Promise<ArchivedRegistrationDetail> {
-  return call<ArchivedRegistrationDetail>(IPC_COMMANDS.getArchivedRegistrationDetail, {
-    registrationId,
-    activityCursor: activityCursor ?? null,
-    activityLimit: activityLimit ?? null,
-  })
+  return unwrap(commands.getArchivedRegistrationDetail(registrationId, activityCursor ?? null, activityLimit ?? null))
 }
 
 export function getTaskDetail(registrationId: string): Promise<TaskDetail> {
-  return call<TaskDetail>(IPC_COMMANDS.getTaskDetail, { registrationId })
+  return unwrap(commands.getTaskDetail(registrationId))
 }
 
 export function getServiceDetail(registrationId: string): Promise<ServiceDetail> {
-  return call<ServiceDetail>(IPC_COMMANDS.getServiceDetail, { registrationId })
+  return unwrap(commands.getServiceDetail(registrationId))
 }
 
 export function getExecutionDetail(executionId: string): Promise<ExecutionDetail> {
-  return call<ExecutionDetail>(IPC_COMMANDS.getExecutionDetail, { executionId })
+  return unwrap(commands.getExecutionDetail(executionId))
 }
 
 export function getAppearanceSettings(): Promise<AppearanceSettings> {
@@ -2229,14 +2058,11 @@ export function searchShell(
   query: string,
   limit?: number | null,
 ): Promise<ShellSearchResponse> {
-  return call<ShellSearchResponse>(IPC_COMMANDS.searchShell, {
-    query,
-    limit: limit ?? null,
-  })
+  return unwrap(commands.searchShell(query, limit ?? null))
 }
 
 export function getNotificationPage(query: NotificationQuery = {}): Promise<NotificationPage> {
-  return call<NotificationPage>(IPC_COMMANDS.getNotificationPage, { query })
+  return unwrap(commands.getNotifications(query as any))
 }
 
 // -- Multi-channel notification routing ------------------------------------
@@ -2248,25 +2074,22 @@ export function listNotificationChannels(): Promise<NotificationChannelView[]> {
 export function createNotificationChannel(
   input: NotificationChannelInput,
 ): Promise<NotificationChannelView> {
-  return call<NotificationChannelView>(IPC_COMMANDS.createNotificationChannel, { input })
+  return unwrap(commands.createNotificationChannel(input as any))
 }
 
 export function updateNotificationChannel(
   channelId: string,
   input: NotificationChannelInput,
 ): Promise<NotificationChannelView> {
-  return call<NotificationChannelView>(IPC_COMMANDS.updateNotificationChannel, {
-    channelId,
-    input,
-  })
+  return unwrap(commands.updateNotificationChannel(channelId, input as any))
 }
 
 export function deleteNotificationChannel(channelId: string): Promise<void> {
-  return call<void>(IPC_COMMANDS.deleteNotificationChannel, { channelId })
+  return unwrap(commands.deleteNotificationChannel(channelId))
 }
 
 export function testNotificationChannel(channelId: string): Promise<NotificationTestResult> {
-  return call<NotificationTestResult>(IPC_COMMANDS.testNotificationChannel, { channelId })
+  return unwrap(commands.testNotificationChannel(channelId))
 }
 
 export function listNotificationRoutes(): Promise<NotificationRoute[]> {
@@ -2276,24 +2099,24 @@ export function listNotificationRoutes(): Promise<NotificationRoute[]> {
 export function createNotificationRoute(
   input: NotificationRouteInput,
 ): Promise<NotificationRoute> {
-  return call<NotificationRoute>(IPC_COMMANDS.createNotificationRoute, { input })
+  return unwrap(commands.createNotificationRoute(input))
 }
 
 export function updateNotificationRoute(
   routeId: string,
   input: NotificationRouteInput,
 ): Promise<NotificationRoute> {
-  return call<NotificationRoute>(IPC_COMMANDS.updateNotificationRoute, { routeId, input })
+  return unwrap(commands.updateNotificationRoute(routeId, input))
 }
 
 export function deleteNotificationRoute(routeId: string): Promise<void> {
-  return call<void>(IPC_COMMANDS.deleteNotificationRoute, { routeId })
+  return unwrap(commands.deleteNotificationRoute(routeId))
 }
 
 export function getNotificationDeliveries(
   query: NotificationDeliveryQuery = {},
 ): Promise<NotificationDeliveryRecord[]> {
-  return call<NotificationDeliveryRecord[]>(IPC_COMMANDS.getNotificationDeliveries, { query })
+  return unwrap(commands.getNotificationDeliveries(query))
 }
 
 export function getQuietHours(): Promise<QuietHours> {
@@ -2301,7 +2124,7 @@ export function getQuietHours(): Promise<QuietHours> {
 }
 
 export function updateQuietHours(quietHours: QuietHours): Promise<QuietHours> {
-  return call<QuietHours>(IPC_COMMANDS.updateQuietHours, { quietHours })
+  return unwrap(commands.updateQuietHours(quietHours))
 }
 
 // -- AI gateway configuration / governance ---------------------------------
@@ -2311,7 +2134,7 @@ export function getGatewaySettings(): Promise<GatewaySettings> {
 }
 
 export function updateGatewaySettings(settings: GatewaySettings): Promise<GatewaySettings> {
-  return call<GatewaySettings>(IPC_COMMANDS.updateGatewaySettings, { settings })
+  return unwrap(commands.updateGatewaySettings(settings))
 }
 
 export function getGatewayStatus(): Promise<GatewayStatus> {
@@ -2335,26 +2158,26 @@ export function listAiProviders(): Promise<AiProviderView[]> {
 }
 
 export function getAiProvider(providerId: string): Promise<AiProviderView> {
-  return call<AiProviderView>(IPC_COMMANDS.getAiProvider, { providerId })
+  return unwrap(commands.getAiProvider(providerId))
 }
 
 export function createAiProvider(input: AiProviderInput): Promise<AiProviderView> {
-  return call<AiProviderView>(IPC_COMMANDS.createAiProvider, { input })
+  return unwrap(commands.createAiProvider(input))
 }
 
 export function updateAiProvider(
   providerId: string,
   input: AiProviderInput,
 ): Promise<AiProviderView> {
-  return call<AiProviderView>(IPC_COMMANDS.updateAiProvider, { providerId, input })
+  return unwrap(commands.updateAiProvider(providerId, input))
 }
 
 export function deleteAiProvider(providerId: string): Promise<void> {
-  return call<void>(IPC_COMMANDS.deleteAiProvider, { providerId })
+  return unwrap(commands.deleteAiProvider(providerId))
 }
 
 export function testAiProvider(providerId: string): Promise<ProviderTestResult> {
-  return call<ProviderTestResult>(IPC_COMMANDS.testAiProvider, { providerId })
+  return unwrap(commands.testAiProvider(providerId))
 }
 
 export function listAiModelRoutes(): Promise<ModelRouteView[]> {
@@ -2362,34 +2185,34 @@ export function listAiModelRoutes(): Promise<ModelRouteView[]> {
 }
 
 export function getAiModelRoute(routeId: string): Promise<ModelRouteView> {
-  return call<ModelRouteView>(IPC_COMMANDS.getAiModelRoute, { routeId })
+  return unwrap(commands.getAiModelRoute(routeId))
 }
 
 export function createAiModelRoute(input: ModelRouteInput): Promise<ModelRouteView> {
-  return call<ModelRouteView>(IPC_COMMANDS.createAiModelRoute, { input })
+  return unwrap(commands.createAiModelRoute(input))
 }
 
 export function updateAiModelRoute(
   routeId: string,
   input: ModelRouteInput,
 ): Promise<ModelRouteView> {
-  return call<ModelRouteView>(IPC_COMMANDS.updateAiModelRoute, { routeId, input })
+  return unwrap(commands.updateAiModelRoute(routeId, input))
 }
 
 export function deleteAiModelRoute(routeId: string): Promise<void> {
-  return call<void>(IPC_COMMANDS.deleteAiModelRoute, { routeId })
+  return unwrap(commands.deleteAiModelRoute(routeId))
 }
 
 export function getScriptAiPolicy(registrationId: string): Promise<ScriptAiPolicy | null> {
-  return call<ScriptAiPolicy | null>(IPC_COMMANDS.getScriptAiPolicy, { registrationId })
+  return unwrap(commands.getScriptAiPolicy(registrationId))
 }
 
 export function saveScriptAiPolicy(policy: ScriptAiPolicy): Promise<ScriptAiPolicy> {
-  return call<ScriptAiPolicy>(IPC_COMMANDS.saveScriptAiPolicy, { policy })
+  return unwrap(commands.saveScriptAiPolicy(policy))
 }
 
 export function deleteScriptAiPolicy(registrationId: string): Promise<void> {
-  return call<void>(IPC_COMMANDS.deleteScriptAiPolicy, { registrationId })
+  return unwrap(commands.deleteScriptAiPolicy(registrationId))
 }
 
 export function listExternalCallers(): Promise<ExternalCallerView[]> {
@@ -2397,60 +2220,54 @@ export function listExternalCallers(): Promise<ExternalCallerView[]> {
 }
 
 export function getExternalCaller(callerId: string): Promise<ExternalCallerView> {
-  return call<ExternalCallerView>(IPC_COMMANDS.getExternalCaller, { callerId })
+  return unwrap(commands.getExternalCaller(callerId))
 }
 
 export function createExternalCaller(
   input: ExternalCallerInput,
 ): Promise<CreatedExternalCaller> {
-  return call<CreatedExternalCaller>(IPC_COMMANDS.createExternalCaller, { input })
+  return unwrap(commands.createExternalCaller(input))
 }
 
 export function updateExternalCaller(
   callerId: string,
   input: ExternalCallerInput,
 ): Promise<ExternalCallerView> {
-  return call<ExternalCallerView>(IPC_COMMANDS.updateExternalCaller, { callerId, input })
+  return unwrap(commands.updateExternalCaller(callerId, input))
 }
 
 export function deleteExternalCaller(callerId: string): Promise<void> {
-  return call<void>(IPC_COMMANDS.deleteExternalCaller, { callerId })
+  return unwrap(commands.deleteExternalCaller(callerId))
 }
 
 export function setExternalCallerEnabled(
   callerId: string,
   enabled: boolean,
 ): Promise<ExternalCallerView> {
-  return call<ExternalCallerView>(IPC_COMMANDS.setExternalCallerEnabled, {
-    callerId,
-    enabled,
-  })
+  return unwrap(commands.setExternalCallerEnabled(callerId, enabled))
 }
 
 export function rotateExternalCallerToken(
   callerId: string,
 ): Promise<CreatedExternalCaller> {
-  return call<CreatedExternalCaller>(IPC_COMMANDS.rotateExternalCallerToken, { callerId })
+  return unwrap(commands.rotateExternalCallerToken(callerId))
 }
 
 export function revokeExternalCallerToken(callerId: string): Promise<ExternalCallerView> {
-  return call<ExternalCallerView>(IPC_COMMANDS.revokeExternalCallerToken, { callerId })
+  return unwrap(commands.revokeExternalCallerToken(callerId))
 }
 
 export function listCallerScriptPermissions(
   principalType: PrincipalType,
   principalId: string,
 ): Promise<CallerScriptPermission[]> {
-  return call<CallerScriptPermission[]>(IPC_COMMANDS.listCallerScriptPermissions, {
-    principalType,
-    principalId,
-  })
+  return unwrap(commands.listCallerScriptPermissions(principalType, principalId))
 }
 
 export function setCallerScriptPermission(
   input: CallerScriptPermissionInput,
 ): Promise<CallerScriptPermission> {
-  return call<CallerScriptPermission>(IPC_COMMANDS.setCallerScriptPermission, { input })
+  return unwrap(commands.setCallerScriptPermission(input))
 }
 
 export function deleteCallerScriptPermission(
@@ -2458,15 +2275,11 @@ export function deleteCallerScriptPermission(
   principalId: string,
   registrationId: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.deleteCallerScriptPermission, {
-    principalType,
-    principalId,
-    registrationId,
-  })
+  return unwrap(commands.deleteCallerScriptPermission(principalType, principalId, registrationId))
 }
 
 export function getGatewayAudit(query: GatewayAuditQuery = {}): Promise<GatewayAuditRecord[]> {
-  return call<GatewayAuditRecord[]>(IPC_COMMANDS.getGatewayAudit, { query })
+  return unwrap(commands.getGatewayAudit(query))
 }
 
 // -- Config export / import -----------------------------------------------
@@ -2476,11 +2289,11 @@ export function exportConfig(): Promise<ConfigExportDocument> {
 }
 
 export function previewConfigImport(content: string): Promise<ConfigImportPreview> {
-  return call<ConfigImportPreview>(IPC_COMMANDS.previewConfigImport, { content })
+  return unwrap(commands.previewConfigImport(content))
 }
 
 export function applyConfigImport(request: ConfigImportApplyRequest): Promise<ConfigImportResult> {
-  return call<ConfigImportResult>(IPC_COMMANDS.applyConfigImport, { request })
+  return unwrap(commands.applyConfigImport(request))
 }
 
 // -- Task schedules / policies --------------------------------------------
@@ -2489,14 +2302,11 @@ export function previewTaskSchedule(
   spec: ScheduleSpec,
   count?: number | null,
 ): Promise<TaskSchedulePreview> {
-  return call<TaskSchedulePreview>(IPC_COMMANDS.previewTaskSchedule, {
-    spec,
-    count: count ?? null,
-  })
+  return unwrap(commands.previewTaskSchedule(spec as any, count ?? null))
 }
 
 export function getTaskSchedule(registrationId: string): Promise<TaskScheduleSnapshot | null> {
-  return call<TaskScheduleSnapshot | null>(IPC_COMMANDS.getTaskSchedule, { registrationId })
+  return unwrap(commands.getTaskSchedule(registrationId))
 }
 
 export function saveTaskSchedule(
@@ -2505,43 +2315,32 @@ export function saveTaskSchedule(
   enabled?: boolean | null,
   scheduledInputs?: Record<string, unknown> | null,
 ): Promise<TaskScheduleSnapshot> {
-  return call<TaskScheduleSnapshot>(IPC_COMMANDS.saveTaskSchedule, {
-    registrationId,
-    spec,
-    enabled: enabled ?? null,
-    scheduledInputs: scheduledInputs ?? null,
-  })
+  return unwrap(commands.saveTaskSchedule(registrationId, spec as any, enabled ?? null, (scheduledInputs ?? null) as any))
 }
 
 export function setTaskScheduleEnabled(
   registrationId: string,
   enabled: boolean,
 ): Promise<TaskScheduleSnapshot> {
-  return call<TaskScheduleSnapshot>(IPC_COMMANDS.setTaskScheduleEnabled, {
-    registrationId,
-    enabled,
-  })
+  return unwrap(commands.setTaskScheduleEnabled(registrationId, enabled))
 }
 
 export function deleteTaskSchedule(registrationId: string): Promise<TaskScheduleDeleteResult> {
-  return call<TaskScheduleDeleteResult>(IPC_COMMANDS.deleteTaskSchedule, { registrationId })
+  return unwrap(commands.deleteTaskSchedule(registrationId))
 }
 
 export function updateTaskPolicy(
   registrationId: string,
   policy: TaskPolicyDto,
 ): Promise<TaskPolicySnapshot> {
-  return call<TaskPolicySnapshot>(IPC_COMMANDS.updateTaskPolicy, { registrationId, policy })
+  return unwrap(commands.updateTaskPolicy(registrationId, policy))
 }
 
 export function updateServicePolicy(
   registrationId: string,
   policy: ServicePolicyDto,
 ): Promise<ServicePolicySnapshot> {
-  return call<ServicePolicySnapshot>(IPC_COMMANDS.updateServicePolicy, {
-    registrationId,
-    policy,
-  })
+  return unwrap(commands.updateServicePolicy(registrationId, policy))
 }
 
 // -- Appearance / notifications / registration ---------------------------
@@ -2549,41 +2348,34 @@ export function updateServicePolicy(
 export function updateAppearanceSettings(
   request: UpdateAppearanceSettingsRequest,
 ): Promise<AppearanceSettings> {
-  return call<AppearanceSettings>(IPC_COMMANDS.updateAppearanceSettings, { request })
+  return unwrap(commands.updateAppearanceSettings(request as any))
 }
 
 export function markNotificationsRead(
   throughActivityId?: number | null,
 ): Promise<NotificationReadState> {
-  return call<NotificationReadState>(IPC_COMMANDS.markNotificationsRead, {
-    throughActivityId: throughActivityId ?? null,
-  })
+  return unwrap(commands.markNotificationsRead(throughActivityId ?? null))
 }
 
 export function markNotificationIdsRead(ids: readonly number[]): Promise<NotificationReadState> {
-  return call<NotificationReadState>(IPC_COMMANDS.markNotificationIdsRead, {
-    ids: [...ids],
-  })
+  return unwrap(commands.markNotificationIdsRead([...ids]))
 }
 
 export function precheckRegistration(directory: string): Promise<PrecheckResult> {
-  return call<PrecheckResult>(IPC_COMMANDS.precheckRegistration, { directory })
+  return unwrap(commands.precheckRegistration(directory))
 }
 
 export function registerPackage(
   request: RegisterPackageRequest,
 ): Promise<RegisterPackageResult> {
-  return call<RegisterPackageResult>(IPC_COMMANDS.registerPackage, { request })
+  return unwrap(commands.registerPackage(request as any))
 }
 
 export function archiveRegistration(
   registrationId: string,
   clearKv = false,
 ): Promise<ArchiveRegistrationResult> {
-  return call<ArchiveRegistrationResult>(IPC_COMMANDS.archiveRegistration, {
-    registrationId,
-    clearKv,
-  })
+  return unwrap(commands.archiveRegistration(registrationId, clearKv))
 }
 
 // -- Plugin hosting --------------------------------------------------------
@@ -2591,19 +2383,14 @@ export function archiveRegistration(
 export function getPluginPackageDetail(
   registrationId: string,
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.getPluginPackageDetail, {
-    registrationId,
-  })
+  return unwrap(commands.getPluginPackageDetail(registrationId))
 }
 
 export function resolvePluginMedia(
   registrationId: string,
   localPath: string,
 ): Promise<PluginResolvedMedia> {
-  return call<PluginResolvedMedia>(IPC_COMMANDS.resolvePluginMedia, {
-    registrationId,
-    localPath,
-  })
+  return unwrap(commands.resolvePluginMedia(registrationId, localPath))
 }
 
 export function resolvePluginMediaArtifact(
@@ -2611,11 +2398,7 @@ export function resolvePluginMediaArtifact(
   executionId: string,
   artifactId: string,
 ): Promise<PluginResolvedMedia> {
-  return call<PluginResolvedMedia>(IPC_COMMANDS.resolvePluginMediaArtifact, {
-    registrationId,
-    executionId,
-    artifactId,
-  })
+  return unwrap(commands.resolvePluginMediaArtifact(registrationId, executionId, artifactId))
 }
 
 export function setPluginSlotEnabled(
@@ -2624,22 +2407,14 @@ export function setPluginSlotEnabled(
   slotId: string,
   enabled: boolean,
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginSlotEnabled, {
-    registrationId,
-    slot,
-    slotId,
-    enabled,
-  })
+  return unwrap(commands.setPluginSlotEnabled(registrationId, slot, slotId, enabled))
 }
 
 export function setPluginWidgetOrder(
   registrationId: string,
   order: readonly string[],
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginWidgetOrder, {
-    registrationId,
-    order: [...order],
-  })
+  return unwrap(commands.setPluginWidgetOrder(registrationId, [...order]))
 }
 
 export function setPluginPermissions(
@@ -2647,82 +2422,63 @@ export function setPluginPermissions(
   permissions: readonly string[],
   confirmed = false,
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginPermissions, {
-    registrationId,
-    permissions: [...permissions],
-    confirmed,
-  })
+  return unwrap(commands.setPluginPermissions(registrationId, [...permissions], confirmed))
 }
 
 export function setPluginAuthorizedTargets(
   registrationId: string,
   targets: readonly PluginAuthorizedTarget[],
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginAuthorizedTargets, {
-    registrationId,
-    targets: [...targets],
-  })
+  return unwrap(commands.setPluginAuthorizedTargets(registrationId, [...targets]))
 }
 
 export function setPluginMediaRoots(
   registrationId: string,
   roots: readonly string[],
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginMediaRoots, {
-    registrationId,
-    roots: [...roots],
-  })
+  return unwrap(commands.setPluginMediaRoots(registrationId, [...roots]))
 }
 
 export function setPluginDevUiUrl(
   registrationId: string,
   devUiUrl: string | null,
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginDevUiUrl, {
-    registrationId,
-    devUiUrl,
-  })
+  return unwrap(commands.setPluginDevUiUrl(registrationId, devUiUrl))
 }
 
 export function setPluginActionConcurrency(
   registrationId: string,
   limit: number | null,
 ): Promise<PluginPackageDetail> {
-  return call<PluginPackageDetail>(IPC_COMMANDS.setPluginActionConcurrency, {
-    registrationId,
-    limit,
-  })
+  return unwrap(commands.setPluginActionConcurrency(registrationId, limit))
 }
 
 export function reloadPlugin(request: PluginReloadRequest): Promise<PluginReloadOutcome> {
-  return call<PluginReloadOutcome>(IPC_COMMANDS.reloadPlugin, { request })
+  return unwrap(commands.reloadPlugin(request))
 }
 
 export function listPluginActionRuns(
   registrationId: string,
   limit?: number | null,
 ): Promise<PluginActionRunView[]> {
-  return call<PluginActionRunView[]>(IPC_COMMANDS.listPluginActionRuns, {
-    registrationId,
-    limit: limit ?? null,
-  })
+  return unwrap(commands.listPluginActionRuns(registrationId, limit ?? null))
 }
 
 export function startPluginAction(
   request: StartPluginActionRequest,
 ): Promise<PluginActionRunView> {
-  return call<PluginActionRunView>(IPC_COMMANDS.startPluginAction, { request })
+  return unwrap(commands.startPluginAction(request as any))
 }
 
 export function cancelPluginAction(runId: string): Promise<PluginActionRunView> {
-  return call<PluginActionRunView>(IPC_COMMANDS.cancelPluginAction, { runId })
+  return unwrap(commands.cancelPluginAction(runId))
 }
 
 export function getPluginKv(
   registrationId: string,
   key: string,
 ): Promise<unknown | null> {
-  return call<unknown | null>(IPC_COMMANDS.getPluginKv, { registrationId, key })
+  return unwrap(commands.getPluginKv(registrationId, key))
 }
 
 export function setPluginKv(
@@ -2730,85 +2486,74 @@ export function setPluginKv(
   key: string,
   value: unknown,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.setPluginKv, { registrationId, key, value })
+  return unwrap(commands.setPluginKv(registrationId, key, value as any))
 }
 
 export function deletePluginKv(registrationId: string, key: string): Promise<void> {
-  return call<void>(IPC_COMMANDS.deletePluginKv, { registrationId, key })
+  return unwrap(commands.deletePluginKv(registrationId, key))
 }
 
 export function listPluginKvKeys(registrationId: string): Promise<string[]> {
-  return call<string[]>(IPC_COMMANDS.listPluginKvKeys, { registrationId })
+  return unwrap(commands.listPluginKvKeys(registrationId))
 }
 
 export function sendPluginNotification(
   registrationId: string,
   payload: PluginNotificationPayload,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.sendPluginNotification, { registrationId, payload })
+  return unwrap(commands.sendPluginNotification(registrationId, payload))
 }
 
 export function openPluginExternalUrl(
   registrationId: string,
   url: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.openPluginExternalUrl, { registrationId, url })
+  return unwrap(commands.openPluginExternalUrl(registrationId, url))
 }
 
 export function revealPluginPath(
   registrationId: string,
   localPath: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.revealPluginPath, { registrationId, localPath })
+  return unwrap(commands.revealPluginPath(registrationId, localPath))
 }
 
 export function pluginAiModels(registrationId: string): Promise<PluginAiModels> {
-  return call<PluginAiModels>(IPC_COMMANDS.pluginAiModels, { registrationId })
+  return unwrap(commands.pluginAiModels(registrationId))
 }
 
 export function pluginAiChat(
   registrationId: string,
   request: PluginAiChatRequest,
 ): Promise<PluginAiChatResponse> {
-  return call<PluginAiChatResponse>(IPC_COMMANDS.pluginAiChat, {
-    registrationId,
-    request,
-  })
+  return unwrap(commands.pluginAiChat(registrationId, request as any))
 }
 
 export function pluginAiChatStream(
   registrationId: string,
   request: PluginAiChatRequest,
 ): Promise<PluginAiStreamResult> {
-  return call<PluginAiStreamResult>(IPC_COMMANDS.pluginAiChatStream, {
-    registrationId,
-    request,
-  })
+  return unwrap(commands.pluginAiChatStream(registrationId, request as any))
 }
 
 export function abortPluginAiStream(
   registrationId: string,
   streamId: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.abortPluginAiStream, { registrationId, streamId })
+  return unwrap(commands.abortPluginAiStream(registrationId, streamId))
 }
 
 export function listPluginCapabilityTargets(
   registrationId: string,
 ): Promise<PluginCapabilityTarget[]> {
-  return call<PluginCapabilityTarget[]>(IPC_COMMANDS.listPluginCapabilityTargets, {
-    registrationId,
-  })
+  return unwrap(commands.listPluginCapabilityTargets(registrationId))
 }
 
 export function getPluginCapabilityTaskStatus(
   registrationId: string,
   targetRegistrationId: string,
 ): Promise<PluginCapabilityTarget> {
-  return call<PluginCapabilityTarget>(IPC_COMMANDS.getPluginCapabilityTaskStatus, {
-    registrationId,
-    targetRegistrationId,
-  })
+  return unwrap(commands.getPluginCapabilityTaskStatus(registrationId, targetRegistrationId))
 }
 
 export function runPluginCapabilityTask(
@@ -2817,42 +2562,28 @@ export function runPluginCapabilityTask(
   inputs?: Record<string, unknown> | null,
   idempotencyKey?: string | null,
 ): Promise<PluginCapabilityRunOutcome> {
-  return call<PluginCapabilityRunOutcome>(IPC_COMMANDS.runPluginCapabilityTask, {
-    registrationId,
-    targetRegistrationId,
-    inputs: inputs ?? null,
-    idempotencyKey: idempotencyKey ?? null,
-  })
+  return unwrap(commands.runPluginCapabilityTask(registrationId, targetRegistrationId, (inputs ?? null) as any, idempotencyKey ?? null))
 }
 
 export function getPluginCapabilityRequest(
   registrationId: string,
   requestId: string,
 ): Promise<RequestView> {
-  return call<RequestView>(IPC_COMMANDS.getPluginCapabilityRequest, {
-    registrationId,
-    requestId,
-  })
+  return unwrap(commands.getPluginCapabilityRequest(registrationId, requestId))
 }
 
 export function cancelPluginCapabilityRequest(
   registrationId: string,
   requestId: string,
 ): Promise<RequestView> {
-  return call<RequestView>(IPC_COMMANDS.cancelPluginCapabilityRequest, {
-    registrationId,
-    requestId,
-  })
+  return unwrap(commands.cancelPluginCapabilityRequest(registrationId, requestId))
 }
 
 export function getPluginCapabilityExecution(
   registrationId: string,
   executionId: string,
 ): Promise<ExecutionSnapshot> {
-  return call<ExecutionSnapshot>(IPC_COMMANDS.getPluginCapabilityExecution, {
-    registrationId,
-    executionId,
-  })
+  return unwrap(commands.getPluginCapabilityExecution(registrationId, executionId))
 }
 
 export function getPluginCapabilityExecutionResult(
@@ -2860,10 +2591,7 @@ export function getPluginCapabilityExecutionResult(
   executionId: string,
   cursor?: string | null,
 ): Promise<PluginCapabilityExecutionResultPage> {
-  return call<PluginCapabilityExecutionResultPage>(
-    IPC_COMMANDS.getPluginCapabilityExecutionResult,
-    { registrationId, executionId, cursor: cursor ?? null },
-  )
+  return unwrap(commands.getPluginCapabilityExecutionResult(registrationId, executionId, cursor ?? null))
 }
 
 export function getPluginCapabilityArtifacts(
@@ -2871,79 +2599,57 @@ export function getPluginCapabilityArtifacts(
   executionId: string,
   cursor?: string | null,
 ): Promise<PluginCapabilityArtifactPage> {
-  return call<PluginCapabilityArtifactPage>(IPC_COMMANDS.getPluginCapabilityArtifacts, {
-    registrationId,
-    executionId,
-    cursor: cursor ?? null,
-  })
+  return unwrap(commands.getPluginCapabilityArtifacts(registrationId, executionId, cursor ?? null))
 }
 
 export function stopPluginCapabilityExecution(
   registrationId: string,
   executionId: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.stopPluginCapabilityExecution, {
-    registrationId,
-    executionId,
-  })
+  return unwrap(commands.stopPluginCapabilityExecution(registrationId, executionId))
 }
 
 export function getPluginCapabilityServiceStatus(
   registrationId: string,
   targetRegistrationId: string,
 ): Promise<PluginCapabilityServiceStatus> {
-  return call<PluginCapabilityServiceStatus>(
-    IPC_COMMANDS.getPluginCapabilityServiceStatus,
-    { registrationId, targetRegistrationId },
-  )
+  return unwrap(commands.getPluginCapabilityServiceStatus(registrationId, targetRegistrationId))
 }
 
 export function getPluginCapabilityServiceDependency(
   registrationId: string,
   manifestId: string,
 ): Promise<PluginServiceDependencyView> {
-  return call<PluginServiceDependencyView>(
-    IPC_COMMANDS.getPluginCapabilityServiceDependency,
-    { registrationId, manifestId },
-  )
+  return unwrap(commands.getPluginCapabilityServiceDependency(registrationId, manifestId))
 }
 
 export function startPluginCapabilityService(
   registrationId: string,
   targetRegistrationId: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.startPluginCapabilityService, {
-    registrationId,
-    targetRegistrationId,
-  })
+  return unwrap(commands.startPluginCapabilityService(registrationId, targetRegistrationId))
 }
 
 export function restartPluginCapabilityService(
   registrationId: string,
   targetRegistrationId: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.restartPluginCapabilityService, {
-    registrationId,
-    targetRegistrationId,
-  })
+  return unwrap(commands.restartPluginCapabilityService(registrationId, targetRegistrationId))
 }
 
 export function stopPluginCapabilityService(
   registrationId: string,
   targetRegistrationId: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.stopPluginCapabilityService, {
-    registrationId,
-    targetRegistrationId,
-  })
+  return unwrap(commands.stopPluginCapabilityService(registrationId, targetRegistrationId))
 }
 
 export function getPluginKvUsage(registrationId: string): Promise<PluginKvUsage> {
-  return call<PluginKvUsage>(IPC_COMMANDS.getPluginKvUsage, { registrationId })
+  return unwrap(commands.getPluginKvUsage(registrationId))
 }
 
 export function clearPluginKv(registrationId: string): Promise<number> {
-  return call<number>(IPC_COMMANDS.clearPluginKv, { registrationId })
+  return unwrap(commands.clearPluginKv(registrationId))
 }
 
 export function getPluginThemeCatalog(): Promise<PluginThemeCatalog> {
@@ -2953,37 +2659,27 @@ export function getPluginThemeCatalog(): Promise<PluginThemeCatalog> {
 export function getPluginContributions(
   registrationId: string,
 ): Promise<PluginContributionsForTarget> {
-  return call<PluginContributionsForTarget>(IPC_COMMANDS.getPluginContributions, {
-    registrationId,
-  })
+  return unwrap(commands.getPluginContributions(registrationId))
 }
 
 export function listPluginServiceDependencies(
   registrationId: string,
 ): Promise<ServiceBindingView[]> {
-  return call<ServiceBindingView[]>(IPC_COMMANDS.listPluginServiceDependencies, {
-    registrationId,
-  })
+  return unwrap(commands.listPluginServiceDependencies(registrationId))
 }
 
 export function bindPluginService(
   registrationId: string,
   serviceRegistrationId: string,
 ): Promise<ServiceBindingView> {
-  return call<ServiceBindingView>(IPC_COMMANDS.bindPluginService, {
-    registrationId,
-    serviceRegistrationId,
-  })
+  return unwrap(commands.bindPluginService(registrationId, serviceRegistrationId))
 }
 
 export function unbindPluginService(
   registrationId: string,
   serviceRegistrationId: string,
 ): Promise<void> {
-  return call<void>(IPC_COMMANDS.unbindPluginService, {
-    registrationId,
-    serviceRegistrationId,
-  })
+  return unwrap(commands.unbindPluginService(registrationId, serviceRegistrationId))
 }
 
 export function controlPluginService(
@@ -2992,12 +2688,7 @@ export function controlPluginService(
   action: BoundServiceAction,
   confirmed = false,
 ): Promise<ServiceActionSnapshot> {
-  return call<ServiceActionSnapshot>(IPC_COMMANDS.controlPluginService, {
-    registrationId,
-    serviceRegistrationId,
-    action,
-    confirmed,
-  })
+  return unwrap(commands.controlPluginService(registrationId, serviceRegistrationId, action, confirmed))
 }
 
 // -- Task control ----------------------------------------------------------
@@ -3007,37 +2698,33 @@ export function runTask(
   inputs?: Record<string, unknown> | null,
   idempotencyKey?: string | null,
 ): Promise<RequestReceipt> {
-  return call<RequestReceipt>(IPC_COMMANDS.runTask, {
-    registrationId,
-    inputs: inputs ?? null,
-    idempotencyKey: idempotencyKey ?? null,
-  })
+  return unwrap(commands.runTask(registrationId, (inputs ?? null) as any, idempotencyKey ?? null))
 }
 
 export function stopExecution(executionId: string): Promise<ExecutionSnapshot> {
-  return call<ExecutionSnapshot>(IPC_COMMANDS.stopExecution, { executionId })
+  return unwrap(commands.stopExecution(executionId))
 }
 
 export function stopTaskExecutions(registrationId: string): Promise<ExecutionSnapshot[]> {
-  return call<ExecutionSnapshot[]>(IPC_COMMANDS.stopTaskExecutions, { registrationId })
+  return unwrap(commands.stopTaskExecutions(registrationId))
 }
 
 export function cancelQueuedRequest(requestId: string): Promise<RequestView> {
-  return call<RequestView>(IPC_COMMANDS.cancelQueuedRequest, { requestId })
+  return unwrap(commands.cancelQueuedRequest(requestId))
 }
 
 // -- Service control -------------------------------------------------------
 
 export function startService(registrationId: string): Promise<ServiceActionSnapshot> {
-  return call<ServiceActionSnapshot>(IPC_COMMANDS.startService, { registrationId })
+  return unwrap(commands.startService(registrationId))
 }
 
 export function stopService(registrationId: string): Promise<ServiceActionSnapshot> {
-  return call<ServiceActionSnapshot>(IPC_COMMANDS.stopService, { registrationId })
+  return unwrap(commands.stopService(registrationId))
 }
 
 export function restartService(registrationId: string): Promise<ServiceActionSnapshot> {
-  return call<ServiceActionSnapshot>(IPC_COMMANDS.restartService, { registrationId })
+  return unwrap(commands.restartService(registrationId))
 }
 
 // -- History & managed logs ------------------------------------------------
@@ -3046,52 +2733,43 @@ export function getTaskRequestHistory(
   registrationId: string,
   query: RequestHistoryQuery = {},
 ): Promise<RequestHistoryPage> {
-  return call<RequestHistoryPage>(IPC_COMMANDS.getTaskRequestHistory, {
-    registrationId,
-    query,
-  })
+  return unwrap(commands.getTaskRequestHistory(registrationId, query as any))
 }
 
 export function getRequestDetail(requestId: string): Promise<RequestHistoryItem> {
-  return call<RequestHistoryItem>(IPC_COMMANDS.getRequestDetail, { requestId })
+  return unwrap(commands.getRequestDetail(requestId))
 }
 
 export function getExecutionHistory(
   registrationId: string,
   query: ExecutionHistoryQuery = {},
 ): Promise<ExecutionHistoryPage> {
-  return call<ExecutionHistoryPage>(IPC_COMMANDS.getExecutionHistory, {
-    registrationId,
-    query,
-  })
+  return unwrap(commands.getExecutionHistory(registrationId, query as any))
 }
 
 export function getServiceSessionHistory(
   registrationId: string,
   query: ServiceSessionHistoryQuery = {},
 ): Promise<ServiceSessionHistoryPage> {
-  return call<ServiceSessionHistoryPage>(IPC_COMMANDS.getServiceSessionHistory, {
-    registrationId,
-    query,
-  })
+  return unwrap(commands.getServiceSessionHistory(registrationId, query as any))
 }
 
 export function getServiceSessionDetail(sessionId: string): Promise<ServiceSessionDetail> {
-  return call<ServiceSessionDetail>(IPC_COMMANDS.getServiceSessionDetail, { sessionId })
+  return unwrap(commands.getServiceSessionDetail(sessionId))
 }
 
 export function getRunLogPage(runId: string, query: LogPageQuery = {}): Promise<LogPage> {
-  return call<LogPage>(IPC_COMMANDS.getRunLogPage, { runId, query })
+  return unwrap(commands.getRunLogPage(runId, query as any))
 }
 
 export function tailRunLog(runId: string, query: LogTailQuery = {}): Promise<LogPage> {
-  return call<LogPage>(IPC_COMMANDS.tailRunLog, { runId, query })
+  return unwrap(commands.tailRunLog(runId, query as any))
 }
 
 export function getServiceLogPage(sessionId: string, query: LogPageQuery = {}): Promise<LogPage> {
-  return call<LogPage>(IPC_COMMANDS.getServiceLogPage, { sessionId, query })
+  return unwrap(commands.getServiceLogPage(sessionId, query as any))
 }
 
 export function tailServiceLog(sessionId: string, query: LogTailQuery = {}): Promise<LogPage> {
-  return call<LogPage>(IPC_COMMANDS.tailServiceLog, { sessionId, query })
+  return unwrap(commands.tailServiceLog(sessionId, query as any))
 }
