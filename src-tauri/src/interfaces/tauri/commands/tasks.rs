@@ -182,8 +182,8 @@ fn apply_execution_snapshot(card: &mut ExecutionCard, snapshot: &ExecutionSnapsh
     card.progress = snapshot.progress.clone();
     card.failure_reason = snapshot.failure_reason();
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_task_detail(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -193,8 +193,8 @@ pub async fn get_task_detail(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_execution_detail(
     state: tauri::State<'_, AppState>,
     execution_id: String,
@@ -204,8 +204,8 @@ pub async fn get_execution_detail(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn preview_task_schedule(
     state: tauri::State<'_, AppState>,
     spec: ScheduleSpec,
@@ -213,16 +213,16 @@ pub async fn preview_task_schedule(
 ) -> Result<TaskSchedulePreview, IpcError> {
     run_blocking(state, move |app| app.preview_task_schedule(&spec, count)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_task_schedule(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<Option<TaskScheduleSnapshot>, IpcError> {
     run_blocking(state, move |app| app.get_task_schedule(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn save_task_schedule(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -235,8 +235,8 @@ pub async fn save_task_schedule(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_task_schedule_enabled(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -247,16 +247,16 @@ pub async fn set_task_schedule_enabled(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_task_schedule(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<TaskScheduleDeleteResult, IpcError> {
     run_blocking(state, move |app| app.delete_task_schedule(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_task_policy(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -267,8 +267,8 @@ pub async fn update_task_policy(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn run_task(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -280,16 +280,16 @@ pub async fn run_task(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn stop_execution(
     state: tauri::State<'_, AppState>,
     execution_id: String,
 ) -> Result<ExecutionSnapshot, IpcError> {
     run_blocking(state, move |app| app.stop_execution(&execution_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn stop_task_executions(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -299,8 +299,8 @@ pub async fn stop_task_executions(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn cancel_queued_request(
     state: tauri::State<'_, AppState>,
     request_id: String,

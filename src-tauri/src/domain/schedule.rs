@@ -22,7 +22,7 @@ pub const MISFIRE_TOLERANCE_SECS: i64 = 60;
 /// - `interval` stores a UTC anchor and a period of at least 60 seconds.
 /// - `cron` stores a `cron5-v1` expression (minute hour day-of-month month
 ///   day-of-week 鈥?no seconds, no years) plus an IANA zone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ScheduleSpec {
     Daily {
@@ -31,6 +31,7 @@ pub enum ScheduleSpec {
     },
     Weekly {
         local_time: NaiveTime,
+        #[specta(type = String)]
         weekday: Weekday,
         time_zone: String,
     },

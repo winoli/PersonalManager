@@ -26,7 +26,7 @@ pub use ai::*;
 pub use capabilities::*;
 pub use kv::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistrationConflict {
     pub registration_id: String,
@@ -46,7 +46,7 @@ impl From<crate::application::registration_service::ConflictInfo> for Registrati
 
 /// Preview returned by `precheckRegistration`. Deliberately excludes the raw
 /// manifest snapshot (`manifestJson`) — only validated metadata is exposed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PrecheckResult {
     pub canonical_path: String,
@@ -84,7 +84,7 @@ impl From<RegistrationPreview> for PrecheckResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterPackageRequest {
     pub directory: String,
@@ -98,7 +98,7 @@ pub struct RegisterPackageRequest {
     pub service_policy: Option<ServicePolicy>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterPackageResult {
     pub registration_id: String,
@@ -146,7 +146,7 @@ impl RegisterPackageResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveRegistrationResult {
     pub registration_id: String,
@@ -451,24 +451,24 @@ impl AppState {
         })
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn precheck_registration(
     state: tauri::State<'_, AppState>,
     directory: String,
 ) -> Result<PrecheckResult, IpcError> {
     run_blocking(state, move |app| app.precheck_registration(&directory)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn register_package(
     state: tauri::State<'_, AppState>,
     request: RegisterPackageRequest,
 ) -> Result<RegisterPackageResult, IpcError> {
     run_blocking(state, move |app| app.register_package(request)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_package_detail(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -478,8 +478,8 @@ pub async fn get_plugin_package_detail(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn resolve_plugin_media(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -490,8 +490,8 @@ pub async fn resolve_plugin_media(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn resolve_plugin_media_artifact(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -503,8 +503,8 @@ pub async fn resolve_plugin_media_artifact(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_slot_enabled(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -517,8 +517,8 @@ pub async fn set_plugin_slot_enabled(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_widget_order(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -529,8 +529,8 @@ pub async fn set_plugin_widget_order(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_permissions(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -542,8 +542,8 @@ pub async fn set_plugin_permissions(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_authorized_targets(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -554,8 +554,8 @@ pub async fn set_plugin_authorized_targets(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_media_roots(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -566,8 +566,8 @@ pub async fn set_plugin_media_roots(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_dev_ui_url(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -578,8 +578,8 @@ pub async fn set_plugin_dev_ui_url(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_action_concurrency(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -590,16 +590,16 @@ pub async fn set_plugin_action_concurrency(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn reload_plugin(
     state: tauri::State<'_, AppState>,
     request: PluginReloadRequest,
 ) -> Result<PluginReloadOutcome, IpcError> {
     run_blocking(state, move |app| app.reload_plugin(request)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_plugin_action_runs(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -610,24 +610,24 @@ pub async fn list_plugin_action_runs(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn start_plugin_action(
     state: tauri::State<'_, AppState>,
     request: StartPluginActionRequest,
 ) -> Result<PluginActionRunView, IpcError> {
     run_blocking(state, move |app| app.start_plugin_action(request)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn cancel_plugin_action(
     state: tauri::State<'_, AppState>,
     run_id: String,
 ) -> Result<PluginActionRunView, IpcError> {
     run_blocking(state, move |app| app.cancel_plugin_action(&run_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_kv_usage(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -637,16 +637,16 @@ pub async fn get_plugin_kv_usage(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn clear_plugin_kv(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<usize, IpcError> {
     run_blocking(state, move |app| app.clear_plugin_kv(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn open_plugin_external_url(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -663,8 +663,8 @@ pub async fn open_plugin_external_url(
             IpcError::new(IpcErrorCode::Internal, error.to_string()).with_detail("open_failed")
         })
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn reveal_plugin_path(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -681,8 +681,8 @@ pub async fn reveal_plugin_path(
             IpcError::new(IpcErrorCode::Internal, error.to_string()).with_detail("reveal_failed")
         })
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn archive_registration(
     state: tauri::State<'_, AppState>,
     registration_id: String,

@@ -20,7 +20,7 @@ pub(crate) fn config_default_loopback() -> String {
     "127.0.0.1".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportGatewayConfig {
     #[serde(default = "config_default_gateway_port")]
@@ -66,7 +66,7 @@ impl ExportGatewayConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportAiProvider {
     pub(crate) name: String,
@@ -85,7 +85,7 @@ pub(crate) fn config_default_provider_timeout() -> u32 {
     DEFAULT_PROVIDER_TIMEOUT_SECONDS
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportModelTarget {
     pub(crate) provider_name: String,
@@ -94,7 +94,7 @@ pub(crate) struct ExportModelTarget {
     pub(crate) priority: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportModelRoute {
     pub(crate) alias: String,
@@ -103,7 +103,7 @@ pub(crate) struct ExportModelRoute {
     pub(crate) targets: Vec<ExportModelTarget>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportExternalCaller {
     pub(crate) name: String,
@@ -131,7 +131,7 @@ pub(crate) struct ExportExternalCaller {
     pub(crate) credentials_redacted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ExportAiPolicy {
     pub(crate) enabled: bool,
@@ -160,7 +160,7 @@ impl Default for ExportAiPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportGrantSet {
     pub(crate) read: bool,
@@ -168,7 +168,7 @@ pub(crate) struct ExportGrantSet {
     pub(crate) stop: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportGrant {
     pub(crate) principal_type: String,

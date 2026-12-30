@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 /// Immutable initial receipt of a request (doc/03 §28.1): returned once at
 /// admission and never rewritten — later status changes do not touch it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestOutcome {
     /// Accepted and already assigned an Execution (the process itself may
@@ -33,7 +33,7 @@ pub enum RequestOutcome {
 }
 
 /// Current request status — the five values of doc/03 §28.1/§28.2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestStatus {
     /// Waiting in the single queue slot.
@@ -50,7 +50,7 @@ pub enum RequestStatus {
 
 /// Why a request was skipped at admission (doc/03 §28.1). Skips never
 /// create an Execution or Attempt and are never counted as a failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// Overlap policy `skip` fired while an execution was active.
@@ -63,7 +63,7 @@ pub enum SkipReason {
 /// doc/03 §28.2 (`user | shutdown | recovery | authorization_changed |
 /// package_changed | validation_failed`). Replacements use
 /// [`RequestStatus::Replaced`] and carry no cancel reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelReason {
     User,

@@ -196,7 +196,7 @@ pub(crate) fn registration_error_from_plugin(error: PluginError) -> Registration
 // Public DTOs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginThemeSummary {
     pub id: String,
@@ -209,7 +209,7 @@ pub struct PluginThemeSummary {
     pub diagnostics: ThemeDiagnostics,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginPackageDetail {
     pub registration_id: String,
@@ -240,7 +240,7 @@ pub struct PluginPackageDetail {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceDependencyView {
     pub manifest_id: String,
@@ -248,7 +248,7 @@ pub struct ServiceDependencyView {
     pub max_version_exclusive: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizationDiff {
     pub added_permissions: Vec<String>,
@@ -282,14 +282,14 @@ impl AuthorizationDiff {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotRef {
     pub slot: PluginSlotKind,
     pub id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct KvMigrationPlan {
     pub from_version: i64,
@@ -298,7 +298,7 @@ pub struct KvMigrationPlan {
     pub requires_clear: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginReloadRequest {
     pub registration_id: String,
@@ -310,7 +310,7 @@ pub struct PluginReloadRequest {
     pub clear_kv_on_downgrade: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginReloadOutcome {
     pub registration_id: String,
@@ -329,7 +329,7 @@ pub struct PluginReloadOutcome {
     pub reloaded: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginContributionTab {
     pub plugin_registration_id: String,
@@ -345,7 +345,7 @@ pub struct PluginContributionTab {
     pub target_kind: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginContributionAction {
     pub plugin_registration_id: String,
@@ -358,14 +358,14 @@ pub struct PluginContributionAction {
     pub view_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginContributionsForTarget {
     pub tabs: Vec<PluginContributionTab>,
     pub actions: Vec<PluginContributionAction>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeCatalogEntry {
     pub id: String,
@@ -380,7 +380,7 @@ pub struct ThemeCatalogEntry {
     pub contrast: Vec<ThemeContrastCheck>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginThemeCatalog {
     pub themes: Vec<ThemeCatalogEntry>,

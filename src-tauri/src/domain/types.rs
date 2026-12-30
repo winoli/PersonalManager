@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// Execution lifecycle state (doc/01 §8.2). There is deliberately no
 /// `skipped` variant: a skip only ever produces a `skipped` *request*
 /// with no Execution or Attempt (doc/03 §28.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionState {
     Starting,
@@ -48,7 +48,7 @@ impl ExecutionState {
 
 /// Attempt lifecycle state (doc/01 §8.3). Attempts never wait for retry —
 /// retries spawn fresh attempts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptState {
     Created,
@@ -79,7 +79,7 @@ impl AttemptState {
 
 /// Task overlap policy (doc/01 §6.1). Serialized as `"skip"`,
 /// `"queue_one"`, `"parallel"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlapPolicy {
     Skip,
@@ -96,7 +96,7 @@ pub enum OverlapPolicy {
 /// * [`Enqueue`](Self::Enqueue) — take the single queue slot; `replaces`
 ///   marks that an older queued request is being replaced in the same
 ///   transaction (doc/01 §6.2 单槽排队).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerAction {
     /// Nothing holds the trigger back — start a new execution.
@@ -161,7 +161,7 @@ pub fn resolve_trigger(
 /// Retired: `missed_schedule` and `overlap_skipped` — a missed schedule or
 /// an overlap/parallel-limit skip never creates an Execution (doc/03
 /// §28.1), so they are request outcomes, not execution failure reasons.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
     NonZeroExit,
@@ -172,7 +172,7 @@ pub enum FailureReason {
 }
 
 /// Outcome of [`TaskRetryPolicy::decide`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryDecision {
     /// Schedule another attempt after `delay_secs`.
@@ -191,7 +191,7 @@ fn default_max_parallel_executions() -> u32 {
 
 /// Task retry/timeout policy (doc/01 §6.2, config-export `taskPolicy`).
 /// Serialized camelCase to match the spec strings (`timeoutSeconds`, …).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRetryPolicy {
     /// `None` = no timeout; otherwise 1..=604800 seconds.

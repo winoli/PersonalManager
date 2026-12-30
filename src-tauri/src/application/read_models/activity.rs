@@ -15,7 +15,7 @@ pub const MAX_ACTIVITY_PAGE_LIMIT: u32 = 200;
 // Activity
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityCategory {
     Task,
@@ -27,7 +27,7 @@ pub enum ActivityCategory {
     System,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivitySeverity {
     Info,
@@ -35,7 +35,7 @@ pub enum ActivitySeverity {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityItem {
     pub id: i64,
@@ -51,7 +51,7 @@ pub struct ActivityItem {
     pub payload: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ActivityQuery {
     pub category: Option<ActivityCategory>,
@@ -67,7 +67,7 @@ pub struct ActivityQuery {
     pub include_removed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityPage {
     pub revision: i64,
@@ -81,7 +81,7 @@ pub struct ActivityPage {
 /// `removed_at IS NOT NULL`) plus one page of its related activities. Display
 /// metadata comes from the archived row itself and its stored manifest
 /// (`icon` / `description`); no speculative values are produced.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchivedRegistrationDetail {
     pub revision: i64,

@@ -15,7 +15,7 @@ use uuid::Uuid;
 // Service bindings + degraded dependency states
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceDependencyState {
     Unbound,
@@ -60,7 +60,7 @@ fn service_state_from_wire(raw: &str) -> ServiceDependencyState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceBindingView {
     pub id: Option<String>,
@@ -80,7 +80,7 @@ pub struct ServiceBindingView {
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum BoundServiceAction {
     Start,

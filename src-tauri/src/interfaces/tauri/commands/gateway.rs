@@ -296,68 +296,68 @@ impl AppState {
 }
 
 // -- AI gateway configuration / governance --------------------------------
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_gateway_settings(
     state: tauri::State<'_, AppState>,
 ) -> Result<GatewaySettings, IpcError> {
     run_blocking(state, |app| app.get_gateway_settings()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_gateway_settings(
     state: tauri::State<'_, AppState>,
     settings: GatewaySettings,
 ) -> Result<GatewaySettings, IpcError> {
     run_blocking(state, move |app| app.update_gateway_settings(settings)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_gateway_status(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
     run_blocking(state, |app| app.get_gateway_status()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_gateway_usage_summary(
     state: tauri::State<'_, AppState>,
 ) -> Result<GatewayUsageSummary, IpcError> {
     run_blocking(state, |app| app.get_gateway_usage_summary()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn start_gateway(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
     run_blocking(state, |app| app.start_gateway()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn stop_gateway(state: tauri::State<'_, AppState>) -> Result<GatewayStatus, IpcError> {
     run_blocking(state, |app| app.stop_gateway()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_ai_providers(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<AiProviderView>, IpcError> {
     run_blocking(state, |app| app.list_ai_providers()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_ai_provider(
     state: tauri::State<'_, AppState>,
     provider_id: String,
 ) -> Result<AiProviderView, IpcError> {
     run_blocking(state, move |app| app.get_ai_provider(&provider_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn create_ai_provider(
     state: tauri::State<'_, AppState>,
     input: AiProviderInput,
 ) -> Result<AiProviderView, IpcError> {
     run_blocking(state, move |app| app.create_ai_provider(input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_ai_provider(
     state: tauri::State<'_, AppState>,
     provider_id: String,
@@ -365,47 +365,47 @@ pub async fn update_ai_provider(
 ) -> Result<AiProviderView, IpcError> {
     run_blocking(state, move |app| app.update_ai_provider(&provider_id, input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_ai_provider(
     state: tauri::State<'_, AppState>,
     provider_id: String,
 ) -> Result<(), IpcError> {
     run_blocking(state, move |app| app.delete_ai_provider(&provider_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn test_ai_provider(
     state: tauri::State<'_, AppState>,
     provider_id: String,
 ) -> Result<ProviderTestResult, IpcError> {
     run_blocking(state, move |app| app.test_ai_provider(&provider_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_ai_model_routes(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<ModelRouteView>, IpcError> {
     run_blocking(state, |app| app.list_ai_model_routes()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_ai_model_route(
     state: tauri::State<'_, AppState>,
     route_id: String,
 ) -> Result<ModelRouteView, IpcError> {
     run_blocking(state, move |app| app.get_ai_model_route(&route_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn create_ai_model_route(
     state: tauri::State<'_, AppState>,
     input: ModelRouteInput,
 ) -> Result<ModelRouteView, IpcError> {
     run_blocking(state, move |app| app.create_ai_model_route(input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_ai_model_route(
     state: tauri::State<'_, AppState>,
     route_id: String,
@@ -413,63 +413,63 @@ pub async fn update_ai_model_route(
 ) -> Result<ModelRouteView, IpcError> {
     run_blocking(state, move |app| app.update_ai_model_route(&route_id, input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_ai_model_route(
     state: tauri::State<'_, AppState>,
     route_id: String,
 ) -> Result<(), IpcError> {
     run_blocking(state, move |app| app.delete_ai_model_route(&route_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_script_ai_policy(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<Option<ScriptAiPolicy>, IpcError> {
     run_blocking(state, move |app| app.get_script_ai_policy(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn save_script_ai_policy(
     state: tauri::State<'_, AppState>,
     policy: ScriptAiPolicy,
 ) -> Result<ScriptAiPolicy, IpcError> {
     run_blocking(state, move |app| app.save_script_ai_policy(policy)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_script_ai_policy(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<(), IpcError> {
     run_blocking(state, move |app| app.delete_script_ai_policy(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_external_callers(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<ExternalCallerView>, IpcError> {
     run_blocking(state, |app| app.list_external_callers()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_external_caller(
     state: tauri::State<'_, AppState>,
     caller_id: String,
 ) -> Result<ExternalCallerView, IpcError> {
     run_blocking(state, move |app| app.get_external_caller(&caller_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn create_external_caller(
     state: tauri::State<'_, AppState>,
     input: ExternalCallerInput,
 ) -> Result<CreatedExternalCaller, IpcError> {
     run_blocking(state, move |app| app.create_external_caller(input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_external_caller(
     state: tauri::State<'_, AppState>,
     caller_id: String,
@@ -477,16 +477,16 @@ pub async fn update_external_caller(
 ) -> Result<ExternalCallerView, IpcError> {
     run_blocking(state, move |app| app.update_external_caller(&caller_id, input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_external_caller(
     state: tauri::State<'_, AppState>,
     caller_id: String,
 ) -> Result<(), IpcError> {
     run_blocking(state, move |app| app.delete_external_caller(&caller_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_external_caller_enabled(
     state: tauri::State<'_, AppState>,
     caller_id: String,
@@ -497,24 +497,24 @@ pub async fn set_external_caller_enabled(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn rotate_external_caller_token(
     state: tauri::State<'_, AppState>,
     caller_id: String,
 ) -> Result<CreatedExternalCaller, IpcError> {
     run_blocking(state, move |app| app.rotate_external_caller_token(&caller_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn revoke_external_caller_token(
     state: tauri::State<'_, AppState>,
     caller_id: String,
 ) -> Result<ExternalCallerView, IpcError> {
     run_blocking(state, move |app| app.revoke_external_caller_token(&caller_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_caller_script_permissions(
     state: tauri::State<'_, AppState>,
     principal_type: PrincipalType,
@@ -525,16 +525,16 @@ pub async fn list_caller_script_permissions(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_caller_script_permission(
     state: tauri::State<'_, AppState>,
     input: CallerScriptPermissionInput,
 ) -> Result<CallerScriptPermission, IpcError> {
     run_blocking(state, move |app| app.set_caller_script_permission(input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_caller_script_permission(
     state: tauri::State<'_, AppState>,
     principal_type: PrincipalType,
@@ -546,8 +546,8 @@ pub async fn delete_caller_script_permission(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_gateway_audit(
     state: tauri::State<'_, AppState>,
     query: Option<GatewayAuditQuery>,

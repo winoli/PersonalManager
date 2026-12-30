@@ -9,7 +9,7 @@ use super::providers::load_provider;
 use super::quota::allow_sliding;
 use super::routes::load_route_by_alias;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyResponse {
     pub status_code: u16,

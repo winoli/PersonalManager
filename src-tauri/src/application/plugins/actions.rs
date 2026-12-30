@@ -29,7 +29,7 @@ use uuid::Uuid;
 // Plugin action runs (supervised via ProcessSupervisor)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginActionState {
     Running,
@@ -82,7 +82,7 @@ fn terminal_event_status(state: PluginActionState) -> Option<&'static str> {
 /// Payload of the `pm-plugin-action` event: emitted once after a plugin
 /// action run reaches a terminal state (succeeded / failed / cancelled /
 /// timeout).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginActionTerminalEvent {
     pub registration_id: String,
@@ -97,7 +97,7 @@ pub struct PluginActionTerminalEvent {
 /// composition root; `None` keeps headless/test operation unchanged).
 pub type PluginActionEventSink = Arc<dyn Fn(PluginActionTerminalEvent) + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginActionResultSummary {
     pub run_id: String,
@@ -111,7 +111,7 @@ pub struct PluginActionResultSummary {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginActionRunView {
     pub id: String,
@@ -175,7 +175,7 @@ fn load_run_view(db: &Database, run_id: &str) -> Result<Option<PluginActionRunVi
     Ok(rows.first().map(view_from_read_row))
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct StartPluginActionRequest {
     pub registration_id: String,

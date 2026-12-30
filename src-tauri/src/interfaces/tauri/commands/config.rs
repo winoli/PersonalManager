@@ -33,21 +33,21 @@ impl AppState {
             .map_err(Into::into)
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn export_config(state: tauri::State<'_, AppState>) -> Result<Value, IpcError> {
     run_blocking(state, |app| app.export_config()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn preview_config_import(
     state: tauri::State<'_, AppState>,
     content: String,
 ) -> Result<ConfigImportPreview, IpcError> {
     run_blocking(state, move |app| app.preview_config_import(&content)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn apply_config_import(
     state: tauri::State<'_, AppState>,
     request: ConfigImportApplyRequest,

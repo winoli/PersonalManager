@@ -109,14 +109,14 @@ impl From<SchedulerError> for ManagementError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSchedulePreview {
     pub spec: ScheduleSpec,
     pub occurrences: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskScheduleSnapshot {
     pub revision: i64,
@@ -131,7 +131,7 @@ pub struct TaskScheduleSnapshot {
     pub scheduled_inputs: Option<serde_json::Map<String, Value>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskScheduleDeleteResult {
     pub revision: i64,
@@ -139,7 +139,7 @@ pub struct TaskScheduleDeleteResult {
     pub deleted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPolicySnapshot {
     pub revision: i64,
@@ -147,7 +147,7 @@ pub struct TaskPolicySnapshot {
     pub policy: TaskPolicyDto,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServicePolicySnapshot {
     pub revision: i64,

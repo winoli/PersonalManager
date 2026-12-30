@@ -101,7 +101,7 @@ const INTERNAL_SETTINGS_KEYS: [&str; 1] = ["notification_read_through_id"];
 
 /// Service policy as serialized in config-export v3 (`autoRestart`, not the
 /// registration command's `autoRestartEnabled`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ConfigServicePolicy {
     pub auto_start: bool,
@@ -148,7 +148,7 @@ impl ConfigServicePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigImportAction {
     Skip,
@@ -157,7 +157,7 @@ pub enum ConfigImportAction {
     Relocate,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportPreviewItem {
     pub index: usize,
@@ -218,7 +218,7 @@ pub struct ConfigImportPreviewItem {
     pub allowed_decisions: Vec<ConfigImportAction>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportPreview {
     pub format_version: i64,
@@ -232,7 +232,7 @@ pub struct ConfigImportPreview {
     pub can_apply: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportDecision {
     pub index: usize,
@@ -245,7 +245,7 @@ pub struct ConfigImportDecision {
     pub auto_start_confirmed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportApplyRequest {
     pub content: String,
@@ -256,7 +256,7 @@ pub struct ConfigImportApplyRequest {
     pub decisions: Vec<ConfigImportDecision>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportAppliedItem {
     pub index: usize,
@@ -270,7 +270,7 @@ pub struct ConfigImportAppliedItem {
     pub auto_start: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportResult {
     pub revision: i64,

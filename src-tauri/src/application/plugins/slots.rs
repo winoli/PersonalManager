@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 // Contribution views (serializable snapshots stored in registered_scripts)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SlotTargetView {
     pub manifest_ids: Vec<String>,
@@ -26,7 +26,7 @@ impl SlotTargetView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ContributionSlotView {
     pub id: String,
@@ -60,7 +60,7 @@ pub struct ContributionSlotView {
     pub target: Option<SlotTargetView>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ContributionsView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,7 +72,7 @@ pub struct ContributionsView {
     pub themes: Vec<ThemeSpecView>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ThemeSpecView {
     pub id: String,
@@ -140,7 +140,7 @@ pub(super) fn contributions_view(contributions: &Contributions) -> Contributions
 }
 
 /// The five contribution slot families.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum PluginSlotKind {
     SidebarPages,
@@ -172,7 +172,7 @@ impl PluginSlotKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EnabledSlots {
     pub sidebar_pages: BTreeMap<String, bool>,
@@ -261,7 +261,7 @@ impl EnabledSlots {
 }
 
 /// User-confirmed cross-registration target snapshot for one detail slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AuthorizedTarget {
     pub slot_id: String,

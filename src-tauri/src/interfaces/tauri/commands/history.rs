@@ -111,16 +111,16 @@ impl AppState {
             .map_err(Into::into)
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_activity_page(
     state: tauri::State<'_, AppState>,
     query: ActivityQuery,
 ) -> Result<ActivityPage, IpcError> {
     run_blocking(state, move |app| app.get_activity_page(query)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_archived_registration_detail(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -132,8 +132,8 @@ pub async fn get_archived_registration_detail(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_task_request_history(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -145,16 +145,16 @@ pub async fn get_task_request_history(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_request_detail(
     state: tauri::State<'_, AppState>,
     request_id: String,
 ) -> Result<RequestHistoryItem, IpcError> {
     run_blocking(state, move |app| app.get_request_detail(&request_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_execution_history(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -166,8 +166,8 @@ pub async fn get_execution_history(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_service_session_history(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -179,16 +179,16 @@ pub async fn get_service_session_history(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_service_session_detail(
     state: tauri::State<'_, AppState>,
     session_id: String,
 ) -> Result<ServiceSessionDetail, IpcError> {
     run_blocking(state, move |app| app.get_service_session_detail(&session_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_run_log_page(
     state: tauri::State<'_, AppState>,
     run_id: String,
@@ -197,8 +197,8 @@ pub async fn get_run_log_page(
     let query = query.unwrap_or_default();
     run_blocking(state, move |app| app.get_run_log_page(&run_id, query)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn tail_run_log(
     state: tauri::State<'_, AppState>,
     run_id: String,
@@ -207,8 +207,8 @@ pub async fn tail_run_log(
     let query = query.unwrap_or_default();
     run_blocking(state, move |app| app.tail_run_log(&run_id, query)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_service_log_page(
     state: tauri::State<'_, AppState>,
     session_id: String,
@@ -220,8 +220,8 @@ pub async fn get_service_log_page(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn tail_service_log(
     state: tauri::State<'_, AppState>,
     session_id: String,

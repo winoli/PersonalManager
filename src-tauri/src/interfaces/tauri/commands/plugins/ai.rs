@@ -9,7 +9,7 @@ use super::super::error::{plugin_bridge_invalid_argument, IpcError, IpcErrorCode
 use super::super::state::{run_blocking, AppState};
 
 /// `window.pm.ai.*` DTOs (PMSP §6.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAiModel {
     pub alias: String,
@@ -17,14 +17,14 @@ pub struct PluginAiModel {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAiModels {
     pub default_model: Option<String>,
     pub models: Vec<PluginAiModel>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAiUsage {
     pub prompt_tokens: u64,
@@ -32,7 +32,7 @@ pub struct PluginAiUsage {
     pub total_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAiChatResponse {
     pub id: String,
@@ -43,7 +43,7 @@ pub struct PluginAiChatResponse {
     pub usage: Option<PluginAiUsage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAiStreamChunk {
     pub delta: String,
@@ -51,7 +51,7 @@ pub struct PluginAiStreamChunk {
     pub finish_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAiStreamResult {
     pub chunks: Vec<PluginAiStreamChunk>,
@@ -574,16 +574,16 @@ impl AppState {
         Ok(())
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn plugin_ai_models(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<PluginAiModels, IpcError> {
     run_blocking(state, move |app| app.plugin_ai_models(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn plugin_ai_chat(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -594,8 +594,8 @@ pub async fn plugin_ai_chat(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn plugin_ai_chat_stream(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -606,8 +606,8 @@ pub async fn plugin_ai_chat_stream(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn abort_plugin_ai_stream(
     state: tauri::State<'_, AppState>,
     registration_id: String,

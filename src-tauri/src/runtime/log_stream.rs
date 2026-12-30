@@ -312,6 +312,7 @@ fn run_log_tail(
 /// managed log session. `afterOffset` may be the byte cursor already loaded
 /// by the panel; when omitted tailing starts at the current end of the log.
 #[tauri::command]
+#[specta::specta]
 pub fn subscribe_log_append(
     app: tauri::AppHandle,
     state: State<'_, LogAppendState>,
@@ -328,6 +329,7 @@ pub fn subscribe_log_append(
 
 /// Stop live `pm-log-append` batches for a managed log session.
 #[tauri::command]
+#[specta::specta]
 pub fn unsubscribe_log_append(
     state: State<'_, LogAppendState>,
     kind: String,

@@ -344,7 +344,7 @@ pub enum FailureDisposition {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub enum RecoveryNotificationKind {
     FailureRetained,
     RecoveryCycleStarted,

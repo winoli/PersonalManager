@@ -18,7 +18,7 @@ pub const MAX_NOTIFICATION_PAGE_LIMIT: u32 = 200;
 /// cursor: configuration export MUST exclude it (doc/02 §16).
 pub const NOTIFICATION_READ_CURSOR_KEY: &str = "notification_read_through_id";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationReadState {
     pub revision: i64,
@@ -31,7 +31,7 @@ pub struct NotificationReadState {
 // Notification centre / global search
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NotificationQuery {
     /// Cursor: only notification activities with `id < beforeId` are returned.
@@ -39,7 +39,7 @@ pub struct NotificationQuery {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationItem {
     pub id: i64,
@@ -53,7 +53,7 @@ pub struct NotificationItem {
     pub target_path: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationPage {
     pub revision: i64,

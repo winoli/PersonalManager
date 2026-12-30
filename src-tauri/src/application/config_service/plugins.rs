@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportTargetSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8,7 +8,7 @@ pub(crate) struct ExportTargetSnapshot {
     pub(crate) kinds: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportAuthorizedTarget {
     pub(crate) slot_type: String,

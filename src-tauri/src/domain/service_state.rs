@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// Service lifecycle state (doc/01 搂8.4). Serialized snake_case to match
 /// the spec strings (`running_not_ready`, `start_failed`, 鈥?.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceState {
     Stopped,

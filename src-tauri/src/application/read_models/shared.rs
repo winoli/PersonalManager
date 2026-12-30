@@ -17,7 +17,7 @@ use super::detail::{RecoveryChainDto, ServiceSessionDto};
 // Shared small DTOs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AllowedAction {
     pub action: String,
@@ -47,7 +47,7 @@ impl AllowedAction {
 /// Backend-computed main status dot (doc/04 §3.4): the first matching
 /// condition wins, in the order `unavailable → stopping → running → waiting
 /// → attention → idle`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryKind {
     Unavailable,
@@ -58,14 +58,14 @@ pub enum SummaryKind {
     Idle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadyLinkDto {
     pub label: String,
     pub url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase")]
 struct ReadyDetailsRaw {
     #[serde(default)]
@@ -76,7 +76,7 @@ struct ReadyDetailsRaw {
     links: Vec<ReadyLinkDto>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPolicyDto {
     pub timeout_seconds: Option<u64>,
@@ -87,7 +87,7 @@ pub struct TaskPolicyDto {
     pub max_parallel_executions: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServicePolicyDto {
     pub auto_start: bool,

@@ -58,7 +58,7 @@ pub trait WatchAuthorizer: Send + Sync {
     ) -> Result<WatchAccess, WatchError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchErrorCode {
     Forbidden,
@@ -118,7 +118,7 @@ impl fmt::Display for WatchError {
 impl std::error::Error for WatchError {}
 
 /// Callback frame (doc/03 §28.3, PMSP Bridge 1.1).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WatchFrame {
     Snapshot {

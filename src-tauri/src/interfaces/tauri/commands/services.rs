@@ -14,7 +14,7 @@ use super::state::{deny_allowed_action, run_blocking, AppState};
 /// Result of a service start/stop/restart command. The service actor may still
 /// be settling (`starting`, `stopping`, or pending confirmation); callers
 /// re-read `getServiceDetail` for authoritative state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceActionSnapshot {
     pub revision: i64,
@@ -164,8 +164,8 @@ impl AppState {
         ))
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_service_detail(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -175,8 +175,8 @@ pub async fn get_service_detail(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_service_policy(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -187,24 +187,24 @@ pub async fn update_service_policy(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn start_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<ServiceActionSnapshot, IpcError> {
     run_blocking(state, move |app| app.start_service(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn stop_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,
 ) -> Result<ServiceActionSnapshot, IpcError> {
     run_blocking(state, move |app| app.stop_service(&registration_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn restart_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,

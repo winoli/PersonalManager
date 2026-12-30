@@ -24,7 +24,7 @@ use std::fmt;
 // IPC error envelope
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum IpcErrorCode {
     Validation,
@@ -55,7 +55,7 @@ impl IpcErrorCode {
 }
 
 /// Unified error returned by every Tauri command (doc/02 §8.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcError {
     pub code: IpcErrorCode,

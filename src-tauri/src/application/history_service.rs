@@ -124,7 +124,7 @@ fn io_storage(error: std::io::Error) -> HistoryError {
 // History queries / DTOs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RequestHistoryQuery {
     pub status: Option<RequestStatus>,
@@ -132,7 +132,7 @@ pub struct RequestHistoryQuery {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestHistoryAttempt {
     pub run_id: String,
@@ -148,7 +148,7 @@ pub struct RequestHistoryAttempt {
     pub log_available: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestHistoryExecution {
     pub execution_id: String,
@@ -164,7 +164,7 @@ pub struct RequestHistoryExecution {
     pub attempts: Vec<RequestHistoryAttempt>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestHistoryItem {
     pub request_id: String,
@@ -182,7 +182,7 @@ pub struct RequestHistoryItem {
     pub execution: Option<RequestHistoryExecution>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestHistoryPage {
     pub revision: i64,
@@ -190,7 +190,7 @@ pub struct RequestHistoryPage {
     pub next_cursor: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExecutionHistoryQuery {
     pub state: Option<ExecutionState>,
@@ -198,7 +198,7 @@ pub struct ExecutionHistoryQuery {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionHistoryItem {
     pub execution_id: String,
@@ -221,7 +221,7 @@ pub struct ExecutionHistoryItem {
     pub duration_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionHistoryPage {
     pub revision: i64,
@@ -229,7 +229,7 @@ pub struct ExecutionHistoryPage {
     pub next_cursor: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ServiceSessionHistoryQuery {
     pub state: Option<ServiceState>,
@@ -237,7 +237,7 @@ pub struct ServiceSessionHistoryQuery {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSessionHistoryItem {
     pub session_id: String,
@@ -261,7 +261,7 @@ pub struct ServiceSessionHistoryItem {
     pub log_available: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSessionHistoryPage {
     pub revision: i64,
@@ -269,7 +269,7 @@ pub struct ServiceSessionHistoryPage {
     pub next_cursor: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSessionDetail {
     pub revision: i64,
@@ -281,28 +281,28 @@ pub struct ServiceSessionDetail {
 // Log queries / DTOs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum LogPageDirection {
     Backward,
     Forward,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum LogStream {
     Stdout,
     Stderr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum LoggingState {
     Ok,
     Degraded,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LogPageQuery {
     pub stream: Option<LogStream>,
@@ -310,7 +310,7 @@ pub struct LogPageQuery {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LogTailQuery {
     pub stream: Option<LogStream>,
@@ -318,7 +318,7 @@ pub struct LogTailQuery {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntryDto {
     /// Stable line identity: the line's starting byte offset.
@@ -331,7 +331,7 @@ pub struct LogEntryDto {
     pub line_truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LogPage {
     pub direction: LogPageDirection,
@@ -1135,7 +1135,7 @@ fn duration_ms(started_at: Option<&str>, finished_at: Option<&str>) -> Option<i6
     (diff >= 0).then_some(diff)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 struct ReadyDetailsRaw {
     url: String,

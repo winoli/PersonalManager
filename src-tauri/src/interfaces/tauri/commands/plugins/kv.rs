@@ -45,8 +45,8 @@ impl AppState {
             .map_err(IpcError::from)
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_kv(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -57,8 +57,8 @@ pub async fn get_plugin_kv(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn set_plugin_kv(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -70,8 +70,8 @@ pub async fn set_plugin_kv(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_plugin_kv(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -82,8 +82,8 @@ pub async fn delete_plugin_kv(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_plugin_kv_keys(
     state: tauri::State<'_, AppState>,
     registration_id: String,

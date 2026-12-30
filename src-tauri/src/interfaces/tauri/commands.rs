@@ -14,6 +14,7 @@
 //! The module is split by subdomain under `commands/`; this file is the module
 //! root and re-exports every public type and Tauri command unchanged.
 
+pub mod bindings;
 mod config;
 mod error;
 mod gateway;

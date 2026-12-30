@@ -22,7 +22,7 @@ use super::{ReadModelError, ReadModels};
 // Dashboard
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionCard {
     pub execution_id: String,
@@ -45,7 +45,7 @@ pub struct ExecutionCard {
     pub progress: Option<ProgressInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSchedule {
     pub schedule_id: Option<String>,
@@ -55,7 +55,7 @@ pub struct TaskSchedule {
     pub next_occurrence_utc: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleSummary {
     pub schedule_id: String,
@@ -66,7 +66,7 @@ pub struct ScheduleSummary {
     pub next_occurrence_utc: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardService {
     pub registration_id: String,
@@ -84,7 +84,7 @@ pub struct DashboardService {
     pub next_restart_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSummary {
     pub active_task_count: u32,
@@ -94,7 +94,7 @@ pub struct DashboardSummary {
     pub next_scheduled_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshot {
     pub revision: i64,

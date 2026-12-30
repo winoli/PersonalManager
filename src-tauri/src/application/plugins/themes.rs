@@ -121,7 +121,7 @@ fn is_valid_theme_color_key(key: &str) -> bool {
     false
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeContrastCheck {
     pub foreground: String,
@@ -130,14 +130,14 @@ pub struct ThemeContrastCheck {
     pub passes_aa: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ThemeDiagnostics {
     pub warnings: Vec<String>,
     pub contrast: Vec<ThemeContrastCheck>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ValidatedTheme {
     pub spec: ThemeSpecView,

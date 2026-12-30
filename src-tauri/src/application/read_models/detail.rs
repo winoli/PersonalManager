@@ -19,7 +19,7 @@ use super::{ReadModelError, ReadModels};
 // Task detail
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedRequestCard {
     pub request_id: String,
@@ -31,7 +31,7 @@ pub struct QueuedRequestCard {
     pub inputs_summary: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionResultDto {
     pub execution_id: String,
@@ -45,7 +45,7 @@ pub struct ExecutionResultDto {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskDetail {
     pub revision: i64,
@@ -87,7 +87,7 @@ pub struct TaskDetail {
 // Execution detail
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AttemptDto {
     pub attempt_id: String,
@@ -105,7 +105,7 @@ pub struct AttemptDto {
     pub results_truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactDto {
     pub id: String,
@@ -119,7 +119,7 @@ pub struct ArtifactDto {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct StructuredEventDto {
     pub id: i64,
@@ -129,7 +129,7 @@ pub struct StructuredEventDto {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionDetail {
     pub revision: i64,
@@ -149,7 +149,7 @@ pub struct ExecutionDetail {
 // Service detail
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryChainDto {
     pub chain_id: String,
@@ -162,7 +162,7 @@ pub struct RecoveryChainDto {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSessionDto {
     pub session_id: String,
@@ -181,7 +181,7 @@ pub struct ServiceSessionDto {
     pub ready_links: Vec<ReadyLinkDto>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceDetail {
     pub revision: i64,

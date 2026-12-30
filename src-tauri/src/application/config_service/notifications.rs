@@ -16,7 +16,7 @@ pub(crate) fn config_default_source_scope() -> String {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportNotificationChannel {
     pub(crate) name: String,
@@ -45,7 +45,7 @@ pub(crate) fn config_default_channel_rate() -> u32 {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportNotificationRoute {
     pub(crate) name: String,

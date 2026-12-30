@@ -183,7 +183,7 @@ pub(super) fn service_trigger_input(trigger: &ServiceTrigger) -> TriggerInput {
 // Notification request (dispatcher/windows adapter lands in Task 3.2)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct ServiceNotificationRequest {
     pub service_id: String,
     pub registration_id: String,

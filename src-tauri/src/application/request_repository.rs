@@ -21,7 +21,7 @@ use serde_json::Value;
 // Small persistence enums / value objects
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum PrincipalType {
     User,
@@ -76,7 +76,7 @@ impl Principal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerType {
     Manual,
@@ -110,7 +110,7 @@ impl TriggerType {
 }
 
 /// Request skip/cancel reason persisted in `task_requests.reason`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestReason {
     Overlap,
@@ -314,7 +314,7 @@ fn parse_request_status(raw: &str) -> Result<RequestStatus, DbError> {
 
 /// Immutable initial receipt returned at admission and replayed for a
 /// matching idempotency key (doc/03 §28.1–§28.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestReceipt {
     pub request_id: String,
@@ -350,7 +350,7 @@ impl RequestReceipt {
 }
 
 /// `getRequest` view (doc/03 §28.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestView {
     pub request_id: String,

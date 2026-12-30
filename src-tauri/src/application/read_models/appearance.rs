@@ -25,7 +25,7 @@ pub const DENSITIES: [&str; 2] = ["comfortable", "compact"];
 // Appearance settings
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
     pub revision: i64,
@@ -35,7 +35,7 @@ pub struct AppearanceSettings {
     pub density: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UpdateAppearanceSettingsRequest {
     pub theme: Option<String>,

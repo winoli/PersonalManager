@@ -5,7 +5,7 @@ use super::*;
 use super::callers::StoredCaller;
 use super::quota::normalize_quota_config;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptAiPolicy {
     pub registration_id: String,

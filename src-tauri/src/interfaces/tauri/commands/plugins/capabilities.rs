@@ -14,7 +14,7 @@ use super::super::services::ServiceActionSnapshot;
 use super::super::state::{run_blocking, AppState};
 
 /// `window.pm.capabilities.serviceDependency` DTO (PMSP §6.2 / §29).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginServiceDependency {
     pub manifest_id: String,
@@ -337,8 +337,8 @@ impl AppState {
         ))
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_plugin_capability_targets(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -348,8 +348,8 @@ pub async fn list_plugin_capability_targets(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_capability_task_status(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -360,8 +360,8 @@ pub async fn get_plugin_capability_task_status(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn run_plugin_capability_task(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -379,8 +379,8 @@ pub async fn run_plugin_capability_task(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_capability_request(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -391,8 +391,8 @@ pub async fn get_plugin_capability_request(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn cancel_plugin_capability_request(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -403,8 +403,8 @@ pub async fn cancel_plugin_capability_request(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_capability_execution(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -415,8 +415,8 @@ pub async fn get_plugin_capability_execution(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_capability_execution_result(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -432,8 +432,8 @@ pub async fn get_plugin_capability_execution_result(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_capability_artifacts(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -445,8 +445,8 @@ pub async fn get_plugin_capability_artifacts(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn stop_plugin_capability_execution(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -457,8 +457,8 @@ pub async fn stop_plugin_capability_execution(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_capability_service_status(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -469,8 +469,8 @@ pub async fn get_plugin_capability_service_status(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_capability_service_dependency(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -481,8 +481,8 @@ pub async fn get_plugin_capability_service_dependency(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn start_plugin_capability_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -493,8 +493,8 @@ pub async fn start_plugin_capability_service(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn restart_plugin_capability_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -505,8 +505,8 @@ pub async fn restart_plugin_capability_service(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn stop_plugin_capability_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -517,15 +517,15 @@ pub async fn stop_plugin_capability_service(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_theme_catalog(
     state: tauri::State<'_, AppState>,
 ) -> Result<PluginThemeCatalog, IpcError> {
     run_blocking(state, move |app| app.get_plugin_theme_catalog()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_plugin_contributions(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -535,8 +535,8 @@ pub async fn get_plugin_contributions(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_plugin_service_dependencies(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -546,8 +546,8 @@ pub async fn list_plugin_service_dependencies(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn bind_plugin_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -558,8 +558,8 @@ pub async fn bind_plugin_service(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn unbind_plugin_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,
@@ -570,8 +570,8 @@ pub async fn unbind_plugin_service(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn control_plugin_service(
     state: tauri::State<'_, AppState>,
     registration_id: String,

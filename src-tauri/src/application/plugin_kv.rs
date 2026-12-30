@@ -70,7 +70,7 @@ impl std::fmt::Display for PluginKvError {
 
 impl std::error::Error for PluginKvError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct KvUsage {
     pub used_bytes: u64,

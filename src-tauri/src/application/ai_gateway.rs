@@ -405,7 +405,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 // Gateway settings
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySettings {
     #[serde(default)]
@@ -445,7 +445,7 @@ impl GatewaySettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatus {
     pub settings: GatewaySettings,
@@ -557,7 +557,7 @@ struct DailyReservation {
     reserved_tokens: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 struct CircuitEntry {
     day: String,
     broken: bool,

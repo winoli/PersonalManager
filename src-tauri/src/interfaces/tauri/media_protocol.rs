@@ -21,7 +21,7 @@ pub const PM_MEDIA_HOST: &str = "pm-media.localhost";
 pub const HOST_BRIDGE_PATH: &str = "/_host/pm-bridge.js";
 pub const HOST_BRIDGE_JS: &str = include_str!("../../../resources/pm-bridge.js");
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaResolution {
     pub url: String,

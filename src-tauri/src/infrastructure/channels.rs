@@ -104,7 +104,7 @@ impl From<CredentialError> for ChannelError {
 // Channel types / DTOs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
 pub enum ChannelType {
     #[serde(rename = "windows_native")]
     WindowsNative,
@@ -175,7 +175,7 @@ fn empty_params() -> Value {
 
 /// Sensitive credential payload accepted on channel create / update. It is
 /// never echoed back: views carry only `hasCredentials` / `credentialsRedacted`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelCredentials {
     /// Generic webhook bearer token / OneBot access token / Feishu webhook token
@@ -218,7 +218,7 @@ impl ChannelCredentials {
 }
 
 /// Channel create / update payload (Tauri command and service API).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationChannelInput {
     pub name: String,
@@ -260,7 +260,7 @@ impl NotificationChannelInput {
 
 /// Redacted channel view returned over IPC. Never contains credentials or
 /// ciphertext — only the `hasCredentials` flag and `credentialsRedacted: true`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationChannelView {
     pub id: String,

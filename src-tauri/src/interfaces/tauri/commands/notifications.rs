@@ -19,7 +19,7 @@ use super::error::{plugin_bridge_invalid_argument, IpcError, IpcErrorCode};
 use super::state::{run_blocking, AppState};
 
 /// `window.pm.notify.send` payload (PMSP §6.2 / doc/03 §27.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginNotificationPayload {
     pub level: String,
@@ -242,8 +242,8 @@ impl AppState {
         Ok(())
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_notifications(
     state: tauri::State<'_, AppState>,
     query: Option<NotificationQuery>,
@@ -252,23 +252,23 @@ pub async fn get_notifications(
 }
 
 // -- Notification channels / routes / quiet hours -------------------------
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_notification_channels(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<NotificationChannelView>, IpcError> {
     run_blocking(state, |app| app.list_notification_channels()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn create_notification_channel(
     state: tauri::State<'_, AppState>,
     input: NotificationChannelInput,
 ) -> Result<NotificationChannelView, IpcError> {
     run_blocking(state, move |app| app.create_notification_channel(input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_notification_channel(
     state: tauri::State<'_, AppState>,
     channel_id: String,
@@ -279,8 +279,8 @@ pub async fn update_notification_channel(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_notification_channel(
     state: tauri::State<'_, AppState>,
     channel_id: String,
@@ -290,8 +290,8 @@ pub async fn delete_notification_channel(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn test_notification_channel(
     state: tauri::State<'_, AppState>,
     channel_id: String,
@@ -301,23 +301,23 @@ pub async fn test_notification_channel(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn list_notification_routes(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<NotificationRoute>, IpcError> {
     run_blocking(state, |app| app.list_notification_routes()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn create_notification_route(
     state: tauri::State<'_, AppState>,
     input: NotificationRouteInput,
 ) -> Result<NotificationRoute, IpcError> {
     run_blocking(state, move |app| app.create_notification_route(input)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_notification_route(
     state: tauri::State<'_, AppState>,
     route_id: String,
@@ -328,16 +328,16 @@ pub async fn update_notification_route(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn delete_notification_route(
     state: tauri::State<'_, AppState>,
     route_id: String,
 ) -> Result<(), IpcError> {
     run_blocking(state, move |app| app.delete_notification_route(&route_id)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_notification_deliveries(
     state: tauri::State<'_, AppState>,
     query: Option<DeliveryQuery>,
@@ -347,23 +347,23 @@ pub async fn get_notification_deliveries(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_quiet_hours(
     state: tauri::State<'_, AppState>,
 ) -> Result<QuietHours, IpcError> {
     run_blocking(state, |app| app.get_quiet_hours()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_quiet_hours(
     state: tauri::State<'_, AppState>,
     quiet_hours: QuietHours,
 ) -> Result<QuietHours, IpcError> {
     run_blocking(state, move |app| app.update_quiet_hours(quiet_hours)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn mark_notifications_read(
     state: tauri::State<'_, AppState>,
     through_activity_id: Option<i64>,
@@ -373,16 +373,16 @@ pub async fn mark_notifications_read(
     })
     .await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn mark_notification_ids_read(
     state: tauri::State<'_, AppState>,
     ids: Vec<i64>,
 ) -> Result<NotificationReadState, IpcError> {
     run_blocking(state, move |app| app.mark_notification_ids_read(&ids)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn send_plugin_notification(
     state: tauri::State<'_, AppState>,
     registration_id: String,

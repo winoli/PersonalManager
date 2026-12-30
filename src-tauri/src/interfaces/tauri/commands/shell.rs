@@ -56,29 +56,29 @@ impl AppState {
             .map_err(Into::into)
     }
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_shell_navigation(
     state: tauri::State<'_, AppState>,
 ) -> Result<ShellNavigationSnapshot, IpcError> {
     run_blocking(state, |app| app.get_shell_navigation()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_dashboard(
     state: tauri::State<'_, AppState>,
 ) -> Result<DashboardSnapshot, IpcError> {
     run_blocking(state, |app| app.get_dashboard()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn get_appearance_settings(
     state: tauri::State<'_, AppState>,
 ) -> Result<AppearanceSettings, IpcError> {
     run_blocking(state, |app| app.get_appearance_settings()).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn search_shell(
     state: tauri::State<'_, AppState>,
     query: String,
@@ -86,8 +86,8 @@ pub async fn search_shell(
 ) -> Result<ShellSearchResponse, IpcError> {
     run_blocking(state, move |app| app.search_shell(&query, limit)).await
 }
-
 #[tauri::command]
+#[specta::specta]
 pub async fn update_appearance_settings(
     state: tauri::State<'_, AppState>,
     request: UpdateAppearanceSettingsRequest,

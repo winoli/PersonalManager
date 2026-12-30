@@ -5,7 +5,7 @@ use super::*;
 use super::policy::PrincipalPolicy;
 
 /// Per-principal usage for the current local natural day (doc/04 §4.10).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPrincipalUsage {
     pub principal_id: String,
@@ -19,7 +19,7 @@ pub struct GatewayPrincipalUsage {
 }
 
 /// Today's forwarded request and token totals plus per-principal quota usage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayUsageSummary {
     pub date: String,
