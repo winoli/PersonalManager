@@ -29,6 +29,7 @@ mod tasks;
 mod tests;
 
 pub use config::*;
+#[allow(unused_imports)]
 pub use error::{IpcError, IpcErrorCode};
 pub use gateway::*;
 pub use history::*;

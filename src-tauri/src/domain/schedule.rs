@@ -130,6 +130,7 @@ pub fn is_misfire(scheduled_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 /// (doc/01 搂6.2.1, doc/03 搂28.2) 鈥?the registration UUID plus the
 /// occurrence as RFC3339 with seconds precision, UTC, `Z` suffix 鈥?/// e.g. `"reg-1:2026-11-12T04:00:00Z"`. The key depends only on that pair,
 /// never on whether an Execution was created for the occurrence.
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub fn schedule_dedup_key(registration_id: &str, scheduled_at: DateTime<Utc>) -> String {
     format!(
         "{registration_id}:{}",

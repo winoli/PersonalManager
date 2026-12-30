@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 const MAX_ACTION_PAYLOAD_BYTES: usize = 64 * 1024;
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 const MAX_PATH_UTF16: usize = 32_767;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +233,7 @@ pub enum TriggerInput {
     Api { caller: ExternalCaller },
     Mcp { caller: ExternalCaller },
     Plugin { plugin_id: String, plugin_name: String },
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     PluginAction,
 }
 

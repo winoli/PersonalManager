@@ -1219,7 +1219,8 @@ mod tests {
         }
     }
 
-    fn register_task(env: &TempEnv, label: &str) -> (TempPackage, String) {
+        #[allow(dead_code)] // 测试支撑：注册任务辅助函数保留用于后续观察用例
+fn register_task(env: &TempEnv, label: &str) -> (TempPackage, String) {
         register_task_policy(env, label, 0, 30)
     }
 
@@ -1366,7 +1367,8 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> usize {
+            #[allow(dead_code)] // 测试支撑：调用记录读取器保留用于后续断言
+    fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
 

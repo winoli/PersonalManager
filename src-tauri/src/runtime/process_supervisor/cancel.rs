@@ -130,6 +130,7 @@ impl ManagedProcess {
     /// Ask the script to stop, wait the grace period for the whole managed tree
     /// (main process plus descendants holding the output pipes), then terminate
     /// only the owned Job Object if the deadline elapsed.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn stop(mut self, reason: CancelReason) -> io::Result<ProcessOutcome> {
         self.request_cancel(reason)?;
         let deadline = match self.cancel_deadline {

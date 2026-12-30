@@ -21,7 +21,7 @@ pub(crate) mod test_support;
 mod tests;
 
 pub use acl::{
-    CapabilityCaller, CapabilityError, CapabilityErrorCode, CapabilityGrants, CapabilityTarget,
+    CapabilityCaller, CapabilityError, CapabilityErrorCode, CapabilityTarget,
     GatewayTaskAuthorizer, ServiceControlReceipt, TaskRunReceipt,
 };
 
@@ -40,6 +40,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub const MAX_INPUT_ROOTS: usize = 32;
 pub const RESULT_PAGE_LIMIT: usize = 50;
 

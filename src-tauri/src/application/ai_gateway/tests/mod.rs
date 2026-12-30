@@ -22,6 +22,7 @@
             }
         }
 
+        #[allow(dead_code)] // 测试支撑：当前未被断言使用，保留以便后续测试复用
         fn set(&self, now: DateTime<Utc>) {
             *self.now.lock().unwrap() = now;
         }

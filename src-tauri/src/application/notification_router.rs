@@ -40,6 +40,7 @@ pub const DEFAULT_DELIVERY_LIMIT: u32 = 50;
 pub const MAX_DELIVERY_LIMIT: u32 = 200;
 pub const MAX_ROUTE_NAME_CHARS: usize = 100;
 pub const DEFAULT_SOURCE_RATE_LIMIT: usize = 5;
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub const DEFAULT_TARGET_RATE_LIMIT_PER_MINUTE: u32 = 20;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
 pub const MAX_TITLE_CHARS: usize = 200;
@@ -1787,7 +1788,8 @@ mod tests {
     enum Reply {
         Ok(u16, &'static str),
         Timeout,
-        Connect,
+            #[allow(dead_code)] // 测试支撑：连接失败分支变体保留用于传输错误场景
+    Connect,
         Hang(StdDuration),
     }
 
@@ -1808,6 +1810,7 @@ mod tests {
             })
         }
 
+        #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
         fn calls(&self) -> Vec<HttpRequest> {
             self.calls.lock().unwrap().clone()
         }

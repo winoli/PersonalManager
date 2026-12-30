@@ -27,9 +27,12 @@ pub const LOG_FILE_NAME: &str = "run.log";
 /// log line-oriented; the marker bytes are reserved inside the quota.
 pub const LOG_TRUNCATION_MARKER: &str = "[log truncated: quota reached]\n";
 /// Default log retention in days (doc/02 ยง13.2).
+#[allow(dead_code)] // 保留：日志留存天数默认值，P2-1 保留期 GC 接线时使用
 pub const DEFAULT_LOG_RETENTION_DAYS: u32 = 30;
 /// Default total size of retained logs: 1 GiB (doc/02 ยง13.2).
+#[allow(dead_code)] // 保留：日志总量上限默认值，P2-1 保留期 GC 接线时使用
 pub const DEFAULT_LOG_TOTAL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+#[allow(dead_code)] // 保留：日志清理重解析点防护常量，P2-1 GC 接线时使用
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// Which per-run log directory layout applies (doc/02 §13.2).
@@ -37,6 +40,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub enum RunLogScope {
     Task { execution_id: Uuid, run_id: Uuid },
     Service { session_id: Uuid },
+    #[allow(dead_code)] // 保留：插件运行日志作用域枚举预留，插件日志落盘接线时使用
     Plugin { registration_id: Uuid, run_id: Uuid },
 }
 
@@ -107,6 +111,7 @@ pub enum AppendOutcome {
 
 /// Append-only per-run log file writer. Never panics on I/O errors.
 pub struct LogWriter {
+    #[allow(dead_code)] // 保留：日志路径字段供后续诊断/清理查询使用
     path: PathBuf,
     sink: Box<dyn Write + Send>,
     limit: u64,
@@ -147,6 +152,7 @@ impl LogWriter {
 
     #[cfg(test)]
     pub(crate) fn with_sink_for_tests(
+        #[allow(dead_code)] // 保留：日志路径字段供后续诊断/清理查询使用
         path: PathBuf,
         sink: Box<dyn Write + Send>,
         quota: LogQuota,
@@ -154,6 +160,7 @@ impl LogWriter {
         Self::new(path, sink, quota)
     }
 
+    #[allow(dead_code)] // 保留：日志路径访问器供后续诊断/清理查询使用
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -167,14 +174,17 @@ impl LogWriter {
         }
     }
 
+    #[allow(dead_code)] // 保留：降级状态访问器供后续健康诊断使用
     pub fn is_degraded(&self) -> bool {
         self.degraded
     }
 
+    #[allow(dead_code)] // 保留：截断状态访问器供后续健康诊断使用
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 
+    #[allow(dead_code)] // 保留：错误访问器供后续健康诊断使用
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -260,6 +270,7 @@ impl LogWriter {
 
 /// Log retention policy (doc/02 §13.2 defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 保留：日志留存策略类型，P2-1 GC 接线时使用
 pub struct LogRetentionPolicy {
     pub retention_days: u32,
     pub max_total_bytes: u64,
@@ -275,12 +286,14 @@ impl Default for LogRetentionPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 保留：日志清理原因枚举，P2-1 GC 接线时使用
 pub enum LogRemovalReason {
     Expired,
     Capacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // 保留：日志清理记录类型，P2-1 GC 接线时使用
 pub struct RemovedLog {
     pub path: PathBuf,
     pub bytes: u64,
@@ -288,6 +301,7 @@ pub struct RemovedLog {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(dead_code)] // 保留：日志清理报告类型，P2-1 GC 接线时使用
 pub struct CleanupReport {
     pub removed: Vec<RemovedLog>,
     pub removed_bytes: u64,
@@ -295,17 +309,21 @@ pub struct CleanupReport {
     pub remaining_files: usize,
 }
 
+#[allow(dead_code)] // 保留：日志文件扫描元信息，P2-1 GC 接线时使用
 struct LogFileInfo {
+    #[allow(dead_code)] // 保留：日志路径字段供后续诊断/清理查询使用
     path: PathBuf,
     len: u64,
     modified: SystemTime,
 }
 
+#[allow(dead_code)] // 保留：重解析点防护函数，P2-1 GC 接线时使用
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+#[allow(dead_code)] // 保留：日志扫描函数，P2-1 GC 接线时使用
 fn collect_log_files(directory: &Path, out: &mut Vec<LogFileInfo>) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -340,6 +358,7 @@ fn collect_log_files(directory: &Path, out: &mut Vec<LogFileInfo>) -> io::Result
 /// oldest remaining `.log` files until the total fits `max_total_bytes`.
 /// Only regular, non-reparse `.log` files below a real `logs_root` directory are
 /// considered; artifacts and script directories are never inspected or removed.
+#[allow(dead_code)] // 保留：日志留存清理入口，P2-1 GC 接线时使用
 pub fn cleanup_logs(
     logs_root: &Path,
     policy: &LogRetentionPolicy,
@@ -415,6 +434,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestDir {
+        #[allow(dead_code)] // 保留：日志路径字段供后续诊断/清理查询使用
         path: PathBuf,
     }
 

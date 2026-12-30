@@ -17,6 +17,7 @@ pub const PM_PLUGIN_SCHEME: &str = "pm-plugin";
 pub const PM_MEDIA_SCHEME: &str = "pm-media";
 pub const PM_PLUGIN_HOST: &str = "pm-plugin.localhost";
 pub const PM_MEDIA_HOST: &str = "pm-media.localhost";
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub const HOST_BRIDGE_PATH: &str = "/_host/pm-bridge.js";
 pub const HOST_BRIDGE_JS: &str = include_str!("../../../resources/pm-bridge.js");
 

@@ -154,6 +154,7 @@ fn entry_bytes(key: &str, value_json: &str) -> u64 {
 
 struct RegistrationKvState {
     permissions: Vec<String>,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     kv_version: i64,
 }
 
@@ -607,6 +608,7 @@ impl<'a> PluginKvStore<'a> {
     /// Standalone migration entry point (used by tests and maintenance). The
     /// hot-reload path calls [`apply_migrations_tx`] inside its own transaction
     /// instead.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn migrate(
         &self,
         registration_id: &str,

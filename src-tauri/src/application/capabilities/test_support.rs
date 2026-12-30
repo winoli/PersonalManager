@@ -77,6 +77,7 @@ impl TestClock {
         }
     }
 
+    #[allow(dead_code)] // 测试支撑：预留的环境注入方法，当前用例未调用
     pub fn set(&self, now: DateTime<Utc>) {
         *self.now.lock().unwrap() = now;
     }
@@ -118,6 +119,7 @@ impl SecretProtector for XorProtector {
 #[derive(Clone)]
 pub(crate) enum Reply {
     Ok(u16, String),
+    #[allow(dead_code)] // 测试支撑：超时分支变体保留用于覆盖超时场景
     Timeout,
 }
 
@@ -171,6 +173,7 @@ impl ImmediateExecutor {
         })
     }
 
+    #[allow(dead_code)] // 测试支撑：环境快照读取器保留用于调试/后续断言
     pub fn last_environment(&self) -> Option<HashMap<String, String>> {
         self.environments.lock().unwrap().last().cloned()
     }
@@ -269,6 +272,7 @@ impl FakeServiceFactory {
         })
     }
 
+    #[allow(dead_code)] // 测试支撑：当前未被断言使用，保留以便后续测试复用
     pub fn last_environment(&self) -> Option<HashMap<String, String>> {
         self.specs.lock().unwrap().last().map(|(_, env)| env.clone())
     }
@@ -332,8 +336,10 @@ pub(crate) struct Harness {
     pub transport: Arc<ScriptedTransport>,
     pub ai_gateway: AiGateway,
     pub tasks: TaskService,
+    #[allow(dead_code)] // 测试支撑：当前未被断言使用，保留以便后续测试复用
     pub services: ServiceService,
     pub executor: Arc<ImmediateExecutor>,
+    #[allow(dead_code)] // 测试支撑：当前未被断言使用，保留以便后续测试复用
     pub factory: Arc<FakeServiceFactory>,
     pub capabilities: CapabilitiesService,
     pub task_registration: String,
@@ -520,6 +526,7 @@ impl Harness {
             .unwrap();
     }
 
+    #[allow(dead_code)] // 测试支撑：假网关方法保留用于后续鉴权/提交场景
     pub fn authenticate(
         &self,
         token: &str,
@@ -528,6 +535,7 @@ impl Harness {
         self.capabilities.authenticate(token, entry)
     }
 
+    #[allow(dead_code)] // 测试支撑：当前未被断言使用，保留以便后续测试复用
     pub fn submit_task(&self, registration_id: &str, caller: &CapabilityCaller) -> String {
         let receipt = self
             .tasks

@@ -363,6 +363,7 @@ impl<'a> RegistrationService<'a> {
         Self { db, host }
     }
 
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(crate) fn db(&self) -> &'a Database {
         self.db
     }
@@ -374,6 +375,7 @@ impl<'a> RegistrationService<'a> {
         prepare_package(directory, &self.host)
     }
 
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(crate) fn host(&self) -> &HostSupport {
         &self.host
     }

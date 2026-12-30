@@ -196,8 +196,10 @@ pub(super) struct PrincipalPolicy {
     pub(super) audit_type: AuditPrincipalType,
     pub(super) audit_id: String,
     pub(super) quota_key: String,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(super) target_registration_id: Option<String>,
     pub(super) allowed_models: Vec<String>,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(super) default_model: Option<String>,
     pub(super) max_concurrent_streams: u32,
     pub(super) rpm_limit: u32,

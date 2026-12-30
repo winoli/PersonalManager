@@ -57,6 +57,7 @@ impl JobObject {
     }
 
     /// Read back the configured limit flags (used by tests and diagnostics).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn kill_on_close_enabled(&self) -> io::Result<bool> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         unsafe {

@@ -37,10 +37,12 @@ impl ManagedProcess {
         self.pid
     }
 
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn cancel_reason(&self) -> Option<CancelReason> {
         self.cancel_reason
     }
 
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn grace_period(&self) -> Duration {
         self.grace_period
     }

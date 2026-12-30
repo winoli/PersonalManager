@@ -267,6 +267,7 @@ struct LifecycleInner {
     capabilities: CapabilitiesService,
     gateway_http: GatewayHttpServer,
     single_instance: Arc<dyn SingleInstance>,
+    #[allow(dead_code)] // 保留：时钟注入点当前未被生命周期内部读取，后续可用于停机/观测时间治理
     clock: Arc<dyn crate::application::task_service::Clock>,
     data_dir: PathBuf,
     config: LifecycleConfig,

@@ -87,6 +87,7 @@ impl LogAppendState {
     }
 
     /// Resolve the registration UUID owning a live run/session from its id.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn resolve_registration_id(
         &self,
         kind: LogSessionKind,
@@ -96,6 +97,7 @@ impl LogAppendState {
     }
 
     /// Number of sessions currently subscribed (diagnostics/tests).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn active_subscription_count(&self) -> usize {
         self.subscriptions
             .lock()
@@ -172,6 +174,7 @@ impl LogAppendState {
     }
 
     /// Stop every active subscription (shutdown/tests).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn unsubscribe_all(&self) -> usize {
         let mut subscriptions = self
             .subscriptions

@@ -189,10 +189,12 @@ impl LineFramer {
         out
     }
 
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn push_stdout(&mut self, chunk: &[u8]) -> Vec<FramedLine> {
         self.push(Stream::Stdout, chunk)
     }
 
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn push_stderr(&mut self, chunk: &[u8]) -> Vec<FramedLine> {
         self.push(Stream::Stderr, chunk)
     }
@@ -206,6 +208,7 @@ impl LineFramer {
     }
 
     /// Flush both streams at EOF, stdout first, then stderr.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn finish(&mut self) -> Vec<FramedLine> {
         let mut out = Vec::new();
         if let Some(line) = self.finish_stream(Stream::Stdout) {

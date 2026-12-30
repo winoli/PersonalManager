@@ -38,6 +38,7 @@ struct TempEnv {
 }
 
 impl TempEnv {
+    #[allow(dead_code)] // 测试支撑：构造器保留用于后续用例复用
     fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!("pm-task-{label}-{}", Uuid::new_v4()));
         let data_dir = root.join("data");
@@ -99,6 +100,7 @@ impl TempPackage {
         Self { root }
     }
 
+    #[allow(dead_code)] // 测试支撑：当前未被断言使用，保留以便后续测试复用
     fn new(label: &str, manifest_id: &str) -> Self {
         Self::with_manifest(label, &manifest_with_inputs(manifest_id))
     }

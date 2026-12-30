@@ -49,6 +49,7 @@ impl ExecutionStateMachine {
     }
 
     /// Current state.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn state(&self) -> ExecutionState {
         self.state
     }
@@ -78,11 +79,13 @@ impl ExecutionStateMachine {
     /// Active = Starting | Running | WaitingRetry | Stopping.
     /// Delegates to [`ExecutionState::is_active`]. `WaitingRetry` counts
     /// as active — it occupies concurrency (doc/01 §6.2).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn is_active(&self) -> bool {
         self.state.is_active()
     }
 
     /// Whether the execution has reached a final state.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }
@@ -166,11 +169,13 @@ impl AttemptStateMachine {
 
     /// Active = Created | Starting | Running | Stopping.
     /// Delegates to [`AttemptState::is_active`].
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn is_active(&self) -> bool {
         self.state.is_active()
     }
 
     /// Whether the attempt has reached a final state.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }

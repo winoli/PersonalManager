@@ -27,9 +27,11 @@ use crate::runtime::service_supervisor::{
 
 pub(super) struct ServiceTarget {
     pub(super) service_id: String,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(super) registration_id: String,
     pub(super) display_name: String,
     pub(super) package_path: String,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(super) auto_start: bool,
     pub(super) available: bool,
     pub(super) trusted: bool,
@@ -272,7 +274,9 @@ pub(super) struct ServiceHostContext {
     pub(super) factory: Arc<dyn ServiceProcessFactory>,
     pub(super) ai_gateway: Option<AiGateway>,
     pub(super) wait_budget: Option<StdDuration>,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(super) event_hook: Mutex<Option<ServiceEventHook>>,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub(super) persist_hook: Mutex<Option<ServicePersistHook>>,
     pub(super) listeners: Mutex<Vec<(u64, ServiceNotificationListener)>>,
     pub(super) next_listener_id: AtomicU64,

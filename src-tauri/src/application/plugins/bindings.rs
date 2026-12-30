@@ -139,9 +139,11 @@ fn version_matches_bounds(
 
 #[derive(Debug, Clone)]
 struct ServiceTargetRow {
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     id: String,
     manifest_id: String,
     version: Option<String>,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     path: String,
     kind: String,
     removed_at: Option<String>,
@@ -172,6 +174,7 @@ fn load_service_target(
 struct BindingRecord {
     id: String,
     service_registration_id: String,
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     service_manifest_id: String,
     declared_fingerprint: Option<String>,
     min_version: Option<String>,

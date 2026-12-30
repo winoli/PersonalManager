@@ -32,8 +32,11 @@ pub const DEFAULT_TIMEOUT_SECONDS: u32 = 10;
 pub const MAX_TIMEOUT_SECONDS: u32 = 300;
 pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 20;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 100;
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub const WINDOWS_NATIVE_CHANNEL_ID: &str = "windows_native";
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub const DEFAULT_ROUTE_ID: &str = "default_desktop_route";
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub const MAX_RATE_LIMIT_PER_MINUTE: u32 = 1000;
 
 pub const MAX_DELIVERY_ERROR_CHARS: usize = 500;

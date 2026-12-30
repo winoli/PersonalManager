@@ -90,6 +90,7 @@ impl ServiceStateMachine {
     /// accepted, so the stop-race flag comes back set. The auto-restart
     /// flag is configuration, not state 鈥?pass it explicitly via
     /// [`with_auto_restart`](Self::with_auto_restart).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn from_state(state: ServiceState) -> Self {
         Self {
             state,
@@ -105,11 +106,13 @@ impl ServiceStateMachine {
     }
 
     /// Reconfigure the auto-restart flag at runtime (doc/01 搂6.3).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn set_auto_restart_enabled(&mut self, enabled: bool) {
         self.auto_restart_enabled = enabled;
     }
 
     /// Whether auto-restart is currently enabled (default: off).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn auto_restart_enabled(&self) -> bool {
         self.auto_restart_enabled
     }
@@ -250,18 +253,21 @@ impl ServiceStateMachine {
     }
 
     /// `Starting | RunningNotReady | Ready | Stopping`.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn is_running_like(&self) -> bool {
         self.state.is_running_like()
     }
 
     /// Whether a `ready` event could still be accepted right now
     /// (no stop accepted, and the session can still become ready).
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn can_receive_ready(&self) -> bool {
         !self.stop_requested && self.state.can_receive_ready()
     }
 
     /// `Stopped | RestartFailed` 鈥?no active session; only the documented
     /// user-command exits (see [`transition`](Self::transition)) remain.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }
@@ -441,6 +447,7 @@ impl RecoveryState {
     /// Field-range validation (doc/01 搂8.4): `max_restarts` `0..=10`,
     /// ladder `1..=10` items each `1..=3600`, `stable_reset_seconds`
     /// `60..=86400`.
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn validate(&self) -> Result<(), String> {
         if self.max_restarts > 10 {
             return Err(format!(

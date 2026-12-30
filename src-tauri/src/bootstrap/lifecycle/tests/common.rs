@@ -324,6 +324,7 @@ pub(super) type TerminateBarrier = Option<(mpsc::Sender<()>, mpsc::Receiver<()>)
 pub(super) struct FakeServiceProcessShared {
     pub(super) pid: u32,
     pub(super) spec: ServiceLaunchSpec,
+    #[allow(dead_code)] // 测试支撑：观察者字段保留用于假进程夹具完整性
     pub(super) observer: ServiceProcessObserver,
     pub(super) state: Arc<Mutex<FakeServiceProcessState>>,
     pub(super) finish_barrier: Arc<Mutex<TerminateBarrier>>,
@@ -454,6 +455,7 @@ impl ServiceProcessFactory for FakeServiceFactory {
 }
 
 pub(super) enum TaskBehavior {
+    #[allow(dead_code)] // 测试支撑：立即成功变体保留用于行为矩阵扩展
     ImmediateSuccess,
     ImmediateFailure,
     WaitCancel {

@@ -10,6 +10,7 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+#[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 const MAX_WINDOWS_PATH_UTF16: usize = 32_767;
@@ -88,6 +89,7 @@ pub struct WindowsPathEnv {
 }
 
 impl WindowsPathEnv {
+    #[allow(dead_code)] // 保留：当前未接线但属于既有 API/协议/平台预留项；本次仅清除 blanket allow，后续按需接线或删除
     pub fn from_vars(path: Option<&str>, path_ext: Option<&str>) -> Self {
         Self {
             path: path.map(str::to_owned),

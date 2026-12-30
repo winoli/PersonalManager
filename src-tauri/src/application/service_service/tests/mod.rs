@@ -257,6 +257,7 @@ impl FakeFactory {
         self.inner.lock().unwrap().fail_launches = fail;
     }
 
+    #[allow(dead_code)] // 测试支撑：就绪事件辅助方法保留用于后续断言
     fn ids(&self) -> Vec<String> {
         self.inner
             .lock()
@@ -307,6 +308,7 @@ impl FakeFactory {
         (process.observer)(EventKind::ServiceReady(event));
     }
 
+    #[allow(dead_code)] // 测试支撑：当前未被断言使用，保留以便后续测试复用
     fn emit_ready_for_latest(&self, url: &str) {
         let process = self.latest();
         (process.observer)(EventKind::ServiceReady(ServiceReadyEvent {
