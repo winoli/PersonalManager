@@ -9,7 +9,6 @@
 //! without surfacing errors to the process supervisor. Cleanup only deletes
 //! `.log` files beneath the logs root and never follows reparse points, so it
 //! cannot touch artifacts or script directories.
-#![allow(dead_code)]
 
 use crate::protocol::framer::Stream;
 use std::fs::{self, OpenOptions};
@@ -21,14 +20,16 @@ use uuid::Uuid;
 /// Default per-run log quota: 256 MiB (doc/02 §13.2).
 pub const DEFAULT_RUN_LOG_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Default log retention in days (doc/02 §13.2).
-pub const DEFAULT_LOG_RETENTION_DAYS: u32 = 30;
 /// Default total size of retained logs: 1 GiB (doc/02 §13.2).
-pub const DEFAULT_LOG_TOTAL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// File name of the per-run log inside its run log directory.
 pub const LOG_FILE_NAME: &str = "run.log";
 /// Marker appended when the per-run quota is exhausted. The newline keeps the
 /// log line-oriented; the marker bytes are reserved inside the quota.
 pub const LOG_TRUNCATION_MARKER: &str = "[log truncated: quota reached]\n";
+/// Default log retention in days (doc/02 ยง13.2).
+pub const DEFAULT_LOG_RETENTION_DAYS: u32 = 30;
+/// Default total size of retained logs: 1 GiB (doc/02 ยง13.2).
+pub const DEFAULT_LOG_TOTAL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// Which per-run log directory layout applies (doc/02 §13.2).

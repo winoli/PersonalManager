@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 use crate::application::plugins::PluginHostService;
 use crate::infrastructure::db::Database;
@@ -144,7 +143,7 @@ impl MediaProtocol {
         self.issue_media_resolution(registration_id, &canonical)
     }
 
-    /// `pm.host.revealPath` (doc/03 §27.3): a local drive absolute path that
+    /// `pm.host.revealPath` (doc/03 搂27.3): a local drive absolute path that
     /// exists and stays inside the package root, `allowedMediaRoots`, or an
     /// artifact produced by this registration's own runs. Requires `host.open`.
     pub fn validate_reveal_path(
@@ -219,7 +218,7 @@ impl MediaProtocol {
         }
     }
 
-    /// `pm.media.resolveArtifact` (doc/03 §28.4): only the last attempt's
+    /// `pm.media.resolveArtifact` (doc/03 搂28.4): only the last attempt's
     /// recorded single media file of an execution the caller may query, and
     /// only inside the caller's explicit `allowedMediaRoots`.
     pub fn resolve_artifact(

@@ -10,11 +10,10 @@
 //! is fully testable offline through an injected `HttpTransport`. Audit rows
 //! store only summaries — never prompts, completions, request bodies or
 //! credential material.
-#![allow(dead_code)]
 
 use crate::application::task_service::Clock;
 use crate::infrastructure::channels::{
-    HttpRequest, HttpTransport, TransportError, WinHttpTransport,
+    HttpRequest, HttpTransport, TransportError,
 };
 use crate::infrastructure::db::{Database, DbError, ReadRow};
 use crate::platform::windows::credentials::{random_bytes, SecretProtector};
@@ -66,10 +65,14 @@ pub use callers::{
 };
 pub use policy::ScriptAiPolicy;
 pub use providers::{AiProviderInput, AiProviderView, ProviderTestResult};
-pub use proxy::{DefaultAiTransport, ProxyResponse};
+pub use proxy::ProxyResponse;
+#[allow(unused_imports)]
 pub use quota::{GatewayPrincipalUsage, GatewayUsageSummary};
+#[allow(unused_imports)]
 pub use routes::{ModelRouteInput, ModelRouteView, ModelTarget};
+#[allow(unused_imports)]
 pub use tokens::{PreparedRunGateway, RunToken};
+
 
 // ---------------------------------------------------------------------------
 // Errors / tiny helpers
@@ -240,9 +243,6 @@ fn default_listen_host() -> String {
     "127.0.0.1".to_string()
 }
 
-fn empty_object() -> Value {
-    json!({})
-}
 
 fn no_u32() -> u32 {
     0
@@ -547,7 +547,6 @@ impl Default for AiGatewayOptions {
 struct RunTokenEntry {
     registration_id: String,
     run_id: String,
-    issued_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
     revoked: bool,
 }

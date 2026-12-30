@@ -10,7 +10,6 @@
 //! process supervision stay in their existing services; this module reuses
 //! them rather than duplicating their state machines.
 
-#![allow(dead_code)]
 
 mod actions;
 mod bindings;

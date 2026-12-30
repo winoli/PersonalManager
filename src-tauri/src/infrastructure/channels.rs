@@ -15,7 +15,6 @@
 //!   silently replaced.
 //! - External HTTP goes through [`HttpTransport`] so tests are fully offline.
 //!   Production uses WinHTTP via [`WinHttpTransport`].
-#![allow(dead_code)]
 
 use crate::infrastructure::db::{Database, DbError, ReadRow};
 use crate::platform::windows::credentials::{CredentialError, SecretProtector};
@@ -29,13 +28,14 @@ use std::fmt;
 use std::time::Duration as StdDuration;
 use zeroize::Zeroize;
 
-pub const WINDOWS_NATIVE_CHANNEL_ID: &str = "windows_native";
-pub const DEFAULT_ROUTE_ID: &str = "default_desktop_route";
 pub const DEFAULT_TIMEOUT_SECONDS: u32 = 10;
 pub const MAX_TIMEOUT_SECONDS: u32 = 300;
 pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 20;
-pub const MAX_RATE_LIMIT_PER_MINUTE: u32 = 1000;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 100;
+pub const WINDOWS_NATIVE_CHANNEL_ID: &str = "windows_native";
+pub const DEFAULT_ROUTE_ID: &str = "default_desktop_route";
+pub const MAX_RATE_LIMIT_PER_MINUTE: u32 = 1000;
+
 pub const MAX_DELIVERY_ERROR_CHARS: usize = 500;
 
 // ---------------------------------------------------------------------------

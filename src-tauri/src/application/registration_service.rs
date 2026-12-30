@@ -10,7 +10,6 @@
 //! Plugin interactive hosting/actions/mounts/KV are phase 8; this service
 //! only owns the registration lifecycle shared by all three kinds
 //! (`task`, `service`, `plugin`).
-#![allow(dead_code)]
 
 use crate::domain::types::OverlapPolicy;
 use crate::infrastructure::db::{Database, DbError, ReadRow};

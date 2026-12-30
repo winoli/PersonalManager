@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 use crate::application::task_service::{Clock, SystemClock};
 use chrono::{DateTime, Duration, Utc};

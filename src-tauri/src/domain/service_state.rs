@@ -1,18 +1,16 @@
 //! Service supervision state machine and recovery budget model
-//! (doc/01 §8.4, doc/02 §11). Pure — no I/O, no runtime dependencies.
+//! (doc/01 搂8.4, doc/02 搂11). Pure 鈥?no I/O, no runtime dependencies.
 //!
 //! All service state changes must go through [`ServiceStateMachine`];
 //! illegal transitions return [`TransitionError`] and leave the state
-//! unchanged. Recovery budget accounting lives in [`RecoveryState`] —
-//! timing (ready-stable windows, backoff timers) belongs to the runtime
+//! unchanged. Recovery budget accounting lives in [`RecoveryState`] 鈥?//! timing (ready-stable windows, backoff timers) belongs to the runtime
 //! layer, which calls the pure methods here.
-#![allow(dead_code)]
 
 use super::task_state::TransitionError;
 use serde::{Deserialize, Serialize};
 
-/// Service lifecycle state (doc/01 §8.4). Serialized snake_case to match
-/// the spec strings (`running_not_ready`, `start_failed`, …).
+/// Service lifecycle state (doc/01 搂8.4). Serialized snake_case to match
+/// the spec strings (`running_not_ready`, `start_failed`, 鈥?.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceState {
@@ -28,7 +26,7 @@ pub enum ServiceState {
 }
 
 impl ServiceState {
-    /// `Stopped | RestartFailed` — the session/chain is over: no event
+    /// `Stopped | RestartFailed` 鈥?the session/chain is over: no event
     /// transitions apply; only the documented user-command exits remain
     /// (see [`ServiceStateMachine::transition`]).
     pub fn is_terminal(&self) -> bool {
@@ -52,27 +50,27 @@ impl ServiceState {
     }
 }
 
-/// State machine for service supervision (doc/01 §8.4, doc/02 §11).
+/// State machine for service supervision (doc/01 搂8.4, doc/02 搂11).
 ///
 /// All service state changes must go through this machine; illegal
 /// transitions return [`TransitionError`] and leave the state unchanged.
 /// Non-terminal self-transitions are idempotent no-op successes. The
 /// terminal states (`Stopped`, `RestartFailed`) latch against events and
 /// reject re-entry (their own id); the only edges leaving them are the
-/// documented user commands `Stopped → Starting` and
-/// `RestartFailed → Stopped | Starting`.
+/// documented user commands `Stopped 鈫?Starting` and
+/// `RestartFailed 鈫?Stopped | Starting`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceStateMachine {
     state: ServiceState,
     /// Set when the machine enters `Stopping`; cleared only when a new
     /// session starts (`Starting` entry). While set, `ready` events are
-    /// rejected from **any** state (stop/ready race rule, doc/02 §11:
-    /// “停止已受理后到达的 ready 被忽略”).
+    /// rejected from **any** state (stop/ready race rule, doc/02 搂11:
+    /// 鈥滃仠姝㈠凡鍙楃悊鍚庡埌杈剧殑 ready 琚拷鐣モ€?.
     stop_requested: bool,
-    /// Auto-restart is opt-in (doc/01 §6.3: 支持可选自动重启，默认关闭).
+    /// Auto-restart is opt-in (doc/01 搂6.3: 鏀寔鍙€夎嚜鍔ㄩ噸鍚紝榛樿鍏抽棴).
     /// While off, failures retain their `start_failed` / `crashed` state
-    /// and the recovery budget is never touched (doc/02 §11); the flag
-    /// gates exactly the `StartFailed | Crashed → WaitingRestart` hand-off.
+    /// and the recovery budget is never touched (doc/02 搂11); the flag
+    /// gates exactly the `StartFailed | Crashed 鈫?WaitingRestart` hand-off.
     auto_restart_enabled: bool,
 }
 
@@ -90,7 +88,7 @@ impl ServiceStateMachine {
     /// Build a machine around an existing state (e.g. rehydrated from the
     /// database). A rehydrated `Stopping` implies the stop was already
     /// accepted, so the stop-race flag comes back set. The auto-restart
-    /// flag is configuration, not state — pass it explicitly via
+    /// flag is configuration, not state 鈥?pass it explicitly via
     /// [`with_auto_restart`](Self::with_auto_restart).
     pub fn from_state(state: ServiceState) -> Self {
         Self {
@@ -100,13 +98,13 @@ impl ServiceStateMachine {
         }
     }
 
-    /// Builder: carry the configured auto-restart flag (doc/01 §6.3).
+    /// Builder: carry the configured auto-restart flag (doc/01 搂6.3).
     pub fn with_auto_restart(mut self, enabled: bool) -> Self {
         self.auto_restart_enabled = enabled;
         self
     }
 
-    /// Reconfigure the auto-restart flag at runtime (doc/01 §6.3).
+    /// Reconfigure the auto-restart flag at runtime (doc/01 搂6.3).
     pub fn set_auto_restart_enabled(&mut self, enabled: bool) {
         self.auto_restart_enabled = enabled;
     }
@@ -131,10 +129,10 @@ impl ServiceStateMachine {
     /// without changing the state. Non-terminal self-transitions are
     /// idempotent no-op successes. Terminal states (`Stopped`,
     /// `RestartFailed`) reject re-entry (their own id) and every target
-    /// other than their documented exit edges (`Stopped → Starting`,
-    /// `RestartFailed → Stopped | Starting` — user commands per doc/01 §8.4).
+    /// other than their documented exit edges (`Stopped 鈫?Starting`,
+    /// `RestartFailed 鈫?Stopped | Starting` 鈥?user commands per doc/01 搂8.4).
     /// Entering `Stopping` raises the stop flag; entering `Starting` clears
-    /// it (a new session begins). The `StartFailed | Crashed → WaitingRestart`
+    /// it (a new session begins). The `StartFailed | Crashed 鈫?WaitingRestart`
     /// recovery hand-off additionally requires
     /// [`auto_restart_enabled`](Self::auto_restart_enabled).
     pub fn transition(
@@ -144,7 +142,7 @@ impl ServiceStateMachine {
         let from = self.state;
         if from == to {
             // idempotent no-op on active states; terminal states reject
-            // re-entry (doc/01 §10.1 idempotency vs. terminal latch)
+            // re-entry (doc/01 搂10.1 idempotency vs. terminal latch)
             return if from.is_terminal() {
                 Err(TransitionError { from, to })
             } else {
@@ -166,9 +164,8 @@ impl ServiceStateMachine {
     /// Deliver a valid `ready` event for the current session.
     ///
     /// Stop/ready race rule: once a stop has been accepted
-    /// (`stop_requested`), a late `ready` is **rejected** from any state —
-    /// the state is left unchanged. Otherwise this is the ordinary
-    /// `Starting | RunningNotReady → Ready` transition; from other states
+    /// (`stop_requested`), a late `ready` is **rejected** from any state 鈥?    /// the state is left unchanged. Otherwise this is the ordinary
+    /// `Starting | RunningNotReady 鈫?Ready` transition; from other states
     /// the transition itself is illegal and also returns `Err`.
     pub fn on_ready(&mut self) -> Result<(), TransitionError<ServiceState>> {
         if self.stop_requested {
@@ -196,21 +193,21 @@ impl ServiceStateMachine {
     }
 
     /// Classify an unsolicited process exit of the live session and apply
-    /// the auto-restart policy (doc/01 §6.3/§8.4, doc/02 §11).
+    /// the auto-restart policy (doc/01 搂6.3/搂8.4, doc/02 搂11).
     ///
     /// Only `Starting | RunningNotReady | Ready` are live session states:
     /// the exit is classified `StartFailed` before ready and `Crashed`
-    /// from `Ready` (doc/01 §8.4). Anywhere else returns
+    /// from `Ready` (doc/01 搂8.4). Anywhere else returns
     /// [`TransitionError`] with the state and the recovery budget
     /// untouched.
     ///
     /// * Auto-restart **off** (default): the classified failure state is
-    ///   retained and the recovery budget is never consumed — no recovery
-    ///   cycle starts (doc/01 §6.3 关闭自动重启时失败后保留 start_failed/crashed).
-    /// * Auto-restart **on**: the budget decides — available → hand off to
+    ///   retained and the recovery budget is never consumed 鈥?no recovery
+    ///   cycle starts (doc/01 搂6.3 鍏抽棴鑷姩閲嶅惎鏃跺け璐ュ悗淇濈暀 start_failed/crashed).
+    /// * Auto-restart **on**: the budget decides 鈥?available 鈫?hand off to
     ///   `WaitingRestart` ([`FailureOutcome::RestartScheduled`], budget
     ///   consumed by [`RecoveryState::on_failure`]); exhausted (or
-    ///   `max_restarts == 0`) → `RestartFailed`
+    ///   `max_restarts == 0`) 鈫?`RestartFailed`
     ///   ([`FailureOutcome::Exhausted`], budget untouched).
     pub fn on_process_exit(
         &mut self,
@@ -219,7 +216,7 @@ impl ServiceStateMachine {
         let failure = match self.state {
             ServiceState::Starting | ServiceState::RunningNotReady => ServiceState::StartFailed,
             ServiceState::Ready => ServiceState::Crashed,
-            // no live session owns this process — nothing to classify
+            // no live session owns this process 鈥?nothing to classify
             from => {
                 return Err(TransitionError {
                     from,
@@ -231,7 +228,7 @@ impl ServiceStateMachine {
         // from a live session state, regardless of the auto-restart flag)
         self.transition(failure)?;
         if !self.auto_restart_enabled {
-            // doc/01 §6.3: retain the failure, spend no recovery budget
+            // doc/01 搂6.3: retain the failure, spend no recovery budget
             return Ok(FailureOutcome::Retained { state: failure });
         }
         match recovery.on_failure() {
@@ -263,24 +260,24 @@ impl ServiceStateMachine {
         !self.stop_requested && self.state.can_receive_ready()
     }
 
-    /// `Stopped | RestartFailed` — no active session; only the documented
+    /// `Stopped | RestartFailed` 鈥?no active session; only the documented
     /// user-command exits (see [`transition`](Self::transition)) remain.
     pub fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }
 
-    /// Legal transitions (doc/01 §8.4 / doc/02 §11). Note the exit
+    /// Legal transitions (doc/01 搂8.4 / doc/02 搂11). Note the exit
     /// classifications: an unsolicited process exit is `StartFailed` during
     /// `Starting | RunningNotReady` and `Crashed` from `Ready` (even with
     /// exit code 0). `Stopped` and `RestartFailed` are terminal for
-    /// *events* — they only expose the documented exit edges, which are
-    /// user commands: `Stopped → Starting`, and `RestartFailed → Stopped`
-    /// (dismiss) | `Starting` (manual restart — the caller creates a new
+    /// *events* 鈥?they only expose the documented exit edges, which are
+    /// user commands: `Stopped 鈫?Starting`, and `RestartFailed 鈫?Stopped`
+    /// (dismiss) | `Starting` (manual restart 鈥?the caller creates a new
     /// [`RecoveryState`] chain for it; this machine models no chain state).
     ///
-    /// The recovery hand-off `StartFailed | Crashed → WaitingRestart`
-    /// exists only while auto-restart is enabled (doc/01 §6.3 默认关闭);
-    /// `StartFailed | Crashed → RestartFailed` stays legal as the
+    /// The recovery hand-off `StartFailed | Crashed 鈫?WaitingRestart`
+    /// exists only while auto-restart is enabled (doc/01 搂6.3 榛樿鍏抽棴);
+    /// `StartFailed | Crashed 鈫?RestartFailed` stays legal as the
     /// dismiss / chain-over path either way.
     fn is_legal(from: ServiceState, to: ServiceState, auto_restart_enabled: bool) -> bool {
         use ServiceState::*;
@@ -309,15 +306,15 @@ impl Default for ServiceStateMachine {
 }
 
 /// Pure recovery-budget accounting for one service recovery chain
-/// (doc/01 §8.4 / doc/02 §11). No timers here — the runtime layer owns
+/// (doc/01 搂8.4 / doc/02 搂11). No timers here 鈥?the runtime layer owns
 /// timing and calls these methods.
 ///
-/// Notification contract for the caller (doc/02 §11):
-/// - `notified_cycle_start` flips `false → true` on the **first** scheduled
-///   failure of a cycle → send the “recovery cycle started” notification;
+/// Notification contract for the caller (doc/02 搂11):
+/// - `notified_cycle_start` flips `false 鈫?true` on the **first** scheduled
+///   failure of a cycle 鈫?send the 鈥渞ecovery cycle started鈥?notification;
 ///   failures where it is already `true` only record an Activity entry.
 /// - [`on_failure`](Self::on_failure) returning [`RecoveryDecision::FailFinal`]
-///   means “notify exhaustion” — except when `max_restarts == 0`, where the
+///   means 鈥渘otify exhaustion鈥?鈥?except when `max_restarts == 0`, where the
 ///   first failure is already `FailFinal` and the flag was never raised:
 ///   the caller must **merge** cycle-start and exhaustion into a single
 ///   notification (deduplicated).
@@ -326,7 +323,7 @@ pub struct RecoveryState {
     /// Max auto-restart sessions per stable window, `0..=10` (default 3).
     pub max_restarts: u32,
     /// Monotonic session ordinal within the chain; initial 0. Never reset
-    /// by a stable window — only a new chain (manual restart) resets it.
+    /// by a stable window 鈥?only a new chain (manual restart) resets it.
     pub restart_attempt: u32,
     /// Auto-restart sessions created/scheduled in the current stable window.
     pub restart_budget_used: u32,
@@ -335,8 +332,7 @@ pub struct RecoveryState {
     /// Backoff ladder in seconds: 1..=10 items, each `1..=3600`. When the
     /// attempt index exceeds the length, the **last** item repeats.
     pub backoff_seconds: Vec<u64>,
-    /// True once a failure in the current cycle has been scheduled —
-    /// drives the once-per-cycle notification (see type docs).
+    /// True once a failure in the current cycle has been scheduled 鈥?    /// drives the once-per-cycle notification (see type docs).
     pub notified_cycle_start: bool,
 }
 
@@ -354,8 +350,8 @@ pub enum RecoveryDecision {
     FailFinal,
 }
 
-/// Outcome of [`ServiceStateMachine::on_process_exit`] (doc/01 §6.3,
-/// doc/02 §11): what happened to the failure and to the recovery budget.
+/// Outcome of [`ServiceStateMachine::on_process_exit`] (doc/01 搂6.3,
+/// doc/02 搂11): what happened to the failure and to the recovery budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureOutcome {
     /// Auto-restart disabled: the classified failure state is retained
@@ -395,12 +391,12 @@ impl RecoveryState {
     /// While `restart_budget_used < max_restarts`: increments the budget and
     /// `restart_attempt`, raises `notified_cycle_start`, and returns
     /// [`RecoveryDecision::ScheduleRestart`] with the backoff at index
-    /// `restart_attempt - 1` (clamped to the last ladder element — the last
+    /// `restart_attempt - 1` (clamped to the last ladder element 鈥?the last
     /// value repeats). Otherwise returns `FailFinal` **without** touching any
     /// counter or flag.
     ///
     /// With `max_restarts == 0` the very first failure is `FailFinal` and
-    /// `notified_cycle_start` stays `false` — see the type-level
+    /// `notified_cycle_start` stays `false` 鈥?see the type-level
     /// notification contract: the caller merges that one failure into a
     /// single notification.
     ///
@@ -442,7 +438,7 @@ impl RecoveryState {
         self.max_restarts.saturating_sub(self.restart_budget_used)
     }
 
-    /// Field-range validation (doc/01 §8.4): `max_restarts` `0..=10`,
+    /// Field-range validation (doc/01 搂8.4): `max_restarts` `0..=10`,
     /// ladder `1..=10` items each `1..=3600`, `stable_reset_seconds`
     /// `60..=86400`.
     pub fn validate(&self) -> Result<(), String> {
@@ -507,13 +503,13 @@ mod tests {
         assert!(m.is_terminal());
         assert!(!m.is_running_like());
         assert!(!m.can_receive_ready());
-        // auto-restart is opt-in (doc/01 §6.3 支持可选自动重启，默认关闭)
+        // auto-restart is opt-in (doc/01 搂6.3 鏀寔鍙€夎嚜鍔ㄩ噸鍚紝榛樿鍏抽棴)
         assert!(!m.auto_restart_enabled(), "auto-restart must default to off");
     }
 
     // -- ServiceStateMachine: full legal transition table -------------------
-    // (with auto-restart enabled — the recovery hand-off edges
-    //  StartFailed | Crashed → waiting_restart require the flag)
+    // (with auto-restart enabled 鈥?the recovery hand-off edges
+    //  StartFailed | Crashed 鈫?waiting_restart require the flag)
 
     #[test]
     fn machine_legal_transition_table() {
@@ -540,8 +536,8 @@ mod tests {
         ];
         for (from, to) in legal {
             let mut m = ServiceStateMachine::from_state(from).with_auto_restart(true);
-            assert!(m.transition(to).is_ok(), "{from:?} → {to:?} must be legal");
-            assert_eq!(m.state(), to, "{from:?} → {to:?} state after transition");
+            assert!(m.transition(to).is_ok(), "{from:?} 鈫?{to:?} must be legal");
+            assert_eq!(m.state(), to, "{from:?} 鈫?{to:?} state after transition");
         }
     }
 
@@ -549,25 +545,25 @@ mod tests {
 
     #[test]
     fn machine_illegal_representative_transitions_are_rejected() {
-        // Stopped → Ready skips Starting (and Stopped is terminal anyway)
+        // Stopped 鈫?Ready skips Starting (and Stopped is terminal anyway)
         let mut m = ServiceStateMachine::from_state(ServiceState::Stopped);
         assert!(m.transition(ServiceState::Ready).is_err());
         assert_eq!(m.state(), ServiceState::Stopped);
 
-        // Ready → StartFailed is wrong classification: an unsolicited exit
-        // from Ready is a Crashed (doc/01 §8.4: ready → crashed).
+        // Ready 鈫?StartFailed is wrong classification: an unsolicited exit
+        // from Ready is a Crashed (doc/01 搂8.4: ready 鈫?crashed).
         let mut m = ServiceStateMachine::from_state(ServiceState::Ready);
         assert!(m.transition(ServiceState::StartFailed).is_err());
         assert_eq!(m.state(), ServiceState::Ready);
 
-        // Starting → Crashed is wrong classification: exit before ready is
+        // Starting 鈫?Crashed is wrong classification: exit before ready is
         // StartFailed, not Crashed.
         let mut m = ServiceStateMachine::from_state(ServiceState::Starting);
         assert!(m.transition(ServiceState::Crashed).is_err());
         assert_eq!(m.state(), ServiceState::Starting);
 
-        // RunningNotReady → Stopped skips the Stopping grace path; an
-        // unsolicited exit there is StartFailed (doc/01 §8.4).
+        // RunningNotReady 鈫?Stopped skips the Stopping grace path; an
+        // unsolicited exit there is StartFailed (doc/01 搂8.4).
         let mut m = ServiceStateMachine::from_state(ServiceState::RunningNotReady);
         assert!(m.transition(ServiceState::Stopped).is_err());
         assert!(m.transition(ServiceState::Crashed).is_err());
@@ -584,7 +580,7 @@ mod tests {
             ServiceState::WaitingRestart,
             ServiceState::RestartFailed,
         ] {
-            assert!(m.transition(to).is_err(), "Stopping → {to:?} must be rejected");
+            assert!(m.transition(to).is_err(), "Stopping 鈫?{to:?} must be rejected");
             assert_eq!(m.state(), ServiceState::Stopping);
         }
 
@@ -603,8 +599,8 @@ mod tests {
     #[test]
     fn machine_terminal_states_reject_reentry_and_unlisted_targets() {
         // terminal states latch against events and re-entry, but keep their
-        // documented exit edges (user commands, doc/01 §8.4):
-        //   Stopped → Starting; RestartFailed → Stopped | Starting
+        // documented exit edges (user commands, doc/01 搂8.4):
+        //   Stopped 鈫?Starting; RestartFailed 鈫?Stopped | Starting
         let exits: [(ServiceState, &[ServiceState]); 2] = [
             (ServiceState::Stopped, &[ServiceState::Starting]),
             (
@@ -618,14 +614,14 @@ mod tests {
                 if allowed.contains(&to) {
                     assert!(
                         m.transition(to).is_ok(),
-                        "terminal exit {from:?} → {to:?} must be legal"
+                        "terminal exit {from:?} 鈫?{to:?} must be legal"
                     );
                     assert_eq!(m.state(), to);
                     continue;
                 }
                 assert!(
                     m.transition(to).is_err(),
-                    "terminal {from:?} → {to:?} must be rejected"
+                    "terminal {from:?} 鈫?{to:?} must be rejected"
                 );
                 assert_eq!(m.state(), from, "state unchanged after rejection");
             }
@@ -669,7 +665,7 @@ mod tests {
         assert_eq!(m.state(), ServiceState::Stopping);
     }
 
-    // -- auto-restart switch & recovery hand-off (doc/01 §6.3, doc/02 §11) --
+    // -- auto-restart switch & recovery hand-off (doc/01 搂6.3, doc/02 搂11) --
 
     #[test]
     fn auto_restart_flag_is_opt_in_and_persists_across_transitions() {
@@ -686,13 +682,13 @@ mod tests {
 
     #[test]
     fn recovery_handoff_edge_requires_auto_restart() {
-        // disabled: the failure states are retained — no waiting_restart edge
+        // disabled: the failure states are retained 鈥?no waiting_restart edge
         for from in [ServiceState::StartFailed, ServiceState::Crashed] {
             let mut m = ServiceStateMachine::from_state(from);
             assert!(!m.auto_restart_enabled());
             assert!(
                 m.transition(ServiceState::WaitingRestart).is_err(),
-                "{from:?} → waiting_restart must be blocked"
+                "{from:?} 鈫?waiting_restart must be blocked"
             );
             assert_eq!(m.state(), from, "failure state retained");
         }
@@ -705,8 +701,8 @@ mod tests {
 
     #[test]
     fn on_process_exit_disabled_retains_failure_and_spends_no_budget() {
-        // auto-restart off (doc/01 §6.3 默认关闭): the failure state is kept
-        // and the recovery budget is never touched (doc/02 §11)
+        // auto-restart off (doc/01 搂6.3 榛樿鍏抽棴): the failure state is kept
+        // and the recovery budget is never touched (doc/02 搂11)
         let mut m = ServiceStateMachine::new();
         let mut r = RecoveryState::new_chain(3, 300, vec![2, 4, 8]);
         assert!(m.begin_session().is_ok());
@@ -743,7 +739,7 @@ mod tests {
         let mut m = ServiceStateMachine::new().with_auto_restart(true);
         let mut r = RecoveryState::new_chain(2, 300, vec![2, 4]);
         assert!(m.begin_session().is_ok());
-        // failure 1 → budget 1, waiting_restart, backoff ladder[0]
+        // failure 1 鈫?budget 1, waiting_restart, backoff ladder[0]
         assert_eq!(
             m.on_process_exit(&mut r),
             Ok(FailureOutcome::RestartScheduled {
@@ -753,7 +749,7 @@ mod tests {
         );
         assert_eq!(m.state(), ServiceState::WaitingRestart);
         assert_eq!(r.restart_budget_used, 1);
-        // failure 2 → budget 2 (max), waiting_restart, ladder[1]
+        // failure 2 鈫?budget 2 (max), waiting_restart, ladder[1]
         assert!(m.begin_session().is_ok());
         assert_eq!(
             m.on_process_exit(&mut r),
@@ -762,7 +758,7 @@ mod tests {
                 next_restart_attempt: 2
             })
         );
-        // failure 3 → budget exhausted: restart_failed, budget untouched
+        // failure 3 鈫?budget exhausted: restart_failed, budget untouched
         assert!(m.begin_session().is_ok());
         assert_eq!(m.on_process_exit(&mut r), Ok(FailureOutcome::Exhausted));
         assert_eq!(m.state(), ServiceState::RestartFailed);
@@ -807,7 +803,7 @@ mod tests {
         assert!(!m.stop_requested());
         assert!(m.transition(ServiceState::Stopping).is_ok());
         assert!(m.stop_requested());
-        // flag survives the Stopping → Stopped grace-period completion
+        // flag survives the Stopping 鈫?Stopped grace-period completion
         assert!(m.transition(ServiceState::Stopped).is_ok());
         assert!(m.stop_requested(), "flag cleared only by begin_session");
     }
@@ -827,7 +823,7 @@ mod tests {
         assert!(m.on_ready().is_err(), "late ready after Stopped must fail");
         assert_eq!(m.state(), ServiceState::Stopped);
 
-        // begin_session clears the flag → ready accepted again in new session
+        // begin_session clears the flag 鈫?ready accepted again in new session
         assert!(m.begin_session().is_ok());
         assert!(!m.stop_requested());
         assert!(m.on_ready().is_ok());
@@ -872,7 +868,7 @@ mod tests {
             assert_eq!(m.state(), ServiceState::Starting);
             assert!(!m.stop_requested());
         }
-        // a lingering stop flag (Stopping → Stopped) is cleared on re-entry
+        // a lingering stop flag (Stopping 鈫?Stopped) is cleared on re-entry
         let mut m = ServiceStateMachine::from_state(ServiceState::Starting);
         assert!(m.transition(ServiceState::Stopping).is_ok());
         assert!(m.transition(ServiceState::Stopped).is_ok());
@@ -988,7 +984,7 @@ mod tests {
     #[test]
     fn recovery_budget_matrix_three_restarts() {
         let mut r = RecoveryState::new_chain(3, 300, vec![2, 4, 8]);
-        // failure 1 → schedule, budget 1, attempt 1, backoff[0]
+        // failure 1 鈫?schedule, budget 1, attempt 1, backoff[0]
         assert_eq!(
             r.on_failure(),
             RecoveryDecision::ScheduleRestart {
@@ -999,7 +995,7 @@ mod tests {
         assert_eq!(r.restart_budget_used, 1);
         assert_eq!(r.restart_attempt, 1);
         assert_eq!(r.remaining(), 2);
-        // failure 2 → schedule, budget 2, attempt 2, backoff[1]
+        // failure 2 鈫?schedule, budget 2, attempt 2, backoff[1]
         assert_eq!(
             r.on_failure(),
             RecoveryDecision::ScheduleRestart {
@@ -1009,7 +1005,7 @@ mod tests {
         );
         assert_eq!(r.restart_budget_used, 2);
         assert_eq!(r.remaining(), 1);
-        // failure 3 → schedule, budget 3 (max), attempt 3, backoff[2]
+        // failure 3 鈫?schedule, budget 3 (max), attempt 3, backoff[2]
         assert_eq!(
             r.on_failure(),
             RecoveryDecision::ScheduleRestart {
@@ -1019,7 +1015,7 @@ mod tests {
         );
         assert_eq!(r.restart_budget_used, 3);
         assert_eq!(r.remaining(), 0);
-        // failure 4 → budget exhausted: FailFinal, nothing incremented
+        // failure 4 鈫?budget exhausted: FailFinal, nothing incremented
         assert_eq!(r.on_failure(), RecoveryDecision::FailFinal);
         assert_eq!(r.restart_budget_used, 3, "budget must not exceed max");
         assert_eq!(r.restart_attempt, 3, "attempt must not increment on FailFinal");
@@ -1032,7 +1028,7 @@ mod tests {
     #[test]
     fn recovery_max_zero_first_failure_is_final() {
         // contract: with max_restarts == 0 the first failure is also the
-        // final failure — notified_cycle_start is NOT set, so the caller
+        // final failure 鈥?notified_cycle_start is NOT set, so the caller
         // must merge the cycle-start and exhaustion notifications into one.
         let mut r = RecoveryState::new_chain(0, 300, vec![5]);
         assert_eq!(r.on_failure(), RecoveryDecision::FailFinal);
@@ -1140,10 +1136,10 @@ mod tests {
     fn recovery_notification_flag_transitions() {
         let mut r = RecoveryState::new_chain(3, 300, vec![2, 4, 8]);
         assert!(!r.notified_cycle_start, "fresh chain: no cycle yet");
-        // first failure of the cycle: false → true (caller notifies)
+        // first failure of the cycle: false 鈫?true (caller notifies)
         r.on_failure();
         assert!(r.notified_cycle_start);
-        // middle failures: already true → stays true (caller: Activity only)
+        // middle failures: already true 鈫?stays true (caller: Activity only)
         r.on_failure();
         assert!(r.notified_cycle_start);
         r.on_failure();
@@ -1151,7 +1147,7 @@ mod tests {
         // budget exhausted: flag untouched (caller notifies exhaustion)
         r.on_failure();
         assert!(r.notified_cycle_start, "FailFinal leaves the flag alone");
-        // stable window elapsed: false again → next failure re-notifies
+        // stable window elapsed: false again 鈫?next failure re-notifies
         r.mark_stable_window_elapsed();
         assert!(!r.notified_cycle_start);
         r.on_failure();

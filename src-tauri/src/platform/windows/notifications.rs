@@ -5,7 +5,6 @@
 //! policy (Activity persistence, source rate limiting, non-blocking queue)
 //! lives in `bootstrap::lifecycle`. Tests inject a recording sink and never
 //! send real OS toasts.
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

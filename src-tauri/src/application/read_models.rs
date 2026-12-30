@@ -9,7 +9,6 @@
 //! AI policies, scheduled inputs, gateway listeners, structured UI blocks)
 //! is reported honestly as an empty collection / `None` — never fabricated.
 
-#![allow(dead_code)]
 
 mod activity;
 mod appearance;

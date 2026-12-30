@@ -8,7 +8,6 @@
 //! All business operations delegate to `CapabilitiesService`, `AiGateway`,
 //! `TaskService`, `ServiceService` and `RequestWatch`; no process state machine
 //! is reimplemented here.
-#![allow(dead_code)]
 
 use crate::application::ai_gateway::{AiGateway, GatewaySettings};
 use crate::application::capabilities::{CapabilitiesService, CapabilityError};

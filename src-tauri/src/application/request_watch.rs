@@ -5,7 +5,6 @@
 //! strictly higher revisions are forwarded, progress/stage updates are
 //! coalesced and rate-limited to 5/s (terminal snapshots are never throttled),
 //! and every delivery re-checks the caller's current authorization.
-#![allow(dead_code)]
 
 use crate::application::request_repository::Principal;
 use crate::application::task_service::{Clock, ExecutionSnapshot, TaskService};

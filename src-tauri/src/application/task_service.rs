@@ -6,7 +6,6 @@
 //! Activity rows and the global read-model revision in one
 //! `Database::with_write_txn` transaction. Process waits never happen inside
 //! a transaction or under a target lock.
-#![allow(dead_code)]
 
 mod admission;
 mod cleanup;

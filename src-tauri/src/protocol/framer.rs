@@ -8,7 +8,6 @@
 //! rejected while ordinary logs remain usable. A line longer than 1 MiB is
 //! truncated, tagged with [`TRUNCATION_MARKER`], and the rest of that line is
 //! discarded until the next newline so subsequent lines recover immediately.
-#![allow(dead_code)]
 
 use std::fmt;
 

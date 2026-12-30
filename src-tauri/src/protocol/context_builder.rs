@@ -1,5 +1,5 @@
 //! Runtime context and environment construction for task, service and plugin
-//! action processes (doc/03 §6–7, §23; schemas/pmsp/v1/runtime-context).
+//! action processes (doc/03 搂6鈥?, 搂23; schemas/pmsp/v1/runtime-context).
 //!
 //! The builder emits only fields allowed by the *negotiated* Core version,
 //! never copies the manifest target blindly, keeps task/service/plugin-action
@@ -7,7 +7,6 @@
 //! with the embedded offline Draft 2020-12 schema before returning it.
 //! `PM_AI_TOKEN` is only ever placed in the process environment, never in the
 //! context JSON.
-#![allow(dead_code)]
 
 use crate::protocol::event_parser::{ProtocolVersion, ScriptKind};
 use crate::protocol::manifest_loader::{InputSpec, InputType, Manifest, Negotiated};
@@ -702,7 +701,7 @@ fn validate_and_finish_context(value: Value) -> Result<Value, ContextError> {
     Ok(value)
 }
 
-/// Build a task runtime context (doc/03 §7.1, §7.3).
+/// Build a task runtime context (doc/03 搂7.1, 搂7.3).
 pub fn build_task_context(
     manifest: &Manifest,
     negotiated: &Negotiated,
@@ -743,7 +742,7 @@ pub fn build_task_context(
     validate_and_finish_context(Value::Object(object))
 }
 
-/// Build a service runtime context (doc/03 §7.3).
+/// Build a service runtime context (doc/03 搂7.3).
 pub fn build_service_context(
     manifest: &Manifest,
     negotiated: &Negotiated,
@@ -817,7 +816,7 @@ fn validate_action_slot(slot: &str) -> Result<SlotCategory, ContextError> {
     })
 }
 
-/// Build a plugin action runtime context (doc/03 §7.3).
+/// Build a plugin action runtime context (doc/03 搂7.3).
 pub fn build_plugin_action_context(
     manifest: &Manifest,
     negotiated: &Negotiated,
@@ -886,7 +885,7 @@ pub fn build_plugin_action_context(
     validate_and_finish_context(Value::Object(object))
 }
 
-/// Build the injected process environment variables (doc/03 §6).
+/// Build the injected process environment variables (doc/03 搂6).
 pub fn build_environment(
     manifest: &Manifest,
     negotiated: &Negotiated,

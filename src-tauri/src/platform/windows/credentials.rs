@@ -5,7 +5,6 @@
 //! protected with DPAPI in the current-user scope. If the protected key cannot
 //! be read back the caller must fail closed (reject keyed replays) instead of
 //! generating a fresh key and bypassing deduplication.
-#![allow(dead_code)]
 
 use std::fmt;
 use std::fs::{self, OpenOptions};

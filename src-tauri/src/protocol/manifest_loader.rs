@@ -8,7 +8,6 @@
 //! uniqueness/support, implicit capabilities, input defaults, action/theme
 //! references, package path containment) are enforced here. Unknown top-level
 //! fields are preserved in [`Manifest::raw`].
-#![allow(dead_code)]
 
 use crate::protocol::event_parser::{ProtocolVersion, ScriptKind};
 use crate::protocol::path_resolver::{

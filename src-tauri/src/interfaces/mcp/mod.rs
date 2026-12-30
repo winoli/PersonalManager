@@ -4,7 +4,6 @@
 //! callers. It shares authentication, control-plane rate limiting, audit and
 //! business operations with HTTP API and Tauri through `CapabilitiesService`;
 //! tool calls always re-check the target ACL and binding.
-#![allow(dead_code)]
 
 use crate::application::capabilities::{
     CapabilitiesService, CapabilityCaller, CapabilityError, CapabilityTarget,

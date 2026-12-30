@@ -1,14 +1,44 @@
-// Public so the black-box acceptance suite in `tests/acceptance.rs` can
-// exercise the application services, protocol loaders and runtime adapters
-// through their documented seams without recompiling the crate internals.
-pub mod application;
-pub mod bootstrap;
-pub mod domain;
-pub mod infrastructure;
-pub mod interfaces;
-pub mod platform;
-pub mod protocol;
-pub mod runtime;
+pub(crate) mod application;
+pub(crate) mod bootstrap;
+pub(crate) mod domain;
+pub(crate) mod infrastructure;
+pub(crate) mod interfaces;
+pub(crate) mod platform;
+pub(crate) mod protocol;
+pub(crate) mod runtime;
+
+/// Narrow, documented re-exports for the black-box acceptance suite
+/// (`tests/acceptance.rs`). Not a stable public API; production code must use
+/// the crate-internal modules / Tauri command surface.
+#[doc(hidden)]
+pub mod testing_facade {
+    pub mod application {
+        pub use crate::application::{
+            plugins, read_models, registration_service, request_repository, service_service,
+            task_service,
+        };
+    }
+    pub mod bootstrap {
+        pub use crate::bootstrap::lifecycle;
+    }
+    pub mod domain {
+        pub use crate::domain::{request_state, types};
+    }
+    pub mod infrastructure {
+        pub use crate::infrastructure::db;
+    }
+    pub mod platform {
+        pub mod windows {
+            pub use crate::platform::windows::{credentials, notifications};
+        }
+    }
+    pub mod protocol {
+        pub use crate::protocol::{event_parser, manifest_loader};
+    }
+    pub mod runtime {
+        pub use crate::runtime::media_token;
+    }
+}
 
 use bootstrap::lifecycle::{Lifecycle, LifecycleComponents, LifecycleConfig, StartupOutcome};
 use interfaces::tauri::commands::{self, AppState};

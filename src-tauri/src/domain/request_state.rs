@@ -13,7 +13,6 @@
 //! (doc/03 §28.1: `skip` … 无 Execution 或 Attempt, 不计失败). Pure domain
 //! code: no I/O, no clock, no randomness.
 
-#![allow(dead_code)]
 
 use super::task_state::TransitionError;
 use serde::{Deserialize, Serialize};

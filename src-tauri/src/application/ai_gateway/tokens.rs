@@ -51,7 +51,6 @@ impl AiGateway {
                 RunTokenEntry {
                     registration_id: registration_id.to_string(),
                     run_id: run_id.to_string(),
-                    issued_at,
                     expires_at,
                     revoked: false,
                 },

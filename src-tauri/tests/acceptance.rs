@@ -16,35 +16,35 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use personal_manager_lib::application::plugins::{
+use personal_manager_lib::testing_facade::application::plugins::{
     BoundServiceAction, PluginActionManager, PluginErrorCode, PluginHostService, PluginSlotKind,
     ServiceDependencyState, StartPluginActionRequest,
 };
-use personal_manager_lib::application::read_models::ReadModels;
-use personal_manager_lib::application::registration_service::{
+use personal_manager_lib::testing_facade::application::read_models::ReadModels;
+use personal_manager_lib::testing_facade::application::registration_service::{
     RegisterRequest, RegistrationService, ServicePolicy, TaskPolicy,
 };
-use personal_manager_lib::application::request_repository::{Principal, RequestReason};
-use personal_manager_lib::application::service_service::{ServiceComponents, ServiceService};
-use personal_manager_lib::application::task_service::{
+use personal_manager_lib::testing_facade::application::request_repository::{Principal, RequestReason};
+use personal_manager_lib::testing_facade::application::service_service::{ServiceComponents, ServiceService};
+use personal_manager_lib::testing_facade::application::task_service::{
     AllowAllAuthorizer, AttemptJob, ExecutorError, ExecutorOutcome, RunControl, ScriptExecutor,
     SubmitRequest, TaskAuthorizer, TaskComponents, TaskError, TaskService,
 };
-use personal_manager_lib::bootstrap::lifecycle::{
+use personal_manager_lib::testing_facade::bootstrap::lifecycle::{
     Lifecycle, LifecycleComponents, LifecycleConfig, StartupOutcome,
 };
-use personal_manager_lib::domain::request_state::{RequestOutcome, RequestStatus};
-use personal_manager_lib::domain::types::{ExecutionState, FailureReason, OverlapPolicy};
-use personal_manager_lib::infrastructure::db::Database;
-use personal_manager_lib::platform::windows::credentials::RequestKeyStore;
-use personal_manager_lib::platform::windows::notifications::{
+use personal_manager_lib::testing_facade::domain::request_state::{RequestOutcome, RequestStatus};
+use personal_manager_lib::testing_facade::domain::types::{ExecutionState, FailureReason, OverlapPolicy};
+use personal_manager_lib::testing_facade::infrastructure::db::Database;
+use personal_manager_lib::testing_facade::platform::windows::credentials::RequestKeyStore;
+use personal_manager_lib::testing_facade::platform::windows::notifications::{
     DesktopNotification, DesktopNotificationSink,
 };
-use personal_manager_lib::protocol::event_parser::ProtocolVersion;
-use personal_manager_lib::protocol::manifest_loader::{
+use personal_manager_lib::testing_facade::protocol::event_parser::ProtocolVersion;
+use personal_manager_lib::testing_facade::protocol::manifest_loader::{
     prepare_manifest, HostSupport, ManifestErrorCode,
 };
-use personal_manager_lib::runtime::media_token::{
+use personal_manager_lib::testing_facade::runtime::media_token::{
     MediaFileIdentity, MediaKind, MediaTokenError, MediaTokenSpec, MediaTokenStore,
 };
 use serde_json::{json, Map, Value};
@@ -408,7 +408,7 @@ fn service_for(
     )
 }
 
-fn wait_terminal(service: &TaskService, execution_id: &str) -> personal_manager_lib::application::task_service::ExecutionSnapshot {
+fn wait_terminal(service: &TaskService, execution_id: &str) -> personal_manager_lib::testing_facade::application::task_service::ExecutionSnapshot {
     wait_for(Duration::from_secs(10), || {
         service
             .get_execution(execution_id)
@@ -420,7 +420,7 @@ fn wait_terminal(service: &TaskService, execution_id: &str) -> personal_manager_
 fn wait_request_terminal(
     service: &TaskService,
     request_id: &str,
-) -> personal_manager_lib::application::request_repository::RequestView {
+) -> personal_manager_lib::testing_facade::application::request_repository::RequestView {
     wait_for(Duration::from_secs(10), || {
         service
             .get_request(request_id)
@@ -445,7 +445,7 @@ fn external_plugin_examples_validate_against_host_schema_and_loader() {
         .unwrap_or_else(|e| panic!("declarative-hello manifest must pass host schema: {e}"));
     let prepared = prepare_manifest(&declarative, &host)
         .unwrap_or_else(|e| panic!("declarative-hello loader validation failed: {e}"));
-    assert_eq!(prepared.manifest.kind, personal_manager_lib::protocol::event_parser::ScriptKind::Plugin);
+    assert_eq!(prepared.manifest.kind, personal_manager_lib::testing_facade::protocol::event_parser::ScriptKind::Plugin);
     assert_eq!(prepared.manifest.id, "pm.example.declarative.hello");
     assert_eq!(prepared.manifest.actions.len(), 1);
     assert_eq!(prepared.manifest.actions[0].id, "render");
@@ -453,7 +453,7 @@ fn external_plugin_examples_validate_against_host_schema_and_loader() {
     assert_eq!(contributions.sidebar_pages.len(), 1);
     assert_eq!(contributions.sidebar_pages[0].id, "hello");
     assert!(contributions.sidebar_pages[0].is_declarative());
-    personal_manager_lib::application::plugins::validate_manifest_extensions(
+    personal_manager_lib::testing_facade::application::plugins::validate_manifest_extensions(
         &prepared.manifest,
         &declarative,
     )
@@ -471,7 +471,7 @@ fn external_plugin_examples_validate_against_host_schema_and_loader() {
     assert_eq!(contributions.themes.len(), 1);
     assert_eq!(contributions.themes[0].id, "aurora");
     assert_eq!(contributions.themes[0].extends, "cyberpunk-2077");
-    personal_manager_lib::application::plugins::validate_manifest_extensions(
+    personal_manager_lib::testing_facade::application::plugins::validate_manifest_extensions(
         &prepared.manifest,
         &aurora,
     )
@@ -490,7 +490,7 @@ fn external_plugin_examples_register_offline_and_project_sidebar_and_theme() {
     let hello = RegistrationService::new(&db)
         .register(RegisterRequest::new(&declarative_dir).with_trust_confirmed(true))
         .unwrap_or_else(|e| panic!("offline plugin registration failed: {e:?}"));
-    assert_eq!(hello.kind, personal_manager_lib::protocol::event_parser::ScriptKind::Plugin);
+    assert_eq!(hello.kind, personal_manager_lib::testing_facade::protocol::event_parser::ScriptKind::Plugin);
     assert!(hello.trusted && hello.available);
     assert_eq!(hello.manifest_id, "pm.example.declarative.hello");
     let canonical = std::fs::canonicalize(&declarative_dir).unwrap();
@@ -523,7 +523,7 @@ fn external_plugin_examples_register_offline_and_project_sidebar_and_theme() {
     let aurora = RegistrationService::new(&db)
         .register(RegisterRequest::new(&aurora_dir).with_trust_confirmed(true))
         .unwrap_or_else(|e| panic!("offline theme plugin registration failed: {e:?}"));
-    assert_eq!(aurora.kind, personal_manager_lib::protocol::event_parser::ScriptKind::Plugin);
+    assert_eq!(aurora.kind, personal_manager_lib::testing_facade::protocol::event_parser::ScriptKind::Plugin);
     let detail = host.package_detail(&aurora.id).unwrap();
     assert_eq!(detail.declared_permissions, Vec::<String>::new());
     assert_eq!(detail.themes.len(), 1);
@@ -1022,7 +1022,7 @@ fn queue_replacement_idempotency_and_cancel_scope_end_to_end() {
                 .with_idempotency_key("acceptance-key"),
         )
         .unwrap_err();
-    assert_eq!(conflict.code, personal_manager_lib::application::task_service::TaskErrorCode::Conflict);
+    assert_eq!(conflict.code, personal_manager_lib::testing_facade::application::task_service::TaskErrorCode::Conflict);
     assert_eq!(table_count(&db, "task_requests"), 1);
     assert_eq!(executor.calls(), 1);
 
@@ -1051,7 +1051,7 @@ fn queue_replacement_idempotency_and_cancel_scope_end_to_end() {
     let cancel_a = service.cancel_request(&queued_a.request_id).unwrap_err();
     assert_eq!(
         cancel_a.code,
-        personal_manager_lib::application::task_service::TaskErrorCode::Conflict
+        personal_manager_lib::testing_facade::application::task_service::TaskErrorCode::Conflict
     );
     assert_eq!(
         service.get_request(&queued_b.request_id).unwrap().unwrap().status,

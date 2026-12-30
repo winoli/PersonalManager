@@ -1,6 +1,6 @@
 //! Shared capability application service used by the Tauri bridge, the
-//! loopback HTTP API and the MCP server (doc/01 §6.12, doc/02 §19.3,
-//! doc/03 §28–§30).
+//! loopback HTTP API and the MCP server (doc/01 搂6.12, doc/02 搂19.3,
+//! doc/03 搂28鈥撀?0).
 //!
 //! No state machine is duplicated here: task requests/executions are owned by
 //! `TaskService`, service lifecycle by `ServiceService`, model governance and
@@ -8,7 +8,6 @@
 //! subscriptions by `RequestWatch`. This layer authenticates external callers,
 //! enforces the per-registration ACL/ownership rules, maps shared DTOs and
 //! appends sanitized `gateway_audit_ledger` summaries.
-#![allow(dead_code)]
 
 mod acl;
 mod audit;

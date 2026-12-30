@@ -1,5 +1,5 @@
-//! Versioned per-plugin persistent KV storage (doc/02 §6.10/§13.1,
-//! protocol §6.6).
+//! Versioned per-plugin persistent KV storage (doc/02 搂6.10/搂13.1,
+//! protocol 搂6.6).
 //!
 //! A registration's keyspace lives in `plugin_kv_storage`, keyed by the
 //! registration UUID. Access is gated by the granted `storage` permission
@@ -15,7 +15,6 @@
 //! be partially switched. Downgrades never run backwards silently: they
 //! require an explicit clear confirmation.
 
-#![allow(dead_code)]
 
 use crate::infrastructure::db::{Database, DbError};
 use crate::protocol::manifest_loader::StorageMigration;
@@ -24,7 +23,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Maximum total bytes per plugin registration (doc/01 §6.13).
+/// Maximum total bytes per plugin registration (doc/01 搂6.13).
 pub const MAX_KV_TOTAL_BYTES: u64 = 10 * 1024 * 1024;
 /// Protocol key length bound (characters).
 pub const MAX_KV_KEY_CHARS: usize = 128;

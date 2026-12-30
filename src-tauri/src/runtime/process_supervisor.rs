@@ -8,7 +8,6 @@
 //! a canonical working directory and the injected `PM_*` environment from the
 //! context builder. Arguments are quoted into a `CreateProcessW` command line
 //! and are never interpreted by a shell.
-#![allow(dead_code)]
 mod cancel;
 mod process;
 mod spec;
@@ -23,9 +22,11 @@ pub(crate) mod test_support;
 mod tests;
 
 pub use process::ManagedProcess;
+#[allow(unused_imports)]
 pub use spec::{format_command_line, LaunchSpec};
 pub use spawn::spawn;
 pub use streams::LineObserver;
+#[allow(unused_imports)]
 pub use types::{
     CancelReason, CancelRequest, DrainStats, JOB_TERMINATED_EXIT_CODE, LAUNCH_FAILURE_EXIT_CODE,
     LaunchError, NATURAL_EXIT_DRAIN_TIMEOUT, ProcessOutcome, StopMode,

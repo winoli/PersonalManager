@@ -1,9 +1,8 @@
 //! Schedule engine: `ScheduleSpec`, next-occurrence computation, the
 //! `cron5-v1` dialect, DST semantics and misfire/dedup helpers
-//! (doc/01 §6.2.1, doc/02 §10).
+//! (doc/01 搂6.2.1, doc/02 搂10).
 //!
 //! Pure domain code: only `chrono`, `chrono-tz` and `serde`.
-#![allow(dead_code)]
 
 use chrono::{
     DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat,
@@ -12,17 +11,17 @@ use chrono::{
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
-/// Scheduler tolerance in seconds (doc/01 §6.2.1: 调度延迟容差为 60 秒).
+/// Scheduler tolerance in seconds (doc/01 搂6.2.1: 璋冨害寤惰繜瀹瑰樊涓?60 绉?.
 pub const MISFIRE_TOLERANCE_SECS: i64 = 60;
 
-/// A trigger plan (doc/01 §6.2.1). Serialized with a `"type"` tag and
+/// A trigger plan (doc/01 搂6.2.1). Serialized with a `"type"` tag and
 /// camelCase fields, e.g. `{"type":"daily","localTime":"09:00:00",
 /// "timeZone":"Asia/Shanghai"}`.
 ///
 /// - `daily`/`weekly` store a local wall-clock time plus an IANA zone.
 /// - `interval` stores a UTC anchor and a period of at least 60 seconds.
 /// - `cron` stores a `cron5-v1` expression (minute hour day-of-month month
-///   day-of-week — no seconds, no years) plus an IANA zone.
+///   day-of-week 鈥?no seconds, no years) plus an IANA zone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ScheduleSpec {
@@ -46,7 +45,7 @@ pub enum ScheduleSpec {
 }
 
 impl ScheduleSpec {
-    /// Field validation (doc/01 §6.2.1).
+    /// Field validation (doc/01 搂6.2.1).
     ///
     /// - `interval` periods must be at least 60 seconds.
     /// - Every time zone must parse as an IANA id via [`chrono_tz::Tz`].
@@ -84,7 +83,7 @@ impl ScheduleSpec {
     }
 
     /// Next occurrence strictly after `after` (UTC). Infallible by contract:
-    /// an invalid spec (bad zone, bad cron, period 0) panics — call
+    /// an invalid spec (bad zone, bad cron, period 0) panics 鈥?call
     /// [`ScheduleSpec::validate`] first.
     ///
     /// - Daily/Weekly: next local wall-clock occurrence in the spec's zone;
@@ -121,16 +120,15 @@ impl ScheduleSpec {
 }
 
 /// A fired occurrence is a misfire when the clock is more than
-/// [`MISFIRE_TOLERANCE_SECS`] past it (doc/01 §6.2.1, doc/02 §10.2).
+/// [`MISFIRE_TOLERANCE_SECS`] past it (doc/01 搂6.2.1, doc/02 搂10.2).
 /// Exactly `scheduled_at + 60s` is still on time.
 pub fn is_misfire(scheduled_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now > scheduled_at + Duration::seconds(MISFIRE_TOLERANCE_SECS)
 }
 
 /// Dedup key for one planned occurrence: `(registrationId, scheduledAt)`
-/// (doc/01 §6.2.1, doc/03 §28.2) — the registration UUID plus the
-/// occurrence as RFC3339 with seconds precision, UTC, `Z` suffix —
-/// e.g. `"reg-1:2026-11-12T04:00:00Z"`. The key depends only on that pair,
+/// (doc/01 搂6.2.1, doc/03 搂28.2) 鈥?the registration UUID plus the
+/// occurrence as RFC3339 with seconds precision, UTC, `Z` suffix 鈥?/// e.g. `"reg-1:2026-11-12T04:00:00Z"`. The key depends only on that pair,
 /// never on whether an Execution was created for the occurrence.
 pub fn schedule_dedup_key(registration_id: &str, scheduled_at: DateTime<Utc>) -> String {
     format!(
@@ -154,10 +152,10 @@ fn must_tz(tz: &str) -> Tz {
 
 /// Resolve a local wall-clock datetime in `tz` to a UTC instant.
 ///
-/// - `None` — the local time does not exist (DST spring gap): the caller
+/// - `None` 鈥?the local time does not exist (DST spring gap): the caller
 ///   skips this candidate.
-/// - `Ambiguous` — the local time occurs twice (DST fall back): only the
-///   earliest mapping fires (doc/01 §6.2.1 "重复的本地时刻只执行第一次").
+/// - `Ambiguous` 鈥?the local time occurs twice (DST fall back): only the
+///   earliest mapping fires (doc/01 搂6.2.1 "閲嶅鐨勬湰鍦版椂鍒诲彧鎵ц绗竴娆?).
 fn resolve_local(tz: &Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
     match tz.from_local_datetime(&local) {
         LocalResult::None => None,
@@ -176,7 +174,7 @@ fn resolve_local(tz: &Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
 fn next_daily(local_time: NaiveTime, tz: &Tz, after: DateTime<Utc>) -> DateTime<Utc> {
     let mut date = after.with_timezone(tz).date_naive();
     // A DST gap skips at most one day; otherwise the second candidate is
-    // always past `after` — the cap is a safety net only.
+    // always past `after` 鈥?the cap is a safety net only.
     for _ in 0..16 {
         if let Some(dt) = resolve_local(tz, date.and_time(local_time)) {
             if dt > after {
@@ -258,7 +256,7 @@ fn scan_day(
     None
 }
 
-/// How far the cron day scan may run before giving up. 8 × 366 days always
+/// How far the cron day scan may run before giving up. 8 脳 366 days always
 /// covers the next leap day; expressions such as `0 0 30 2 *` (Feb 30) never
 /// match and panic at this bound instead of looping forever.
 const CRON_SCAN_DAYS: i64 = 366 * 8;
@@ -279,12 +277,12 @@ fn next_cron(expr: &CronExpr, tz: &Tz, after: DateTime<Utc>) -> DateTime<Utc> {
         if date > scan_limit {
             panic!("cron expression has no matching occurrence within {CRON_SCAN_DAYS} days after {after:?}");
         }
-        // 1. Month filter — jump whole months at once.
+        // 1. Month filter 鈥?jump whole months at once.
         if !expr.months.contains(&date.month()) {
             cursor = first_day_next_month(date).and_time(NaiveTime::MIN);
             continue;
         }
-        // 2. Day filter (Vixie OR) — advance day-level when no time can match.
+        // 2. Day filter (Vixie OR) 鈥?advance day-level when no time can match.
         if !expr.day_matches(date) {
             cursor = date
                 .succ_opt()
@@ -314,7 +312,7 @@ fn first_day_next_month(date: NaiveDate) -> NaiveDate {
 }
 
 // ---------------------------------------------------------------------------
-// cron5-v1 parser (doc/01 §6.2.1, doc/02 §10.1)
+// cron5-v1 parser (doc/01 搂6.2.1, doc/02 搂10.1)
 // ---------------------------------------------------------------------------
 
 /// Month names `JAN..DEC`, index + 1 = field value.
@@ -382,7 +380,7 @@ fn max_days_of_month(month: u32) -> u32 {
 }
 
 /// Every allowed day-of-month must be able to occur in at least one allowed
-/// month — otherwise the expression can never match (e.g. `0 0 30 2 *`,
+/// month 鈥?otherwise the expression can never match (e.g. `0 0 30 2 *`,
 /// February never has a 30th). Callers apply this only to the dom-restricted
 /// case; under Vixie OR a restricted dow side always saves the expression.
 fn check_dom_satisfiable(expr: &CronExpr) -> Result<(), String> {
@@ -412,7 +410,7 @@ fn parse_cron(expression: &str) -> Result<CronExpr, String> {
     let days_of_month = parse_field(fields[2], "day-of-month", 1, 31, None, 0)?;
     let months = parse_field(fields[3], "month", 1, 12, Some(&MONTH_NAMES), 1)?;
     let mut days_of_week = parse_field(fields[4], "day-of-week", 0, 7, Some(&DAY_NAMES), 0)?;
-    // 7 is an alternate spelling of Sunday → normalize to 0.
+    // 7 is an alternate spelling of Sunday 鈫?normalize to 0.
     for day in &mut days_of_week {
         if *day == 7 {
             *day = 0;
@@ -547,18 +545,18 @@ mod tests {
 
     #[test]
     fn daily_next_before_and_after_occurrence() {
-        // 09:00 Asia/Shanghai (UTC+8, no DST) → 01:00Z
+        // 09:00 Asia/Shanghai (UTC+8, no DST) 鈫?01:00Z
         let spec = ScheduleSpec::Daily {
             local_time: time(9, 0),
             time_zone: "Asia/Shanghai".into(),
         };
         assert!(spec.validate().is_ok());
-        // before today's occurrence → same day
+        // before today's occurrence 鈫?same day
         assert_eq!(spec.next_after(utc("2026-05-01T00:00:00Z")), utc("2026-05-01T01:00:00Z"));
         assert_eq!(spec.next_after(utc("2026-05-01T00:59:59Z")), utc("2026-05-01T01:00:00Z"));
-        // exactly at the occurrence → strictly after → next day
+        // exactly at the occurrence 鈫?strictly after 鈫?next day
         assert_eq!(spec.next_after(utc("2026-05-01T01:00:00Z")), utc("2026-05-02T01:00:00Z"));
-        // after the occurrence → next day
+        // after the occurrence 鈫?next day
         assert_eq!(spec.next_after(utc("2026-05-01T01:00:01Z")), utc("2026-05-02T01:00:00Z"));
     }
 
@@ -568,11 +566,11 @@ mod tests {
             local_time: time(0, 0),
             time_zone: "Asia/Shanghai".into(),
         };
-        // local May 1 20:00 → next local midnight = May 2 00:00 CST = May 1 16:00Z
+        // local May 1 20:00 鈫?next local midnight = May 2 00:00 CST = May 1 16:00Z
         assert_eq!(spec.next_after(utc("2026-05-01T12:00:00Z")), utc("2026-05-01T16:00:00Z"));
-        // local May 1 23:59:59 → still May 2 00:00 CST
+        // local May 1 23:59:59 鈫?still May 2 00:00 CST
         assert_eq!(spec.next_after(utc("2026-05-01T15:59:59Z")), utc("2026-05-01T16:00:00Z"));
-        // exactly midnight local → strictly after → following midnight
+        // exactly midnight local 鈫?strictly after 鈫?following midnight
         assert_eq!(spec.next_after(utc("2026-05-01T16:00:00Z")), utc("2026-05-02T16:00:00Z"));
     }
 
@@ -585,12 +583,12 @@ mod tests {
             weekday: Weekday::Mon,
             time_zone: "UTC".into(),
         };
-        // Wed 2026-12-30 → next Monday rolls into the next year
+        // Wed 2026-12-30 鈫?next Monday rolls into the next year
         assert_eq!(spec.next_after(utc("2026-12-30T00:00:00Z")), utc("2027-01-04T10:00:00Z"));
         assert_eq!(spec.next_after(utc("2026-12-30T12:00:00Z")), utc("2027-01-04T10:00:00Z"));
-        // Monday before its occurrence → same day
+        // Monday before its occurrence 鈫?same day
         assert_eq!(spec.next_after(utc("2026-12-28T09:00:00Z")), utc("2026-12-28T10:00:00Z"));
-        // Monday exactly at the occurrence → next year
+        // Monday exactly at the occurrence 鈫?next year
         assert_eq!(spec.next_after(utc("2026-12-28T10:00:00Z")), utc("2027-01-04T10:00:00Z"));
 
         // weekly in a non-UTC zone, boundary across the year
@@ -599,9 +597,9 @@ mod tests {
             weekday: Weekday::Wed,
             time_zone: "Asia/Shanghai".into(),
         };
-        // 2026-12-30 00:00Z = 08:00 CST exactly → next Wednesday 2027-01-06 08:00 CST
+        // 2026-12-30 00:00Z = 08:00 CST exactly 鈫?next Wednesday 2027-01-06 08:00 CST
         assert_eq!(spec_cst.next_after(utc("2026-12-30T00:00:00Z")), utc("2027-01-06T00:00:00Z"));
-        // one second before → same-day occurrence
+        // one second before 鈫?same-day occurrence
         assert_eq!(spec_cst.next_after(utc("2026-12-29T23:59:59Z")), utc("2026-12-30T00:00:00Z"));
     }
 
@@ -614,15 +612,15 @@ mod tests {
             anchor_at: anchor,
             period_secs: 3600,
         };
-        // before the anchor → the anchor itself (k = 0)
+        // before the anchor 鈫?the anchor itself (k = 0)
         assert_eq!(spec.next_after(utc("2025-12-31T23:59:59Z")), utc("2026-01-01T00:00:00Z"));
-        // exactly at the anchor → k > 0 → first period after it
+        // exactly at the anchor 鈫?k > 0 鈫?first period after it
         assert_eq!(spec.next_after(utc("2026-01-01T00:00:00Z")), utc("2026-01-01T01:00:00Z"));
-        // just before a tick → that tick
+        // just before a tick 鈫?that tick
         assert_eq!(spec.next_after(utc("2026-01-01T01:59:59Z")), utc("2026-01-01T02:00:00Z"));
-        // exactly on a tick → the next one (k must be > 0 beyond it)
+        // exactly on a tick 鈫?the next one (k must be > 0 beyond it)
         assert_eq!(spec.next_after(utc("2026-01-01T02:00:00Z")), utc("2026-01-01T03:00:00Z"));
-        // sub-second past a tick → still the next tick
+        // sub-second past a tick 鈫?still the next tick
         assert_eq!(spec.next_after(utc("2026-01-01T02:00:00.500Z")), utc("2026-01-01T03:00:00Z"));
 
         // minimum period (60s) behaves
@@ -692,17 +690,17 @@ mod tests {
 
     #[test]
     fn cron_vixie_or_both_restricted() {
-        // dom AND dow restricted → a day matches if EITHER matches.
+        // dom AND dow restricted 鈫?a day matches if EITHER matches.
         let spec = ScheduleSpec::Cron {
             expression: "0 12 15 * FRI".into(),
             time_zone: "UTC".into(),
         };
         assert!(spec.validate().is_ok());
-        // Tue Mar 10 → next Friday Mar 13 (dow) beats the 15th (dom)
+        // Tue Mar 10 鈫?next Friday Mar 13 (dow) beats the 15th (dom)
         assert_eq!(spec.next_after(utc("2026-03-10T00:00:00Z")), utc("2026-03-13T12:00:00Z"));
-        // exactly Friday noon → the 15th (Sun, dom) comes before Fri Mar 20
+        // exactly Friday noon 鈫?the 15th (Sun, dom) comes before Fri Mar 20
         assert_eq!(spec.next_after(utc("2026-03-13T12:00:00Z")), utc("2026-03-15T12:00:00Z"));
-        // after the 15th → next Friday
+        // after the 15th 鈫?next Friday
         assert_eq!(spec.next_after(utc("2026-03-15T12:00:00Z")), utc("2026-03-20T12:00:00Z"));
         // then Friday again (Mar 27) before Apr 13
         assert_eq!(spec.next_after(utc("2026-03-20T12:00:00Z")), utc("2026-03-27T12:00:00Z"));
@@ -710,7 +708,7 @@ mod tests {
 
     #[test]
     fn cron_single_restricted_field_alone_constrains() {
-        // only dom restricted → Fridays must NOT match
+        // only dom restricted 鈫?Fridays must NOT match
         let dom_only = ScheduleSpec::Cron {
             expression: "0 12 15 * *".into(),
             time_zone: "UTC".into(),
@@ -718,14 +716,14 @@ mod tests {
         assert_eq!(dom_only.next_after(utc("2026-03-13T12:00:00Z")), utc("2026-03-15T12:00:00Z"));
         assert_eq!(dom_only.next_after(utc("2026-03-15T12:00:00Z")), utc("2026-04-15T12:00:00Z"));
 
-        // only dow restricted → the 15th must NOT match
+        // only dow restricted 鈫?the 15th must NOT match
         let dow_only = ScheduleSpec::Cron {
             expression: "0 12 * * FRI".into(),
             time_zone: "UTC".into(),
         };
         assert_eq!(dow_only.next_after(utc("2026-03-13T12:00:00Z")), utc("2026-03-20T12:00:00Z"));
 
-        // both unrestricted → every day
+        // both unrestricted 鈫?every day
         let any = ScheduleSpec::Cron {
             expression: "0 12 * * *".into(),
             time_zone: "UTC".into(),
@@ -743,13 +741,13 @@ mod tests {
         };
         // within the 15-minute grid
         assert_eq!(spec.next_after(utc("2026-03-11T09:14:00Z")), utc("2026-03-11T09:15:00Z"));
-        // exactly on a grid point → strictly after → next point
+        // exactly on a grid point 鈫?strictly after 鈫?next point
         assert_eq!(spec.next_after(utc("2026-03-11T09:15:00Z")), utc("2026-03-11T09:30:00Z"));
-        // seconds past a grid point → next point
+        // seconds past a grid point 鈫?next point
         assert_eq!(spec.next_after(utc("2026-03-11T09:15:30Z")), utc("2026-03-11T09:30:00Z"));
-        // past the last hour of the day → next allowed day (Thu)
+        // past the last hour of the day 鈫?next allowed day (Thu)
         assert_eq!(spec.next_after(utc("2026-03-11T17:45:00Z")), utc("2026-03-12T09:00:00Z"));
-        // after Friday's last slot → Monday (weekend skipped)
+        // after Friday's last slot 鈫?Monday (weekend skipped)
         assert_eq!(spec.next_after(utc("2026-03-13T17:45:00Z")), utc("2026-03-16T09:00:00Z"));
         // midnight rollover
         assert_eq!(spec.next_after(utc("2026-03-11T23:59:30Z")), utc("2026-03-12T09:00:00Z"));
@@ -769,46 +767,46 @@ mod tests {
 
     #[test]
     fn daily_dst_gap_skips_day() {
-        // US DST starts 2026-03-08 (02:00 → 03:00 local); 02:30 does not exist.
+        // US DST starts 2026-03-08 (02:00 鈫?03:00 local); 02:30 does not exist.
         let spec = ScheduleSpec::Daily {
             local_time: time(2, 30),
             time_zone: "America/New_York".into(),
         };
         // day before the gap still fires (02:30 EST = 07:30Z)
         assert_eq!(spec.next_after(utc("2026-03-06T08:00:00Z")), utc("2026-03-07T07:30:00Z"));
-        // Mar 7 02:30 passed → Mar 8 does not exist → skip to Mar 9 (02:30 EDT = 06:30Z)
+        // Mar 7 02:30 passed 鈫?Mar 8 does not exist 鈫?skip to Mar 9 (02:30 EDT = 06:30Z)
         assert_eq!(spec.next_after(utc("2026-03-07T08:00:00Z")), utc("2026-03-09T06:30:00Z"));
-        // from inside the transition day → also lands on Mar 9
+        // from inside the transition day 鈫?also lands on Mar 9
         assert_eq!(spec.next_after(utc("2026-03-08T07:00:00Z")), utc("2026-03-09T06:30:00Z"));
     }
 
     #[test]
     fn daily_dst_ambiguity_picks_earliest() {
-        // US DST ends 2026-11-01 (02:00 EDT → 01:00 EST); 01:30 occurs twice.
+        // US DST ends 2026-11-01 (02:00 EDT 鈫?01:00 EST); 01:30 occurs twice.
         let spec = ScheduleSpec::Daily {
             local_time: time(1, 30),
             time_zone: "America/New_York".into(),
         };
-        // from before the repeated hour → earliest mapping (EDT, 05:30Z)
+        // from before the repeated hour 鈫?earliest mapping (EDT, 05:30Z)
         assert_eq!(spec.next_after(utc("2026-10-31T20:00:00Z")), utc("2026-11-01T05:30:00Z"));
         assert_eq!(spec.next_after(utc("2026-11-01T00:00:00Z")), utc("2026-11-01T05:30:00Z"));
-        // exactly at the earliest mapping → the second mapping (06:30Z) is NOT
-        // an occurrence → next day
+        // exactly at the earliest mapping 鈫?the second mapping (06:30Z) is NOT
+        // an occurrence 鈫?next day
         assert_eq!(spec.next_after(utc("2026-11-01T05:30:00Z")), utc("2026-11-02T06:30:00Z"));
-        // between the two mappings → still next day (only first executes)
+        // between the two mappings 鈫?still next day (only first executes)
         assert_eq!(spec.next_after(utc("2026-11-01T05:45:00Z")), utc("2026-11-02T06:30:00Z"));
     }
 
     #[test]
     fn cron_dst_gap_and_ambiguity() {
-        // gap: 02:30 on 2026-03-08 does not exist → day skipped
+        // gap: 02:30 on 2026-03-08 does not exist 鈫?day skipped
         let gap = ScheduleSpec::Cron {
             expression: "30 2 * * *".into(),
             time_zone: "America/New_York".into(),
         };
         assert_eq!(gap.next_after(utc("2026-03-07T08:00:00Z")), utc("2026-03-09T06:30:00Z"));
 
-        // ambiguity: 01:30 on 2026-11-01 occurs twice → earliest mapping only
+        // ambiguity: 01:30 on 2026-11-01 occurs twice 鈫?earliest mapping only
         let amb = ScheduleSpec::Cron {
             expression: "30 1 * * *".into(),
             time_zone: "America/New_York".into(),
@@ -823,13 +821,13 @@ mod tests {
     fn is_misfire_boundaries() {
         assert_eq!(MISFIRE_TOLERANCE_SECS, 60);
         let scheduled = utc("2026-06-01T12:00:00Z");
-        // early or on time → not a misfire
+        // early or on time 鈫?not a misfire
         assert!(!is_misfire(scheduled, scheduled - chrono::Duration::seconds(1)));
         assert!(!is_misfire(scheduled, scheduled));
         assert!(!is_misfire(scheduled, scheduled + chrono::Duration::seconds(59)));
-        // exactly +60s → still inside the tolerance
+        // exactly +60s 鈫?still inside the tolerance
         assert!(!is_misfire(scheduled, scheduled + chrono::Duration::seconds(60)));
-        // one second past the tolerance → misfire
+        // one second past the tolerance 鈫?misfire
         assert!(is_misfire(scheduled, scheduled + chrono::Duration::seconds(61)));
         assert!(is_misfire(scheduled, scheduled + chrono::Duration::seconds(3600)));
     }
@@ -842,13 +840,13 @@ mod tests {
         assert_eq!(key, "reg-1:2026-11-12T04:00:00Z");
         assert!(key.ends_with('Z'));
         assert!(!key.contains('+'));
-        // deterministic — the key depends only on (registrationId,
+        // deterministic 鈥?the key depends only on (registrationId,
         // scheduledAt), never on whether an Execution was created
-        // (doc/01 §6.2.1, doc/03 §28.2 计划另按 (registrationId, scheduledAt) 去重)
+        // (doc/01 搂6.2.1, doc/03 搂28.2 璁″垝鍙︽寜 (registrationId, scheduledAt) 鍘婚噸)
         assert_eq!(key, schedule_dedup_key("reg-1", t));
-        // distinct occurrences → distinct keys
+        // distinct occurrences 鈫?distinct keys
         assert_ne!(key, schedule_dedup_key("reg-1", t + chrono::Duration::seconds(1)));
-        // distinct registrations → distinct keys
+        // distinct registrations 鈫?distinct keys
         assert_ne!(key, schedule_dedup_key("reg-2", t));
     }
 
@@ -919,7 +917,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_unsatisfiable_cron_expressions() {
-        // Feb 30 never exists → the expression would pass syntax checks but
+        // Feb 30 never exists 鈫?the expression would pass syntax checks but
         // panic in next_after() after the bounded scan; reject it up front.
         let err = ScheduleSpec::Cron {
             expression: "0 0 30 2 *".into(),
@@ -932,7 +930,7 @@ mod tests {
             "error should name the impossible day-of-month, got: {err}"
         );
 
-        // Apr/Jun/Sep/Nov all have at most 30 days → day 31 impossible
+        // Apr/Jun/Sep/Nov all have at most 30 days 鈫?day 31 impossible
         let err = ScheduleSpec::Cron {
             expression: "0 0 31 4,6,9,11 *".into(),
             time_zone: "UTC".into(),
@@ -961,7 +959,7 @@ mod tests {
         }
         .validate()
         .is_ok());
-        // both dom AND dow restricted → Vixie OR: any allowed Monday occurs,
+        // both dom AND dow restricted 鈫?Vixie OR: any allowed Monday occurs,
         // so the dow side keeps the expression satisfiable even though
         // February has no 30th (the review's `0 0 30 2 * MON` example has
         // 6 fields; the 5-field both-restricted form is `0 0 30 2 MON`)
@@ -979,7 +977,7 @@ mod tests {
         .validate()
         .is_ok());
         // the review's literal 6-field example stays invalid (cron5-v1 has
-        // no seconds field — `0 0 30 2 *` is minute hour dom month dow)
+        // no seconds field 鈥?`0 0 30 2 *` is minute hour dom month dow)
         assert!(ScheduleSpec::Cron {
             expression: "0 0 30 2 * MON".into(),
             time_zone: "UTC".into()

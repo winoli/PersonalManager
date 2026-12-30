@@ -2,7 +2,6 @@
 //!
 //! Consumed by the application/service layers in later tasks, so the public
 //! API is intentionally larger than current usage.
-#![allow(dead_code)]
 
 use super::request_state::SkipReason;
 use serde::{Deserialize, Serialize};

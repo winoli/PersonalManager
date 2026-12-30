@@ -3,7 +3,6 @@
 //! Legal transitions follow doc/01 §8.2–§8.3. All transitions must go through
 //! the state machine; illegal transitions return `Err` and leave the state
 //! unchanged.
-#![allow(dead_code)]
 
 use super::types::{AttemptState, ExecutionState};
 

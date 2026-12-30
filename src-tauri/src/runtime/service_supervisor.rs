@@ -4,7 +4,6 @@
 //! ordering, readiness timeout, backoff/stable timers and recovery budget.
 //! Persistence and notification delivery are delegated to a
 //! [`ServiceSupervisorHost`] so this module never touches the database.
-#![allow(dead_code)]
 
 use crate::domain::service_state::{
     FailureOutcome, RecoveryState, ServiceState, ServiceStateMachine,

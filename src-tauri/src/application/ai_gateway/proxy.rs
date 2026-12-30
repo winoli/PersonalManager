@@ -35,7 +35,6 @@ impl ProxyResponse {
 // ---------------------------------------------------------------------------
 
 pub(super) const ACTION_CHAT_COMPLETIONS: &str = "chat.completions";
-pub(super) const ACTION_MODELS_LIST: &str = "models.list";
 
 struct ProxyExecution {
     status_code: u16,
@@ -786,4 +785,3 @@ impl Drop for ConcurrencyGuard {
 }
 
 // Re-export WinHttpTransport convenience for Lifecycle wiring.
-pub type DefaultAiTransport = WinHttpTransport;

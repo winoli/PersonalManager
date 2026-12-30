@@ -5,7 +5,6 @@
 //! submits scheduled triggers through `TaskService`; the request row and the
 //! schedule high-water mark (`schedules.last_scheduled_at`) are committed in
 //! one transaction. Process waits never happen while holding a database lock.
-#![allow(dead_code)]
 
 use crate::application::request_repository::{self as repo, Principal, TriggerType};
 use crate::application::task_service::{

@@ -144,12 +144,6 @@ pub(super) fn allow_sliding(
     }
 }
 
-fn clear_sliding_key(buckets: &Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>, key: &str) {
-    let mut buckets = buckets
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    buckets.remove(key);
-}
 
 impl AiGateway {
     pub(super) fn reserve_daily(

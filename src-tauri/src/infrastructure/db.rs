@@ -19,7 +19,6 @@
 //!
 //! The database stores log paths and summaries only — never log or
 //! artifact file contents.
-#![allow(dead_code)]
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Transaction, TransactionBehavior};

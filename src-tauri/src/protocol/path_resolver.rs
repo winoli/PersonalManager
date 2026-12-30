@@ -1,4 +1,4 @@
-//! Safe Windows entry/working-directory resolution (doc/03 §5, §24).
+//! Safe Windows entry/working-directory resolution (doc/03 搂5, 搂24).
 //!
 //! Executable and working-directory declarations are resolved without shell
 //! interpolation. Bare program names are searched only through the explicit
@@ -6,7 +6,6 @@
 //! never searched implicitly. Package-relative paths are canonicalized and must
 //! stay inside the canonical package root, so `..`, symlinks and reparse points
 //! cannot escape the package boundary.
-#![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -554,7 +553,7 @@ fn find_bare_program(
     ))
 }
 
-/// Resolve an executable declaration according to doc/03 §5.1.
+/// Resolve an executable declaration according to doc/03 搂5.1.
 pub fn resolve_executable(
     package_root: &Path,
     raw: &str,

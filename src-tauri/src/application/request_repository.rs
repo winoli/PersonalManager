@@ -6,7 +6,6 @@
 //! read-model revision commit atomically. Frozen input values never enter
 //! this layer: only the redacted `inputs_digest` and the keyed HMAC live in
 //! SQLite.
-#![allow(dead_code)]
 
 use crate::domain::request_state::{CancelReason, RequestOutcome, RequestStatus, SkipReason};
 use crate::domain::types::{

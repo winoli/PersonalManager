@@ -12,7 +12,6 @@
 //! authorization, execution of `ui.blocks` actions or forms, permissions such
 //! as `actions`/`capabilities`/`host.open`/`media.read`, per-view block
 //! aggregation (100-block cap across events), and actual UI rendering.
-#![allow(dead_code)]
 
 use crate::protocol::framer::{
     FramedLine, Stream, EVENT_PREFIX, MAX_EVENT_BYTES, MAX_LINE_BYTES,

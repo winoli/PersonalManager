@@ -23,7 +23,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    #[allow(dead_code)]
     pub fn new(lifecycle: Lifecycle, data_dir: PathBuf) -> Self {
         let read_models = ReadModels::new(lifecycle.database());
         let history = HistoryService::new(lifecycle.database(), data_dir);
@@ -42,7 +41,6 @@ impl AppState {
         &self.lifecycle
     }
 
-    #[allow(dead_code)]
     pub fn media_protocol(&self) -> std::sync::Arc<MediaProtocol> {
         self.media_protocol.clone()
     }

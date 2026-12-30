@@ -1,5 +1,5 @@
-//! Windows Job Object ownership helpers (doc/01 §6.4, doc/02 §9.2–9.4,
-//! doc/03 §8.4).
+//! Windows Job Object ownership helpers (doc/01 搂6.4, doc/02 搂9.2鈥?.4,
+//! doc/03 搂8.4).
 //!
 //! A job is always created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and never
 //! allows breakaway. The handle is owned by [`JobObject`] and closed on drop, so
@@ -7,7 +7,6 @@
 //! assigned to the job. Assignment failure is reported to the supervisor, which
 //! must terminate the still-suspended process instead of running it outside a
 //! job.
-#![allow(dead_code)]
 
 use std::io;
 use std::mem::size_of;

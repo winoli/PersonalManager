@@ -1,4 +1,4 @@
-//! Notification router (doc/01 §6.6.1, doc/02 §6.7/§13.1/§15):
+//! Notification router (doc/01 搂6.6.1, doc/02 搂6.7/搂13.1/搂15):
 //! per-source rate limiting, ordered route matching, global quiet-hours
 //! suppression (with error pass-through), target-channel sliding-window rate
 //! limiting, bounded asynchronous external delivery with timeout/retry and
@@ -8,7 +8,6 @@
 //! this module never inserts into `activities` and never re-emits notification
 //! events from delivery failures, so a failing webhook cannot recurse or
 //! flood history.
-#![allow(dead_code)]
 
 use crate::application::task_service::Clock;
 use crate::infrastructure::channels::{
@@ -1508,7 +1507,7 @@ impl NotificationRouter {
     /// Synchronous user-triggered test send. Runs on the IPC blocking pool,
     /// bypasses quiet hours / rate limits / enabled flag, uses the same
     /// transport and retry policy, and records the attempt. For
-    /// `windows_native` no OS toast is shown — the test is answered locally so
+    /// `windows_native` no OS toast is shown 鈥?the test is answered locally so
     /// tests and users never get an unsolicited desktop notification.
     pub fn test_send(
         &self,

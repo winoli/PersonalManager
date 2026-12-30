@@ -2,7 +2,6 @@
 //! delivery and bounded shutdown (doc/01 §6.3/6.4/6.6, doc/02 §4/§13.3/§15,
 //! doc/03 §16/§19). All side effects are injected through
 //! [`LifecycleComponents`] so tests use temporary databases and fixtures.
-#![allow(dead_code)]
 
 mod activation;
 mod notifications;

@@ -8,7 +8,6 @@
 //! persistence projections and recovery notifications), `events` (supervisor
 //! session start/launch/event projection), `types` (DTOs, components and
 //! target loading) and `error` (typed service errors).
-#![allow(dead_code)]
 
 mod commands;
 mod error;
